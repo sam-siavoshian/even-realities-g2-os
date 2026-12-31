@@ -60,7 +60,12 @@ function syncEmbed() {
   }
 }
 
-module.exports = { embedEnabled, syncEmbed, writeLocalConfig };
+/** Before each prepare: NativeScript 9.2 looks for a watch app in the marker directory, and fails on an empty one. */
+function clearCliWatchMarker() {
+  fs.rmSync(cliWatchMarker, { recursive: true, force: true });
+}
+
+module.exports = { clearCliWatchMarker, embedEnabled, syncEmbed, writeLocalConfig };
 
 if (require.main === module) {
   const command = process.argv[2];
