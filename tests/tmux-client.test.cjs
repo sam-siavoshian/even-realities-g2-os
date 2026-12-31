@@ -34,7 +34,7 @@ test('hostCommand keeps scripts portable across login shells', () => {
   assert.equal(tmux.hostCommand('echo hi'), "exec /bin/sh -c 'echo hi'");
   assert.throws(() => tmux.hostCommand("echo 'hi'"));
   assert.throws(() => tmux.hostCommand('echo \\\\'));
-  for (const command of [tmux.pollerCommand(), tmux.viewerCommand('$3'), tmux.launchCommand('shell'), tmux.launchCommand('htop -d 5')]) {
+  for (const command of [tmux.pollerCommand(), tmux.viewerCommand('$3'), tmux.claudeCommand({ skipPermissions: false }), tmux.launchCommand('shell'), tmux.launchCommand('htop -d 5')]) {
     assert.match(command, /^exec \/bin\/sh -c '[^']*'$/);
   }
   assert.throws(() => tmux.viewerCommand('work'));
@@ -42,7 +42,7 @@ test('hostCommand keeps scripts portable across login shells', () => {
 });
 
 test('pane rows and labels', () => {
-  const fields = ['%3', '$1', 'work', '@2', '1', 'zsh', '2', '0', '4242', '0', '1700000000', '3', 'zsh', '/home/jim/src', 'build\twatcher'];
+  const fields = ['%3', '$1', 'work', '@2', '1', 'zsh', '2', '0', '4242', '0', '1700000000', '3', '0', 'zsh', '/home/jim/src', 'build\twatcher'];
   const row = tmux.parsePaneRow(fields.join('\t'));
   assert.equal(row.title, 'build\twatcher');
   assert.equal(row.bells, 3);
@@ -67,6 +67,52 @@ test('send-keys commands are hex and chunked', () => {
   const commands = tmux.sendKeysCommands('%4', new Uint8Array(300).fill(0x41));
   assert.equal(commands.length, 2);
   assert.match(commands[0], /^send-keys -t %4 -H 41 41 /);
+});
+
+/** Run a launch command against a stand-in tmux that runs its last argument as tmux does: through the default shell. */
+function launchWithStandIns(claudeScript, shell, claudePath = 'bin/claude', skipPermissions = false) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-claude-'));
+  try {
+    const script = (name, body) => fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    fs.mkdirSync(path.join(dir, 'bin'));
+    script('bin/tmux', `for a in "$@"; do last=$a; done; printf "%s\\n" "$@" > "${dir}/args"; "$SHELL" -c "$last"`);
+    fs.mkdirSync(path.join(dir, path.dirname(claudePath)), { recursive: true });
+    if (claudeScript) script(claudePath, claudeScript);
+    const result = spawnSync('/bin/sh', ['-c', tmux.claudeCommand({ skipPermissions }).replace(/sleep \d+/, 'echo stays-a-moment')], {
+      env: { HOME: dir, ZDOTDIR: dir, SHELL: shell, PATH: `${dir}/bin:/usr/bin:/bin`, LANG: 'C' }, input: 'echo a-shell-is-left\n', encoding: 'utf8',
+    });
+    const args = path.join(dir, 'args');
+    return { args: fs.existsSync(args) ? fs.readFileSync(args, 'utf8').split('\n') : null, output: result.stdout + result.stderr };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('Claude Code starts with its permission prompts unless told otherwise, in a folder of its own, and a failed start stays a moment to show why', () => {
+  for (const shell of ['/bin/zsh', '/bin/bash', '/usr/bin/fish', '/opt/homebrew/bin/fish'].filter((candidate) => fs.existsSync(candidate))) {
+    const started = launchWithStandIns('echo "claude got: $*"', shell);
+    assert.match(started.output, /claude got: *$/m, shell);
+    const skipping = launchWithStandIns('echo "claude got: $*"', shell, undefined, true);
+    assert.match(skipping.output, /claude got: --dangerously-skip-permissions/, shell);
+    assert.doesNotMatch(started.output, /a-shell-is-left|stays-a-moment/, 'ending Claude ends the session');
+    assert.match(started.args[started.args.indexOf('-c') + 1], /\/Claude$/);
+    assert.equal(started.args[started.args.indexOf('-n') + 1], 'claude');
+    const failed = launchWithStandIns('echo "no license"; exit 1', shell);
+    assert.match(failed.output, /no license[^]*stays-a-moment/, shell);
+    assert.doesNotMatch(failed.output, /a-shell-is-left/, 'spoken words must not reach a shell');
+    // Its installer doesn't put its folder on PATH.
+    assert.match(launchWithStandIns('echo "claude got: $*"', shell, '.local/bin/claude').output, /claude got:/, shell);
+    const missing = launchWithStandIns(null, shell);
+    assert.match(missing.output, /^FACECLAW-NO-CLAUDE$/m, shell);
+    assert.equal(missing.args, null, 'no session is started');
+  }
+});
+
+test('a pane counts as Claude Code by its command, or its window until a shell is back', () => {
+  const pane = (windowName, command) => tmux.isClaudePane({ windowName, command });
+  assert.deepEqual([pane('zsh', 'claude'), pane('claude', '2.1.40'), pane('claude', 'node')], [true, true, true]);
+  assert.equal(tmux.isClaudePane({ windowName: 'claude', command: 'fish', startedForClaude: true }), true, 'fish keeps its own name while Claude runs in it');
+  assert.deepEqual([pane('claude', 'zsh'), pane('claude', '-bash'), pane('work', 'node')], [false, false, false]);
 });
 
 // ---- against a real tmux server ----
@@ -163,6 +209,12 @@ test('TmuxClient against a local tmux server', { skip: !haveTmux && 'tmux >= 3.2
     assert.match(launched, /^%\d+$/);
     await waitFor(() => control.state().sessions.some((s) => s.socket === launched), 'launched pane in listing');
 
+    await control.endSession(launched);
+    await waitFor(() => !control.state().sessions.some((s) => s.socket === launched), 'ended pane out of the listing');
+    assert.equal(tm('list-panes', '-a', '-F', '#{pane_id}').stdout.trim(), '%0', 'and no other');
+    await control.endSession(launched);
+    assert.throws(() => tmux.endCommand('%0"; echo oops; "'), /bad tmux pane id/);
+
     // View the original pane.
     const view = new tmux.TmuxClient({ openChannel, label: 'test', cols: 80, rows: 20, stateKey: '' });
     clients.push(view);
@@ -214,6 +266,100 @@ test('TmuxClient against a local tmux server', { skip: !haveTmux && 'tmux >= 3.2
     tm('kill-server');
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Claude Code started on a host is known as such, shows in a view, and ends', { skip: !haveTmux && 'tmux >= 3.2 not installed' }, async () => {
+  for (const shell of ['/bin/zsh', '/bin/bash', '/usr/bin/fish', '/opt/homebrew/bin/fish'].filter((candidate) => fs.existsSync(candidate))) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-tmux-'));
+    const env = { ...sshLikeEnv(dir), HOME: dir, ZDOTDIR: dir, SHELL: shell };
+    const claude = path.join(dir, '.local/bin/claude');
+    fs.mkdirSync(path.dirname(claude), { recursive: true });
+    fs.writeFileSync(claude, '#!/bin/sh\necho "stand-in $*"\nwhile read line; do echo "heard $line"; done\n', { mode: 0o755 });
+    const openChannel = localChannel({ ...env, PATH: `${path.dirname(claude)}:${env.PATH}` });
+    const clients = [];
+    try {
+      const control = new tmux.TmuxClient({ openChannel, label: 'test', cols: 80, rows: 20, stateKey: `claude-${shell}` });
+      clients.push(control);
+      control.start();
+      await waitFor(() => control.state().phase === 'connected', 'connected');
+      const pane = await control.launchClaude({ skipPermissions: false });
+      await waitFor(() => control.state().sessions.length, 'session listed');
+      assert.equal(control.state().sessions[0].claude, true, `${shell}, as soon as it is listed`);
+
+      const view = new tmux.TmuxClient({ openChannel, label: 'test', cols: 80, rows: 20, stateKey: '' });
+      clients.push(view);
+      let screen = '', detached = false;
+      view.onTerminalData((data) => { screen += Buffer.from(data).toString(); });
+      view.onSessionDetached(() => { detached = true; });
+      view.onStateChange((state) => {
+        if (state.phase === 'connected' && !view.requested) { view.requested = true; view.connectSession(pane); }
+      });
+      view.onSessionAttached(() => view.view());
+      view.start();
+      await waitFor(() => screen.includes('stand-in'), 'its screen');
+      view.submitInput('hello');
+      await waitFor(() => screen.includes('heard hello'), 'an answer to what was said');
+      assert.equal(control.state().sessions[0].claude, true, `${shell}, while it runs`);
+
+      await control.endSession(pane);
+      await waitFor(() => detached && !control.state().sessions.length, 'the session gone');
+    } finally {
+      for (const client of clients) client.stop();
+      spawnSync('tmux', ['kill-server'], { env });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+/** A host whose tmux answers like 3.2a, which can't size a single window for a client: it refuses, and drops the rest of the line. */
+function oldTmuxHost(typed) {
+  const row = ['%0', '$0', '0', '@0', '0', 'zsh', '1', '0', '42', '0', '1700000000', '0', '0', 'zsh', '/home/alex', 'host'].join('\t');
+  return (command, listener) => {
+    const isViewer = command.includes('attach-session');
+    let number = 0;
+    const reply = (kind, lines = []) => [`%begin 1 ${++number} 1`, ...lines, `%${kind} 1 ${number} 1`].forEach((line) => listener.onLine(line));
+    setImmediate(() => (isViewer
+      ? ['%begin 1 0 0', '%end 1 0 0']
+      : ['FACECLAW-TMUX tmux 3.2a', 'FACECLAW-BEGIN', row, 'FACECLAW-END']).forEach((line) => listener.onLine(line)));
+    return { close() {}, send(line) {
+      typed.push(line);
+      for (const part of line.split(' ; ')) {
+        if (/^refresh-client -C @/.test(part)) { reply('error', ['bad size argument']); break; }
+        if (part.startsWith('display')) reply('end', ['%0|0|0|1|0|0|1|0|0|0|19|80|20|0||||']);
+        else reply('end', part === 'capture-pane -p -e -t %0' ? ['$ ready'] : []);
+      }
+      return true;
+    } };
+  };
+}
+
+test('a tmux that cannot size one window still shows its sessions', async () => {
+  const typed = [];
+  const view = new tmux.TmuxClient({ openChannel: oldTmuxHost(typed), label: 'test', cols: 80, rows: 20, stateKey: '' });
+  const screens = [];
+  view.onTerminalData((data, kind) => screens.push([kind, Buffer.from(data).toString()]));
+  view.onStateChange((state) => {
+    if (state.phase === 'connected' && !view.requested) { view.requested = true; view.connectSession('%0'); }
+  });
+  view.onSessionAttached(() => view.view());
+  view.start();
+  await waitFor(() => screens.length, 'a screen');
+  assert.equal(screens[0][0], 'snapshot');
+  assert.match(screens[0][1], /\$ ready/);
+  view.unview();
+  view.view();
+  assert.equal(screens.length, 2, 'and again after it was left');
+  assert.equal(typed.filter((line) => line.includes('-C @')).length, 1, 'asked once');
+  assert.ok(typed.some((line) => line.includes("'!ignore-size' -C 80x20")));
+  assert.ok(typed.some((line) => line.endsWith('refresh-client -f ignore-size')), 'the window is not kept at that size');
+  view.stop();
+});
+
+test('ending a session while reconnecting fails rather than claim it is gone', async () => {
+  const control = new tmux.TmuxClient({ openChannel: () => ({ send: () => true, close() {} }), label: 'test', cols: 80, rows: 20, stateKey: '' });
+  control.start();
+  await assert.rejects(control.endSession('%1'), /Not connected/);
+  control.stop();
 });
 
 test('launching into a host with no tmux server, then viewing the new pane', { skip: !haveTmux && 'tmux >= 3.2 not installed' }, async () => {

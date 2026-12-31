@@ -19,6 +19,8 @@ export type G2MirrorSession = {
   lastOutputAt: number | null;
   /** Window title the app last set (xterm OSC 0/2), or null if none observed. */
   title: string | null;
+  /** Claude Code is running in it (tmux only, which knows the running command). */
+  claude?: boolean;
 };
 
 export type G2MirrorPhase =

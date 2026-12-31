@@ -31,12 +31,14 @@
  * and a tmux client outside a UTF-8 locale replaces tabs and non-ASCII
  * characters in its output with "_" (listings, titles, captures).
  *
- * Requires tmux 3.2+ (control-mode pause/continue and per-window sizes);
- * older versions get a message asking for an upgrade. 3.8's history_added /
+ * Requires tmux 3.2+ (control-mode pause/continue); older versions get a
+ * message asking for an upgrade. 3.2 can't size a single window for a client
+ * yet, so there the client itself takes the glasses' size. 3.8's history_added /
  * history_collected make scrollback paging exact; before that it assumes
  * the history hasn't hit its limit since the snapshot.
  */
-import type { G2MirrorHistoryReply, G2MirrorPhase, G2MirrorSession, G2MirrorState } from "./terminal-client";
+import { APP_NAME } from "../../version";
+import type { ClaudeOptions, G2MirrorHistoryReply, G2MirrorPhase, G2MirrorSession, G2MirrorState } from "./terminal-client";
 
 export const TMUX_MIN_VERSION: [number, number] = [3, 2];
 
@@ -142,6 +144,11 @@ function locateTmux(): string {
   ].join("; ");
 }
 
+/** How long the session of a Claude that failed stays, to show why. */
+const CLAUDE_FAILURE_SHOWN_S = 20;
+/** Ends the command line of a pane claudeCommand started, and tells it by. */
+const CLAUDE_FAILURE_WAIT = `|| sleep ${CLAUDE_FAILURE_SHOWN_S}`;
+
 // Listing fields, tab-separated, title last (it may contain tabs itself).
 const PANE_FIELDS = [
   "#{pane_id}",
@@ -157,6 +164,8 @@ const PANE_FIELDS = [
   // Per-pane output time (3.8+), else per-window activity; seconds either way.
   "#{?pane_last_output_time,#{pane_last_output_time},#{window_activity}}",
   "#{@faceclaw_bells}",
+  // 1 for a pane claudeCommand started. Its command line may hold tabs, so tmux does the matching.
+  `#{m:*claude* ${CLAUDE_FAILURE_WAIT}*,#{pane_start_command}}`,
   "#{pane_current_command}",
   "#{pane_current_path}",
   "#{pane_title}",
@@ -198,9 +207,73 @@ export function launchCommand(preset: string): string {
   if (command && !SAFE_LAUNCH_COMMAND.test(command)) {
     throw new Error(`Launch preset "${preset}" has characters that can't be passed to tmux.`);
   }
+  return newSessionCommand(command ? ` "${command}"` : "");
+}
+
+/** `args` go on the end of tmux's new-session, quoted for /bin/sh; `prepare` runs before it. */
+function newSessionCommand(args: string, prepare = ":"): string {
   return hostCommand(
-    `${locateTmux()}; ${utf8Locale()}; exec "$T" -u new-session -d -P -F "FACECLAW-LAUNCHED #{pane_id} #{session_id}"${command ? ` "${command}"` : ""}`,
+    `${locateTmux()}; ${prepare}; ${utf8Locale()}; exec "$T" -u new-session -d -P -F "FACECLAW-LAUNCHED #{pane_id} #{session_id}"${args}`,
   );
+}
+
+/** Where its installers put Claude Code. */
+const CLAUDE_CANDIDATES = [
+  '"$HOME/.local/bin/claude"',
+  '"$HOME/.claude/local/claude"',
+  "/opt/homebrew/bin/claude",
+  "/usr/local/bin/claude",
+];
+/**
+ * Where it starts. Claude Code asks whether to trust a folder and remembers
+ * the answer, except for the home folder, where it would ask every time.
+ */
+const CLAUDE_FOLDER = '"$HOME/Claude"';
+/** Names the window of a session started for Claude Code (tmux then stops renaming it after the running command). */
+const CLAUDE_WINDOW_NAME = "claude";
+
+/**
+ * Sets C to the Claude Code binary: PATH as the exec shell sees it, then the
+ * usual install locations (its installer leaves PATH to the user, so no shell
+ * need have it), then PATH as an interactive login shell sees it.
+ */
+function locateClaude(): string {
+  return [
+    "C=$(command -v claude 2>/dev/null)",
+    `for c in ${CLAUDE_CANDIDATES.join(" ")}; do [ -x "$C" ] && break; C=$c; done`,
+    '[ -x "$C" ] || C=$("${SHELL:-/bin/sh}" -lic "command -v claude" 2>/dev/null </dev/null | tail -n 1)',
+    '[ -x "$C" ] || { echo FACECLAW-NO-CLAUDE; exit 127; }',
+  ].join("; ");
+}
+
+/**
+ * New detached session running Claude Code, from an interactive login shell
+ * for the user's environment. Ending Claude ends the session, shortly after if
+ * it failed: a shell left behind would take spoken words for commands.
+ */
+export function claudeCommand({ skipPermissions }: ClaudeOptions): string {
+  const claude = skipPermissions ? "$C --dangerously-skip-permissions" : "$C";
+  const command = `exec \\$SHELL -lic \\"${claude} ${CLAUDE_FAILURE_WAIT}\\"`;
+  const prepare = `${locateClaude()}; D=${CLAUDE_FOLDER}; mkdir -p "$D" 2>/dev/null || D=$HOME`;
+  return newSessionCommand(` -c "$D" -n ${CLAUDE_WINDOW_NAME} "${command}"`, prepare);
+}
+
+/** Ends whatever runs in a pane, and its session with the last one. */
+export function endCommand(paneId: string): string {
+  if (!/^%\d+$/.test(paneId)) throw new Error(`bad tmux pane id ${paneId}`);
+  return hostCommand(`${locateTmux()}; "$T" -u kill-pane -t "${paneId}" && echo FACECLAW-ENDED`);
+}
+
+const SHELL_COMMAND = /^-?(ba|z|fi|da|k|c|tc)?sh$/;
+
+/**
+ * Whether a pane runs Claude Code. A pane started for it ends with it, but may
+ * go by its shell's name throughout (fish runs its commands in its own process
+ * group). Elsewhere its process may go by its version number, so the window's
+ * name counts until a shell is back.
+ */
+export function isClaudePane(row: PaneRow): boolean {
+  return row.startedForClaude || row.command === "claude" || (row.windowName === CLAUDE_WINDOW_NAME && !SHELL_COMMAND.test(row.command));
 }
 
 // ---- parsing helpers ----
@@ -232,6 +305,7 @@ export type PaneRow = {
   /** Last output (or window activity), seconds, host clock. */
   activity: number;
   bells: number;
+  startedForClaude: boolean;
   command: string;
   path: string;
   title: string;
@@ -254,8 +328,9 @@ export function parsePaneRow(line: string): PaneRow | null {
     dead: fields[9] === "1",
     activity: parseInt(fields[10]!, 10) || 0,
     bells: parseInt(fields[11]!, 10) || 0,
-    command: fields[12]!,
-    path: fields[13]!,
+    startedForClaude: fields[12] === "1",
+    command: fields[13]!,
+    path: fields[14]!,
     title,
   };
 }
@@ -450,6 +525,8 @@ export class TmuxClient {
   private attachedPane: PaneRow | null = null;
   private viewing = false;
   private sizeDirty = false;
+  /** Whether the host's tmux can size one window for a client; until it refuses, it is taken to. */
+  private sizesWindows = true;
   private snapshotInFlight = false;
   private snapshotGeneration = "";
   private pausedPanes = new Set<string>();
@@ -530,7 +607,7 @@ export class TmuxClient {
     this.generation++;
     if (this.viewer && this.attachedPane && this.viewing) {
       // Best effort: give the window back its own size before detaching.
-      this.viewer.send(`refresh-client -C ${this.attachedPane.windowId}:`);
+      this.viewer.send(this.sizeCommand(this.attachedPane, ""));
     }
     this.closeChannels();
     this.resetSessionState();
@@ -542,6 +619,25 @@ export class TmuxClient {
   }
 
   launchSession(preset: string): Promise<string> {
+    return this.launch(preset, () => launchCommand(preset));
+  }
+
+  launchClaude(options: ClaudeOptions): Promise<string> {
+    return this.launch("Claude", () => claudeCommand(options));
+  }
+
+  endSession(paneId: string): Promise<void> {
+    // Gone already is as good as ended; while reconnecting there is no telling.
+    if (this.phase === "connected" && !this.rows.has(paneId)) return Promise.resolve();
+    return this.run("Ending the session", () => endCommand(paneId), /^FACECLAW-ENDED()$/).then(() => {});
+  }
+
+  private launch(name: string, makeCommand: () => string): Promise<string> {
+    return this.run(`Launch of "${name}"`, makeCommand, /^FACECLAW-LAUNCHED (%\d+) \$\d+$/);
+  }
+
+  /** Runs a command on the host; resolves to what `done` captures from the line that says it worked. */
+  private run(what: string, makeCommand: () => string, done: RegExp): Promise<string> {
     return new Promise((resolve, reject) => {
       if (this.phase !== "connected" && this.phase !== "attached") {
         reject(new Error("Not connected to tmux."));
@@ -549,7 +645,7 @@ export class TmuxClient {
       }
       let command: string;
       try {
-        command = launchCommand(preset);
+        command = makeCommand();
       } catch (error) {
         reject(error);
         return;
@@ -557,24 +653,25 @@ export class TmuxClient {
       let settled = false;
       let channel: LineChannel | null = null;
       const errors: string[] = [];
-      const finish = (error: Error | null, paneId?: string) => {
+      const finish = (error: Error | null, result?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         channel?.close();
         if (error) reject(error);
-        else resolve(paneId!);
+        else resolve(result!);
       };
-      const timer = setTimeout(() => finish(new Error(`Launch of "${preset}" timed out.`)), LAUNCH_TIMEOUT_MS);
+      const timer = setTimeout(() => finish(new Error(`${what} timed out.`)), LAUNCH_TIMEOUT_MS);
       channel = this.options.openChannel(command, {
         onOpen: () => {},
         onLine: (line) => {
-          const match = /^FACECLAW-LAUNCHED (%\d+) (\$\d+)$/.exec(line);
+          const match = done.exec(line);
           if (match) finish(null, match[1]);
           else if (line === "FACECLAW-NO-TMUX") finish(new Error("tmux is not installed on the host."));
+          else if (line === "FACECLAW-NO-CLAUDE") finish(new Error("Claude Code is not installed on the host."));
         },
         onStderr: (line) => errors.push(line),
-        onClosed: () => finish(new Error(errors.join(" ") || `Launch of "${preset}" failed.`)),
+        onClosed: () => finish(new Error(errors.join(" ") || `${what} failed.`)),
         onFailure: (message) => finish(new Error(message)),
       });
       if (settled) channel.close();
@@ -623,7 +720,13 @@ export class TmuxClient {
     if (this.phase !== "attached" || !this.attachedPane || !this.viewing) return;
     this.viewing = false;
     const pane = this.attachedPane;
-    this.command([`refresh-client -A '${pane.paneId}:pause'`, `refresh-client -C ${pane.windowId}:`]);
+    this.command([`refresh-client -A '${pane.paneId}:pause'`, this.sizeCommand(pane, "")]);
+  }
+
+  /** Gives the pane's window a size ("COLSxROWS") for this client, or with "" its own back. */
+  private sizeCommand(pane: PaneRow, size: string): string {
+    if (this.sizesWindows) return `refresh-client -C ${pane.windowId}:${size}`;
+    return size ? `refresh-client -f '!ignore-size' -C ${size}` : "refresh-client -f ignore-size";
   }
 
   requestHistory(before: number, limit = 200): void {
@@ -702,7 +805,7 @@ export class TmuxClient {
       if (!tmuxVersionSupported(this.versionText)) {
         this.retryable = false;
         this.fail(
-          `${this.versionText || "tmux"} on ${this.options.label} is too old; Faceclaw needs tmux ${TMUX_MIN_VERSION.join(".")} or newer. Please upgrade it.`,
+          `${this.versionText || "tmux"} on ${this.options.label} is too old; ${APP_NAME} needs tmux ${TMUX_MIN_VERSION.join(".")} or newer. Please upgrade it.`,
         );
       }
     } else if (line.startsWith("FACECLAW-HOST ")) {
@@ -751,6 +854,7 @@ export class TmuxClient {
         lastBellAt: memory.get(row.windowId)?.lastBellAt ?? null,
         lastOutputAt: row.activity ? row.activity * 1000 : null,
         title: this.labelFor(row),
+        claude: isClaudePane(row),
       }));
     if (this.phase === "connecting") {
       this.setState("connected", `Connected to ${this.options.label} (${this.versionText || "tmux"}).`);
@@ -935,7 +1039,8 @@ export class TmuxClient {
     const pending = this.pending[0];
     if (!pending) return;
     pending.blocks.push(block);
-    if (pending.blocks.length >= pending.count) {
+    // tmux drops the rest of a line after a command that failed.
+    if (!block.ok || pending.blocks.length >= pending.count) {
       this.pending.shift();
       pending.done(pending.blocks);
     }
@@ -944,7 +1049,7 @@ export class TmuxClient {
   /**
    * Send commands as one line (tmux runs them back to back, so e.g. a
    * capture and the state read with it are consistent); `done` gets one
-   * block per command, synchronously as the last one arrives — before any
+   * block per command (up to one that failed), synchronously as the last one arrives — before any
    * later %output line is handled — or [] if the viewer went away.
    */
   private command(commands: string[], done: (blocks: Block[]) => void = () => {}): void {
@@ -971,7 +1076,7 @@ export class TmuxClient {
     const generation = this.generation;
     const { cols, rows } = this.options;
     this.command([
-      `refresh-client -C ${pane.windowId}:${cols}x${rows}`,
+      this.sizeCommand(pane, `${cols}x${rows}`),
       `refresh-client -A '${pane.paneId}:continue'`,
       `display -p -t ${pane.paneId} '${SNAPSHOT_FIELDS.join("|")}'`,
       `capture-pane -p -e -t ${pane.paneId}`,
@@ -979,6 +1084,11 @@ export class TmuxClient {
     ], (blocks) => {
       if (generation !== this.generation) return;
       this.snapshotInFlight = false;
+      if (this.sizesWindows && blocks[0] && !blocks[0].ok) {
+        this.sizesWindows = false;
+        if (this.viewing) this.snapshot();
+        return;
+      }
       if (blocks.length < 5 || !this.viewing) return;
       const state = parsePaneState(blocks[2]!.lines[0] ?? "");
       if (!state || state.paneId !== pane.paneId) {

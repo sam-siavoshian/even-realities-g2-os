@@ -20,6 +20,15 @@ import { getStringSetting, setStringSetting } from "../../native/settings-store"
 
 export const TERMINAL_CONNECTIONS_KEY = "terminal.connections";
 
+/** Where the platform keystore has a connection's SSH password. */
+export function sshPasswordSecretId(connectionId: string): string {
+  return `terminal.password.${connectionId}`;
+}
+
+/** Icons a connection can carry (names in app/graphics/icons.ts). */
+export const HOST_ICONS = ["linux", "mac-mini", "laptop"] as const;
+export type HostIcon = (typeof HOST_ICONS)[number];
+
 export type TerminalConnection = {
   /** Stable id, assigned at add time; windows and clients key off this. */
   id: string;
@@ -31,6 +40,9 @@ export type TerminalConnection = {
    * host[:port] (never the token).
    */
   serverName: string | null;
+  /** What the user calls this host; shown instead of serverName. */
+  name?: string;
+  icon?: HostIcon;
   /** Auto-connect while the Terminal app is open. Toggled by Connect/Disconnect. */
   enabled: boolean;
   /** SSH connections: trusted host keys (SSH wire format, base64). */
@@ -143,9 +155,9 @@ export function connectionStringHostLabel(url: string): string {
   return parsed.port === defaultPort ? parsed.host : `${parsed.host}:${parsed.port}`;
 }
 
-/** Human label for a connection: cached server name, else its host[:port]. */
+/** Human label for a connection: the user's name for it, else the cached server name, else its host[:port]. */
 export function connectionDisplayName(connection: TerminalConnection): string {
-  return connection.serverName || connectionStringHostLabel(connection.url) || connection.url;
+  return connection.name || connection.serverName || connectionStringHostLabel(connection.url) || connection.url;
 }
 
 export function loadConnections(): TerminalConnection[] {
@@ -159,6 +171,8 @@ export function loadConnections(): TerminalConnection[] {
         id: String(item?.id ?? ""),
         url: String(item?.url ?? ""),
         serverName: typeof item?.serverName === "string" && item.serverName ? item.serverName : null,
+        ...(typeof item?.name === "string" && item.name ? { name: item.name } : {}),
+        ...(HOST_ICONS.includes(item?.icon) ? { icon: item.icon } : {}),
         enabled: item?.enabled !== false,
         hostKeys: Array.isArray(item?.hostKeys) ? item.hostKeys.filter((key: unknown) => typeof key === "string") : [],
       }))

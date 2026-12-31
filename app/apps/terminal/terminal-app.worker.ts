@@ -1,9 +1,9 @@
 /**
  * Terminal app, hosted in its own worker thread. Window model:
  * - "terminal:hub": the window opened from the launcher; shows the list of
- *   live g2mirror sessions grouped under a heading per configured host
- *   (unconnected hosts show their state and a Connect row; selecting a
- *   connected host's heading launches a shell there), and hosts the Manage
+ *   live sessions under a button that starts Claude Code, grouped under a row
+ *   per configured host (selecting an unconnected host does what it needs to
+ *   connect; a connected one opens what can be done there), and hosts the Manage
  *   Connections section
  *   where g2mirror:// connections are added, removed, and toggled.
  * - Selecting a session in the hub shows it in the hub's own window: a view
@@ -11,7 +11,7 @@
  *   double-click puts the hub back. The window grows to the view's height
  *   meanwhile. Sessions already open in a window of their own focus it instead.
  * - "terminal:view:N": a session in a window of its own, opened with "Open in
- *   new window" from the window menu (or by launching a session).
+ *   new window" from the window menu (or launched by the assistant).
  *
  * Each view has its own websocket connection (the protocol allows one attached
  * session per connection) and its own xterm emulator.
@@ -50,9 +50,9 @@ import { finishWorkerShutdown } from "../../ui/shell/worker-lifecycle";
 import { GrayImage, type UiFont } from "../../graphics/image";
 import { flattenPlanesWithDraws, planesFingerprint, type Plane } from "../../graphics/plane";
 import { prepareFrameDraws } from "../../graphics/glyph-wire";
-import { getDefaultSmallFont, getTerminalFontConfig } from "../../graphics/ui-fonts";
+import { getDefaultMediumFont, getDefaultSmallFont, getTerminalFontConfig } from "../../graphics/ui-fonts";
 import { HUB_TITLE_INSET_X, layoutHubHeader } from "./hub-header";
-import { TERMINAL_ICON_GLYPHS, type IconActivity } from "../../graphics/icons";
+import { renderIcon, TERMINAL_ICON_GLYPHS, type IconActivity } from "../../graphics/icons";
 import {
   drawSessionRow,
   TERMINAL_SESSIONS_STATE_KEY,
@@ -60,12 +60,15 @@ import {
 } from "./session-list";
 import * as frameTimings from "../../native/frame-timings";
 import { getActiveDisplay } from "../../native/active-display";
-import { GESTURE_DOUBLE_CLICK, type InputEvent } from "../../ui/gestures";
+import { directionalFallback, GESTURE_CLICK, GESTURE_DOUBLE_CLICK, GESTURE_LONG_PRESS, gestureHints, type InputEvent } from "../../ui/gestures";
 import type { KeyEvent } from "../../g2/keyboard/keys";
 import { encodeTerminalKey, terminalScrollbackKey } from "./terminal-keys";
 import { G2MirrorClient, type G2MirrorSession, type G2MirrorState } from "../../native/g2mirror-client";
 import type { TerminalClient } from "./terminal-client";
+import { highlightedChoice } from "./choice-prompt";
 import { TmuxClient, type OpenLineChannel } from "./tmux-client";
+import { drawRtlGridRow, rtlScreenColumn } from "./rtl-row";
+import { hasRtl } from "../../graphics/bidi";
 import {
   copyToPhoneClipboard,
   describeSshFailure,
@@ -78,12 +81,13 @@ import {
   type SshFailure,
   type SshHostKey,
 } from "../../native/ssh";
-import { wrapText } from "../../graphics/textwrap";
+import { truncateText, wrapText } from "../../graphics/textwrap";
 import { onSettingsStoreChanged } from "../../native/settings-store";
 import { clamp } from "../../util/numeric-util";
 import {
   enumSettingMenuItem,
   terminalAutoReconnectSetting,
+  terminalClaudeSkipPermissionsSetting,
   terminalDisplayLayoutSetting,
   terminalLaunchPresetsSetting,
   terminalNewConnectionSetting,
@@ -102,6 +106,7 @@ import {
   TERMINAL_CONNECTIONS_KEY,
   updateConnection,
   type TerminalConnection,
+  sshPasswordSecretId,
 } from "./connections";
 import { TerminalEmulator } from "./terminal-emulator";
 import { drawSubmenuIndicator, submenuItem, type MenuItem } from "../../ui/menu";
@@ -110,8 +115,10 @@ import { centeredTextY, lineStep, listRowHeight, textInkHeight } from "../../ui/
 import { WindowMenu, WindowMenuLayer } from "../../ui/window-menu";
 import { appViewportSize, type WindowHeightMode } from "../../ui/shell/geometry";
 import type { EdgeKind, Edges, Viewport } from "../../ui/viewport";
+import type { LongPressVoice } from "../../ui/shell/shell";
 import type { WorkerAppMessage, WorkerAppReply } from "../../ui/shell/worker-window";
 import type { ToolResult, ToolSpec } from "../../assistant/tool-registry";
+import { APP_NAME } from "../../version";
 
 declare const global: any;
 
@@ -219,6 +226,8 @@ type HubWindow = BaseWindow & {
   sessionOrder: string[];
   /** Parse-failure message shown on the Add-connection screen. */
   addError: string;
+  /** The computer whose own page mode "sessions" shows, by its connection's id; null for the list of computers. */
+  computerId: string | null;
   /** The page shown in mode "page". */
   page: HubPage | null;
 };
@@ -236,6 +245,10 @@ type ViewWindow = BaseWindow & {
   cellHeight: number;
   connectionId: string;
   socket: string;
+  /** Started for Claude Code, which its host's list may not show yet. */
+  isClaude: boolean;
+  /** Its host has listed the session, so one no longer listed has ended. */
+  isListed: boolean;
   label: string;
   /** Sidebar-icon character (">3"); "" if every glyph was taken at open time. */
   glyph: string;
@@ -255,6 +268,11 @@ type ViewWindow = BaseWindow & {
   archive: string[];
   archiveStart: number;
   scrollTop: number | null;
+  /**
+   * What gestures last sent to a question: the choice the arrows lead to, or
+   * null for Enter, which holds until another frame is submitted.
+   */
+  sentChoice: { target: number | null; atMs: number } | null;
   historyFetchInFlight: boolean;
   /**
    * The websocket dropped and hasn't been reconnected yet. While the view is
@@ -271,6 +289,7 @@ type TerminalWindow = HubWindow | ViewWindow;
 type PendingView = {
   connectionId: string;
   socket: string;
+  isClaude: boolean;
   label: string;
   glyph: string;
   /** How to make the view's client, captured when it was requested from a live control. */
@@ -358,7 +377,7 @@ type ControlConnection = {
   client: TerminalClient | null;
   /**
    * An SSH failure only the user can fix (host key to verify, password or
-   * key needed). Shown on the host's heading with a row that opens the fix;
+   * key needed). Shown on the host's row, which opens the fix;
    * reconnects wait for it. Cleared on a successful connection.
    */
   sshIssue: SshFailure | null;
@@ -486,11 +505,19 @@ global.onmessage = (event: { data: WorkerAppMessage }) => {
       // Enter ("\r") after a wrapper-side pause so paste-detecting apps
       // (e.g. Claude Code) submit instead of inserting a newline.
       if (window && window.kind === "view") {
+        if (window.client.state().phase !== "attached") {
+          window.status = NOT_SENT_STATUS;
+          scheduleRender(window);
+          break;
+        }
+        followLiveScreen(window);
         if (message.submit === false) window.client.sendInput(message.text);
         else window.client.submitInput(message.text);
       } else if (window && window.kind === "hub" && window.mode === "add") {
         terminalNewConnectionSetting.set(message.text);
         scheduleRender(window);
+      } else if (window && window.kind === "hub") {
+        setHubNotice("Open a session to send it text.");
       }
       break;
     }
@@ -644,6 +671,7 @@ function openWindow(windowId: string, surfaceId: string, title: string, viewport
     mode: "sessions",
     list: null,
     sessionOrder: [],
+    computerId: null,
     addError: "",
     page: null,
   });
@@ -688,6 +716,7 @@ function closeWindow(windowId: string): void {
   windowIconActivity.delete(windowId);
   updateHubAnimation();
   // A configured widget owns the control connections after the last window closes.
+  if (windows.size === 0 && !claudeStart?.launching) claudeStart = null;
   if (windows.size === 0 && !hasTerminalBackgroundWork()) {
     for (const control of controls.values()) {
       cancelControlReconnect(control);
@@ -788,10 +817,6 @@ function clientOptionsFor(connection: TerminalConnection): ClientRecipe | null {
   };
 }
 
-function sshPasswordSecretId(connectionId: string): string {
-  return `terminal.password.${connectionId}`;
-}
-
 /** Failures that retrying can't fix: the user has to verify a key or supply credentials. */
 function sshFailureNeedsUser(failure: SshFailure): boolean {
   return failure.kind === "hostkey-unknown" || failure.kind === "hostkey-mismatch" || failure.kind === "auth";
@@ -877,6 +902,7 @@ function startControl(control: ControlConnection): void {
       // listeners, but a stop() emits synchronously before that).
       if (control.client !== client) return;
       noteSessionListRecency(control, state);
+      noteEndedSessions(control, state);
       control.state = state;
       if (state.phase === "connected") {
         control.reconnectDelayMs = RECONNECT_MIN_DELAY_MS;
@@ -884,6 +910,8 @@ function startControl(control: ControlConnection): void {
         maybeCacheServerName(control, state.serverName);
       }
       if (state.phase === "failed") scheduleControlReconnect(control);
+      if (state.phase === "connected") leaveEndedViews(control, state);
+      continueClaudeStart(control, state);
       renderHubWindows();
     }),
     client.onBell((socket, lastBellAtMs) => {
@@ -1116,7 +1144,7 @@ function createViewWindow(
   viewport: Viewport,
   view: PendingView,
 ): ViewWindow {
-  const { connectionId, socket, label, glyph } = view;
+  const { connectionId, socket, isClaude, label, glyph } = view;
   // Capture the terminal font at open time: the grid dims go into the
   // websocket handshake and the emulator, so they must not change under a
   // live window (a font-setting change applies to the next window).
@@ -1146,6 +1174,8 @@ function createViewWindow(
     menu: null,
     connectionId,
     socket,
+    isClaude,
+    isListed: controls.get(connectionId)?.state?.sessions.some((session) => session.socket === socket) ?? false,
     label,
     glyph,
     client,
@@ -1159,6 +1189,7 @@ function createViewWindow(
     archive: [],
     archiveStart: 0,
     scrollTop: null,
+    sentChoice: null,
     historyFetchInFlight: false,
     needsReconnect: false,
     reconnectTimer: null,
@@ -1173,6 +1204,7 @@ function createViewWindow(
       window.archive = [];
       window.archiveStart = historyNext;
       window.scrollTop = null;
+      window.sentChoice = null;
       window.historyFetchInFlight = false;
       maybePrefetchHistory(window);
       scheduleRender(window);
@@ -1271,10 +1303,70 @@ function windowMenu(window: TerminalWindow): WindowMenu {
       size: { width: window.viewportWidth, height: window.viewportHeight, edges: window.edges, padding: window.padding },
       paintBase: () => paintContent(window),
       isFocused: () => window.focused,
+      longPressVoice: () => sessionVoice(window),
+      takesDirections: () => window.kind === "view" || window.mode === "sessions",
     });
   }
   return window.menu;
 }
+
+/**
+ * What holding the button does in a session: talk to it. Claude Code gets the
+ * words at once; anywhere else they could run as a command, so they are shown
+ * first.
+ */
+function sessionVoice(window: TerminalWindow): LongPressVoice | null {
+  if (window.kind !== "view" || window.client.state().phase !== "attached") return null;
+  if (offeredChoice(window) !== null) return null;
+  const listed = controls.get(window.connectionId)?.state?.sessions.find((session) => session.socket === window.socket);
+  return (listed ? listed.claude : window.isClaude) ? "send" : "review";
+}
+
+/** The highlighted choice, if the session's live screen is on show and waits for one, which moving and tapping then make. */
+function offeredChoice(window: ViewWindow): number | null {
+  if (window.scrollTop !== null) return null;
+  const state = window.client.state();
+  if (state.phase !== "attached") return null;
+  const end = window.emulator.bufferLength(), lines: string[] = [];
+  for (let row = Math.max(0, end - window.gridRows); row < end; row++) lines.push(window.emulator.lineAt(row));
+  return highlightedChoice(lines, window.emulator.cursorVisible());
+}
+
+/**
+ * Whether the view would draw exactly the frame it last submitted, so that a
+ * click answers what the wearer was shown. It can't cover the way to the
+ * glasses: they may show a submitted frame some tens of milliseconds later, and
+ * only the main thread hears when one was delivered.
+ */
+function isShowingLatest(window: ViewWindow): boolean {
+  return planesFingerprint(paint(window)) === window.lastSubmittedFingerprint;
+}
+
+/** How long a click waits for the highlight to follow the arrows. After that they did nothing, as at the end of a list. */
+const ARROW_REPLY_MS = 1000;
+
+/** Answer the question on the screen with a gesture's key. False if there is none, and the gesture means what it always does. */
+function answerChoice(window: ViewWindow, key: SentKey): boolean {
+  const choice = offeredChoice(window);
+  if (choice === null) return false;
+  const sent = window.sentChoice;
+  if (sent?.target === null) return true; // answered, and not redrawn yet
+  const target = sent && Date.now() - sent.atMs < ARROW_REPLY_MS ? sent.target : choice;
+  if (key === "Enter") {
+    if (target !== choice || !isShowingLatest(window)) return true;
+    window.sentChoice = { target: null, atMs: Date.now() };
+  } else {
+    window.sentChoice = { target: target + (key === "ArrowUp" ? -1 : 1), atMs: Date.now() };
+  }
+  window.client.sendInput(sentKeyBytes(key, window.emulator.applicationCursorKeys()));
+  return true;
+}
+
+const CHOOSING_KEYS: Partial<Record<InputEvent["type"], SentKey>> = {
+  "scroll-up": "ArrowUp",
+  "scroll-down": "ArrowDown",
+  click: "Enter",
+};
 
 /** Whether a control's handshake has been accepted (it can list and launch sessions). */
 function isControlConnected(control: ControlConnection): boolean {
@@ -1297,12 +1389,12 @@ function openInNewWindowAction(window: TerminalWindow): (() => void) | null {
     const row = hubMenu(window).selectedItem?.sessionRow;
     if (!row) return null;
     return () => {
-      if (!focusSessionWindow(row.control, row.session)) openViewWindowFor(row.control, row.session);
+      if (!focusSessionWindow(row.control, row.session.socket)) openViewWindow(row.control, sessionToShow(row.session));
     };
   }
   const control = window.hub && controls.get(window.connectionId);
   if (!control) return null;
-  return () => returnToHub(window, () => openViewWindow(control, window.socket, window.label));
+  return () => returnToHub(window, () => openViewWindow(control, window));
 }
 
 function windowMenuItems(window: TerminalWindow): MenuItem[] {
@@ -1317,9 +1409,11 @@ function windowMenuItems(window: TerminalWindow): MenuItem[] {
       },
     });
   }
+  const ends = endableSession(window);
+  if (ends) items.push(endSessionsItem("End session", [ends], () => window.kind === "view" && leaveView(window)));
   items.push(
     submenuItem("Settings", (ctx) => {
-      ctx.stack.push(new WindowMenuLayer("Terminal settings", settingsMenuItems()));
+      ctx.stack.push(new WindowMenuLayer("Terminal settings", settingsMenuItems(window)));
     }),
   );
   if (window.kind === "hub") {
@@ -1334,7 +1428,7 @@ function windowMenuItems(window: TerminalWindow): MenuItem[] {
           label,
           onSelect: (ctx) => {
             ctx.stack.pop();
-            launchFromUi(control, preset);
+            launchFromUi(window, control, preset);
           },
         });
       }
@@ -1354,31 +1448,42 @@ function windowMenuItems(window: TerminalWindow): MenuItem[] {
         },
       });
     }
-    items.push(
-      {
-        label: "Send <Enter>",
+    // With the arrows, a program's own menus can be answered from the glasses.
+    for (const key of ["Enter", "ArrowDown", "ArrowUp", "Escape"] as const) {
+      items.push({
+        label: SENT_KEY_LABELS[key],
         onSelect: (ctx) => {
           ctx.stack.pop();
-          window.client.sendInput("\r");
+          followLiveScreen(window);
+          window.client.sendInput(sentKeyBytes(key, window.emulator.applicationCursorKeys()));
         },
-      },
-      {
-        label: "Send <Esc>",
-        onSelect: (ctx) => {
-          ctx.stack.pop();
-          window.client.sendInput("\u001b");
-        },
-      },
-    );
+      });
+    }
   }
   return items;
+}
+
+type SentKey = "Enter" | "ArrowDown" | "ArrowUp" | "Escape";
+
+const SENT_KEY_LABELS: Record<SentKey, string> = {
+  Enter: "Send <Enter>",
+  ArrowDown: "Send <Down>",
+  ArrowUp: "Send <Up>",
+  Escape: "Send <Esc>",
+};
+
+/** The bytes a terminal sends for a key; the arrows' depend on the program's cursor-key mode. */
+function sentKeyBytes(key: SentKey, applicationCursorKeys: boolean): string {
+  if (key === "Enter") return "\r";
+  if (key === "Escape") return "\u001b";
+  return `\u001b${applicationCursorKeys ? "O" : "["}${key === "ArrowDown" ? "B" : "A"}`;
 }
 
 /**
  * The app's settings (the window menu's Settings submenu). Connections are
  * managed in the hub's Manage Connections section instead.
  */
-function settingsMenuItems(): MenuItem[] {
+function settingsMenuItems(window: TerminalWindow): MenuItem[] {
   return [
     enumSettingMenuItem(terminalDisplayLayoutSetting),
     terminalFontPickerMenuItem(),
@@ -1386,19 +1491,69 @@ function settingsMenuItems(): MenuItem[] {
     textSettingMenuItem(terminalLaunchPresetsSetting),
     toggleSettingMenuItem(terminalAutoReconnectSetting),
     toggleSettingMenuItem(terminalWakeOnBellSetting),
+    // Turning it on takes a page to explain, which only the hub has.
+    ...(window.kind === "hub" ? [skipPermissionsItem(window)] : []),
   ];
 }
 
-function handleInput(window: TerminalWindow, event: InputEvent, frameId: number): void {
+/** The toggle for running Claude Code without its permission prompts. Turning it on says what that risks first. */
+function skipPermissionsItem(window: HubWindow): MenuItem {
+  const setting = terminalClaudeSkipPermissionsSetting;
+  return {
+    ...toggleSettingMenuItem(setting),
+    onSelect: (ctx) => {
+      if (setting.get()) {
+        setting.set(false);
+        return;
+      }
+      ctx.stack.clearToBase();
+      openHubPage(window, {
+        title: "Skip Claude Code's permission prompts?",
+        body: () =>
+          "Claude Code will run any command and change any file on the host as your user, without asking first. " +
+          "A misheard request, or text it reads on a web page, can cost you data.\n\n" +
+          "Only for hosts you can afford to lose. Applies to sessions started from now on.",
+        hint: `click turn on  ${GESTURE_DOUBLE_CLICK} cancel`,
+        onClick: () => {
+          setting.set(true);
+          closeHubPage(window, "sessions");
+        },
+        onBack: () => closeHubPage(window, "sessions"),
+      });
+    },
+  };
+}
+
+/**
+ * Right, which a tilted hand easily makes by accident: opens what the selected
+ * row or the session has a menu for, and never does anything else.
+ */
+function openBeside(window: TerminalWindow): void {
+  if (window.kind === "view") {
+    windowMenu(window).open();
+    return;
+  }
+  const item = syncHubMenu(window).selectedItem;
+  if (item?.sessionRow) windowMenu(window).open(undefined, item.label);
+  else if (item?.opensMenu) item.onSelect?.();
+}
+
+function handleInput(window: TerminalWindow, rawEvent: InputEvent, frameId: number): void {
   if (window.kind === "view") activeViewId = window.windowId;
   // An open window menu owns all input (it closes itself via pop).
   if (window.menu?.isOpen()) {
     void window.menu
-      .handleInput(event)
+      .handleInput(rawEvent)
       .catch((error) => console.error(`terminal menu input failed: ${error}`))
       .then(() => renderAndSubmit(window, frameId));
     return;
   }
+  if (rawEvent.type === "swipe-right" && (window.kind === "view" || window.mode === "sessions")) {
+    openBeside(window);
+    renderAndSubmit(window, frameId);
+    return;
+  }
+  const event = directionalFallback(rawEvent);
   if (event.type === "short-then-long-press") {
     windowMenu(window).open();
     renderAndSubmit(window, frameId);
@@ -1423,6 +1578,11 @@ function handleInput(window: TerminalWindow, event: InputEvent, frameId: number)
       renderAndSubmit(window, frameId);
       return;
     }
+    if (window.kind === "hub" && shownComputer(window)) {
+      showComputer(window, null);
+      renderAndSubmit(window, frameId);
+      return;
+    }
     if (window.kind === "hub" && window.mode === "connections") {
       setHubMode(window, "sessions");
       renderAndSubmit(window, frameId);
@@ -1436,10 +1596,35 @@ function handleInput(window: TerminalWindow, event: InputEvent, frameId: number)
     handleHubInput(window, event, frameId);
     return;
   }
-  // View windows: scroll gestures page through scrollback; text input arrives
-  // via the separate "text-input" message.
+  // View windows: scroll gestures page through scrollback and a tap talks to
+  // the session; text input arrives via the separate "text-input" message.
+  const choosingKey = CHOOSING_KEYS[event.type];
+  if (!choosingKey) {
+    handleViewGesture(window, event, frameId);
+    return;
+  }
+  // Judge the screen as the program last drew it, not a question already gone.
+  const { emulator } = window;
+  emulator.afterWrites(() => {
+    if (emulator !== window.emulator || windows.get(window.windowId) !== window) {
+      frameTimings.finishFrame(frameId, "discarded: terminal view replaced");
+    } else if (answerChoice(window, choosingKey)) {
+      frameTimings.finishFrame(frameId, "discarded: terminal answering a prompt");
+    } else {
+      handleViewGesture(window, event, frameId);
+    }
+  });
+}
+
+function handleViewGesture(window: ViewWindow, event: InputEvent, frameId: number): void {
   if (event.type === "scroll-up" || event.type === "scroll-down") {
     handleViewScroll(window, event.type === "scroll-up" ? -1 : 1, frameId);
+    return;
+  }
+  // Without a session the text would go nowhere, and the window already says why.
+  if (event.type === "click" && window.client.state().phase === "attached") {
+    frameTimings.finishFrame(frameId, "discarded: terminal opening voice input");
+    post({ type: "start-voice-input", windowId: window.windowId });
     return;
   }
   frameTimings.finishFrame(frameId, "discarded: terminal view ignored input");
@@ -1463,15 +1648,18 @@ function handleKey(window: TerminalWindow, event: KeyEvent): void {
     }
     const bytes = encodeTerminalKey(event, window.emulator.applicationCursorKeys());
     if (bytes === null) return;
-    // Typing follows the live screen, as in any terminal emulator.
-    if (window.scrollTop !== null) {
-      window.scrollTop = null;
-      scheduleRender(window);
-    }
+    followLiveScreen(window);
     window.client.sendInput(bytes);
     return;
   }
   post({ type: "key-unhandled", windowId: window.windowId, event });
+}
+
+/** Typing follows the live screen, as in any terminal emulator. */
+function followLiveScreen(window: ViewWindow): void {
+  if (window.scrollTop === null) return;
+  window.scrollTop = null;
+  scheduleRender(window);
 }
 
 /** Top visible absolute line index when following the live bottom. */
@@ -1519,11 +1707,10 @@ function applyHistoryReply(window: ViewWindow, reply: { start: number; oldest: n
 
 type HubItem = {
   label: string;
-  /**
-   * Group heading (host name): drawn unindented and dimmer. Selectable only
-   * when it has an onSelect (launch a shell on that host).
-   */
-  heading?: boolean;
+  /** The computer this row stands for: its icon and name, unindented above its sessions. */
+  host?: ControlConnection;
+  /** A host row's state or next step, after its name. */
+  detail?: string;
   /**
    * Top-level action (Manage Connections, Settings): drawn
    * unindented like a heading but at full brightness, rather than as an
@@ -1532,12 +1719,16 @@ type HubItem = {
   topLevel?: boolean;
   /** Opens a nested menu: a right-edge triangle marks the row. */
   submenu?: boolean;
+  /** Selecting it only opens a menu, which going back closes again. */
+  opensMenu?: boolean;
   /** Session with recent output: an animated indicator marks the row. */
   active?: boolean;
   /** Glyph of the view window showing this session (the number column). */
   openGlyph?: string | null;
   /** The live session this row lists, for the window menu's "Open in new window". */
   sessionRow?: { control: ControlConnection; session: G2MirrorSession };
+  /** The button that starts Claude Code: a taller row with an icon. */
+  claudeButton?: boolean;
   onSelect?: () => void;
 };
 
@@ -1558,12 +1749,23 @@ const HUB_TOP_LEVEL_TEXT_X = HUB_TITLE_INSET_X;
 /** A page of text's body, indented under its title. */
 const PAGE_BODY_INDENT = 6;
 
+/** The Claude button: its icon and the row round it. */
+const CLAUDE_ICON_SIZE = 40;
+const CLAUDE_ROW_HEIGHT = 46;
+const CLAUDE_TEXT_GAP = 14;
+const CLAUDE_HINT = gestureHints([[GESTURE_CLICK, "start"], [GESTURE_LONG_PRESS, "talk"]]);
+
+/** A host's row: its icon (a multiple of the art's 16 pixels), then its name and state. */
+const HOST_ICON_SIZE = 32;
+const HOST_ROW_HEIGHT = 36;
+const HOST_TEXT_GAP = 12;
+
 /** The hub window's list, created on first use so openWindow stays free of paint dependencies. */
 function hubMenu(window: HubWindow): Menu<HubItem> {
   window.list ??= new Menu<HubItem>({
     wrap: false,
     rowGap: 1,
-    getHeight: () => listRowHeight(chromeFont()),
+    getHeight: hubRowHeight,
     isSelectable: (item) => Boolean(item.onSelect),
     onSelect: (item) => item.onSelect?.(),
     draw: drawHubRow,
@@ -1571,10 +1773,38 @@ function hubMenu(window: HubWindow): Menu<HubItem> {
   return window.list;
 }
 
+function hubRowHeight(item: HubItem): number {
+  if (item.claudeButton) return CLAUDE_ROW_HEIGHT;
+  return item.host ? HOST_ROW_HEIGHT : listRowHeight(chromeFont());
+}
+
 function drawHubRow({ image, item, x, y, width, height, selected }: MenuDrawArgs<HubItem>): void {
   const font = chromeFont();
-  if (item.heading || item.topLevel) {
-    const value = selected ? 255 : item.heading ? 140 : 200;
+  if (item.claudeButton) {
+    const icon = renderIcon("bot", CLAUDE_ICON_SIZE);
+    if (icon) image.drawImage(icon, x + HUB_TOP_LEVEL_TEXT_X, y + ((height - CLAUDE_ICON_SIZE) >> 1));
+    const labelFont = getDefaultMediumFont();
+    const textX = x + HUB_TOP_LEVEL_TEXT_X + CLAUDE_ICON_SIZE + CLAUDE_TEXT_GAP;
+    const textY = y + ((height - labelFont.lineHeight - font.lineHeight) >> 1);
+    image.drawText(labelFont, textX, textY, item.label, 255);
+    image.drawText(font, textX, textY + labelFont.lineHeight, CLAUDE_HINT, selected ? 200 : 140);
+    return;
+  }
+  if (item.host) {
+    const icon = renderIcon(item.host.config.icon ?? "terminal", HOST_ICON_SIZE);
+    if (icon) image.drawImage(icon, x + HUB_TOP_LEVEL_TEXT_X, y + ((height - HOST_ICON_SIZE) >> 1));
+    const nameFont = getDefaultMediumFont();
+    const textX = x + HUB_TOP_LEVEL_TEXT_X + HOST_ICON_SIZE + HOST_TEXT_GAP;
+    image.drawText(nameFont, textX, y + ((height - nameFont.lineHeight) >> 1), item.label, selected ? 255 : 200);
+    if (item.detail) {
+      const detailX = textX + nameFont.measureText(item.label) + HOST_TEXT_GAP;
+      const detail = truncateText(font, item.detail, x + width - detailX);
+      image.drawText(font, detailX, y + ((height - font.lineHeight) >> 1), detail, selected ? 200 : 140);
+    }
+    return;
+  }
+  if (item.topLevel) {
+    const value = selected ? 255 : 200;
     image.drawText(font, x + HUB_TOP_LEVEL_TEXT_X, y + HUB_ROW_TEXT_INSET, item.label, value);
     if (item.submenu) drawSubmenuIndicator(image, font, x, y, width, height, value);
     return;
@@ -1591,6 +1821,27 @@ function drawHubRow({ image, item, x, y, width, height, selected }: MenuDrawArgs
     phase: hubAnimationPhase,
     value: selected ? 255 : 200,
   });
+}
+
+/**
+ * The hub's list with its rows brought up to date. Hosts and sessions come and
+ * go by themselves, so the highlight follows its row rather than its place in
+ * the list: a tap must open what was highlighted.
+ */
+function syncHubMenu(window: HubWindow): Menu<HubItem> {
+  const list = hubMenu(window);
+  const selected = list.selectedItem;
+  const items = hubItems(window);
+  const row = selected ? items.findIndex((item) => isSameHubRow(item, selected)) : -1;
+  list.setItems(items, row >= 0 ? row : undefined);
+  return list;
+}
+
+function isSameHubRow(a: HubItem, b: HubItem): boolean {
+  if (a.host || b.host) return a.host?.config.id === b.host?.config.id;
+  if (!a.sessionRow || !b.sessionRow) return !a.sessionRow && !b.sessionRow && a.label === b.label;
+  return a.sessionRow.control.config.id === b.sessionRow.control.config.id
+    && a.sessionRow.session.socket === b.sessionRow.session.socket;
 }
 
 /** Switch the hub between its sections, resetting selection state. */
@@ -1658,7 +1909,7 @@ function openHostKeyPage(window: HubWindow, control: ControlConnection, hostKey:
       `First connection to ${connectionStringHostLabel(control.config.url)}. Its ${hostKeyTypeName(hostKey.type)} host key fingerprint is:\n` +
       `${hostKey.fingerprint}\n\n` +
       `To check it, run this on the host and compare:\nssh-keygen -lf ${hostKeyFile(hostKey.type)}`,
-    hint: `click trust and connect  ${GESTURE_DOUBLE_CLICK} cancel`,
+    hint: gestureHints([[GESTURE_CLICK, "trust and connect"], [GESTURE_DOUBLE_CLICK, "cancel"]]),
     onClick: () => {
       const hostKeys = [...control.config.hostKeys.filter((key) => key !== hostKey.key), hostKey.key];
       control.config.hostKeys = hostKeys;
@@ -1678,7 +1929,7 @@ function openHostKeyChangedPage(window: HubWindow, control: ControlConnection, h
     body: () =>
       `${connectionStringHostLabel(control.config.url)} presented a different host key than the one trusted before: ` +
       `${hostKeyTypeName(hostKey.type)} ${hostKey.fingerprint}\n\n` +
-      "Someone may be intercepting the connection, so Faceclaw won't connect. If the host was reinstalled or its keys " +
+      `Someone may be intercepting the connection, so ${APP_NAME} won't connect. If the host was reinstalled or its keys ` +
       'were regenerated, use "Forget host key" on this connection in Manage Connections, then verify the new fingerprint.',
     hint: `${GESTURE_DOUBLE_CLICK} back`,
     onBack: () => closeHubPage(window, returnMode),
@@ -1696,12 +1947,12 @@ function openPasswordPage(window: HubWindow, control: ControlConnection, rejecte
       const typed = terminalSshPasswordSetting.get();
       return (
         (rejected ? "The host refused the saved password.\n" : "") +
-        `Type the password for ${connectionStringHostLabel(control.config.url)} in the phone app, then click to connect. ` +
+        `Type the password for ${connectionStringHostLabel(control.config.url)} in the phone app, then tap to connect. ` +
         "It is saved encrypted on this phone.\n\n" +
         (typed ? "*".repeat(Math.min(typed.length, 32)) : "(nothing typed yet)")
       );
     },
-    hint: `click connect  ${GESTURE_DOUBLE_CLICK} cancel`,
+    hint: gestureHints([[GESTURE_CLICK, "connect"], [GESTURE_DOUBLE_CLICK, "cancel"]]),
     onClick: () => {
       const password = terminalSshPasswordSetting.get();
       if (!password) return;
@@ -1737,7 +1988,7 @@ function openClientKeyPage(window: HubWindow, intro = ""): void {
           `${key.authorizedKey}\n${key.fingerprint}` +
           (copied ? "\n\nCopied to the phone's clipboard." : "")
         : `Couldn't create this device's key: ${error}`,
-    hint: key ? `click copy to phone clipboard  ${GESTURE_DOUBLE_CLICK} back` : `${GESTURE_DOUBLE_CLICK} back`,
+    hint: key ? gestureHints([[GESTURE_CLICK, "copy to phone clipboard"], [GESTURE_DOUBLE_CLICK, "back"]]) : `${GESTURE_DOUBLE_CLICK} back`,
     onClick: key
       ? () => {
           copyToPhoneClipboard("SSH public key", key!.authorizedKey);
@@ -1758,7 +2009,7 @@ function openClientKeyPage(window: HubWindow, intro = ""): void {
  */
 function orderedSessions(window: HubWindow, control: ControlConnection): G2MirrorSession[] {
   const connectionId = control.config.id;
-  const sessions = control.state?.sessions ?? [];
+  const sessions = (control.state?.sessions ?? []).filter((session) => !endingSessions.has(recencyKey(connectionId, session.socket)));
   const position = new Map<string, number>();
   for (const key of window.sessionOrder) {
     if (!position.has(key)) position.set(key, position.size);
@@ -1787,8 +2038,135 @@ function hubItems(window: HubWindow): HubItem[] {
   return window.mode === "connections" ? hubConnectionItems(window) : hubSessionItems(window);
 }
 
+/** A session, by its host's connection and its own id. */
+type SessionRef = { connectionId: string; socket: string };
+
+/** Being ended, by recencyKey, until their host no longer lists them. */
+const endingSessions = new Set<string>();
+
+/** The session a window's menu is about, if its host can end it: the one on show, or the one selected in the list. */
+function endableSession(window: TerminalWindow): SessionRef | null {
+  const row = window.kind === "hub" ? hubMenu(window).selectedItem?.sessionRow : null;
+  const ref = window.kind === "view"
+    ? { connectionId: window.connectionId, socket: window.socket }
+    : row && { connectionId: row.control.config.id, socket: row.session.socket };
+  return ref && controls.get(ref.connectionId)?.client?.endSession ? ref : null;
+}
+
+/**
+ * A menu row that ends sessions. That can't be undone, so it asks first, on a
+ * page of its own: two quick taps on one row would be a double-tap, going back.
+ */
+function endSessionsItem(label: string, sessions: SessionRef[], beforeEnding?: () => void): MenuItem {
+  return submenuItem(label, (ctx) => {
+    ctx.stack.push(new WindowMenuLayer(`${label}?`, [
+      {
+        label: "End",
+        onSelect: (inner) => {
+          inner.stack.clearToBase();
+          beforeEnding?.();
+          void endSessions(sessions);
+        },
+      },
+    ]));
+  });
+}
+
+async function endSessions(refs: SessionRef[]): Promise<void> {
+  setHubNotice("");
+  for (const { connectionId, socket } of refs) endingSessions.add(recencyKey(connectionId, socket));
+  renderHubWindows();
+  // One at a time: a host only takes so many channels at once.
+  for (const { connectionId, socket } of refs) {
+    try {
+      const ended = controls.get(connectionId)?.client?.endSession?.(socket);
+      await (ended ?? Promise.reject(new Error("Not connected.")));
+    } catch (error) {
+      endingSessions.delete(recencyKey(connectionId, socket));
+      setHubNotice(`Could not end the session: ${error instanceof Error ? error.message : String(error)}`);
+      renderHubWindows();
+    }
+  }
+}
+
+/** Forgets ended sessions once their host stopped listing them; it may use their ids again. */
+function noteEndedSessions(control: ControlConnection, state: G2MirrorState): void {
+  const listed = new Set(state.sessions.map((session) => recencyKey(control.config.id, session.socket)));
+  const own = recencyKey(control.config.id, "");
+  for (const key of endingSessions) if (key.startsWith(own) && !listed.has(key)) endingSessions.delete(key);
+}
+
+/** Leaves sessions that ended, whoever ended them, rather than keep a window on each. */
+function leaveEndedViews(control: ControlConnection, state: G2MirrorState): void {
+  // Only these hosts list all their sessions as soon as they are connected.
+  if (!control.client?.endSession) return;
+  for (const window of [...windows.values()]) {
+    if (window.kind !== "view" || window.connectionId !== control.config.id) continue;
+    const isListed = state.sessions.some((session) => session.socket === window.socket);
+    if (window.isListed && !isListed) leaveView(window);
+    window.isListed ||= isListed;
+  }
+}
+
+/** Away from a session that ended or is about to: to the list it was opened from, or closing its window. */
+function leaveView(view: ViewWindow): void {
+  if (view.hub) returnToHub(view);
+  else post({ type: "close-window-request", windowId: view.windowId });
+}
+
+function sessionItem(window: HubWindow, control: ControlConnection, session: G2MirrorSession): HubItem {
+  return {
+    label: sessionLabel(session),
+    active: isSessionActive(control.config.id, session.socket),
+    openGlyph: viewGlyphForSocket(control.config.id, session.socket),
+    sessionRow: { control, session },
+    onSelect: () => showSession(window, control, sessionToShow(session)),
+  };
+}
+
 function hubSessionItems(window: HubWindow): HubItem[] {
-  const items: HubItem[] = [
+  const computer = shownComputer(window);
+  if (computer) return computerItems(window, computer);
+  const items: HubItem[] = [];
+  if (claudeHosts().length) {
+    items.push({ label: "Claude", claudeButton: true, opensMenu: claudeHosts().length > 1, onSelect: () => startClaude(window) });
+  }
+  const multiHost = controls.size > 1;
+  const canLaunch = launchPresetNames().length > 0;
+  const isTmux = (control: ControlConnection) => clientOptionsFor(control.config)?.kind === "tmux";
+  // Every configured host has a row, in stored order, whatever its connection
+  // state: a connected computer opens a page of its own with its sessions, a
+  // g2mirror host's follow it, any other shows its state, and a tap does what
+  // it needs next. Full management (remove, add) lives in Manage Connections.
+  for (const control of controls.values()) {
+    const name = connectionDisplayName(control.config);
+    if (!isControlConnected(control)) {
+      items.push({ label: name, host: control, ...disconnectedHostAction(window, control) });
+      continue;
+    }
+    if (isTmux(control)) {
+      items.push({
+        label: name,
+        host: control,
+        detail: sessionCount(control),
+        opensMenu: true,
+        onSelect: () => showComputer(window, control),
+      });
+      continue;
+    }
+    items.push({ label: name, host: control, onSelect: canLaunch ? () => launchOnHost(window, control) : undefined });
+    const sessions = orderedSessions(window, control);
+    items.push(...sessions.map((session) => sessionItem(window, control, session)));
+    if (!sessions.length) {
+      items.push({
+        label: multiHost
+          ? "(no live sessions)"
+          : "(no live sessions; run g2mirror <command>)",
+        onSelect: () => control.client?.listSessions(),
+      });
+    }
+  }
+  items.push(
     {
       label: "Manage Connections",
       topLevel: true,
@@ -1798,67 +2176,27 @@ function hubSessionItems(window: HubWindow): HubItem[] {
       label: "Settings",
       topLevel: true,
       submenu: true,
-      onSelect: () => windowMenu(window).open(settingsMenuItems(), "Terminal settings"),
+      opensMenu: true,
+      onSelect: () => windowMenu(window).open(settingsMenuItems(window), "Terminal settings"),
     },
-  ];
-  const multiHost = controls.size > 1;
-  const canLaunch = launchPresetNames().length > 0;
-  const isTmux = (control: ControlConnection) => clientOptionsFor(control.config)?.kind === "tmux";
-  // Every configured host is listed under its own heading, in stored order,
-  // whatever its connection state: a connected host lists its sessions, any
-  // other shows its state on the heading plus a Connect row (unless it is
-  // already connecting). Full management (remove, add) lives in Manage
-  // Connections.
-  for (const control of controls.values()) {
-    const name = connectionDisplayName(control.config);
-    if (!isControlConnected(control)) {
-      items.push({ label: `${name}  (${controlStatusWord(control)})`, heading: true });
-      if (control.sshIssue && control.config.enabled) {
-        items.push({ label: sshIssueAction(control.sshIssue), onSelect: () => openSshIssuePage(window, control) });
-        continue;
-      }
-      const connecting = control.config.enabled && control.state?.phase === "connecting";
-      if (!connecting && clientOptionsFor(control.config)) {
-        // A failure retrying can't fix (tmux missing or too old) says why;
-        // selecting it retries once the host is fixed.
-        const unfixable = control.config.enabled && control.state?.retryable === false;
-        items.push({
-          label: unfixable ? control.state!.status : control.reconnectTimer ? "Connect now" : "Connect",
-          onSelect: () => connectControl(control),
-        });
-      }
-      continue;
-    }
-    items.push({
-      label: name,
-      heading: true,
-      // tmux hosts can always start a shell, presets or not.
-      onSelect: canLaunch || isTmux(control) ? () => launchOnHost(window, control) : undefined,
-    });
-    const sessions = orderedSessions(window, control);
-    for (const session of sessions) {
-      items.push({
-        label: sessionLabel(session),
-        active: isSessionActive(control.config.id, session.socket),
-        openGlyph: viewGlyphForSocket(control.config.id, session.socket),
-        sessionRow: { control, session },
-        onSelect: () => {
-          if (!focusSessionWindow(control, session)) showSessionInHub(window, control, session);
-        },
-      });
-    }
-    if (!sessions.length) {
-      items.push({
-        label: isTmux(control)
-          ? "(no tmux sessions; select the host to start one)"
-          : multiHost
-            ? "(no live sessions)"
-            : "(no live sessions; run g2mirror <command>)",
-        onSelect: () => control.client?.listSessions(),
-      });
-    }
-  }
+  );
   return items;
+}
+
+/** What a host that isn't connected shows beside its name, and what a tap on it does. */
+function disconnectedHostAction(window: HubWindow, control: ControlConnection): Pick<HubItem, "detail" | "onSelect"> {
+  const { enabled } = control.config;
+  if (control.sshIssue && enabled) {
+    return { detail: sshIssueAction(control.sshIssue), onSelect: () => openSshIssuePage(window, control) };
+  }
+  const connecting = enabled && control.state?.phase === "connecting";
+  // A failure retrying can't fix (tmux missing or too old) says why; a tap
+  // retries once the host is fixed.
+  const unfixable = enabled && control.state?.retryable === false;
+  return {
+    detail: unfixable ? control.state!.status : controlStatusWord(control),
+    onSelect: !connecting && clientOptionsFor(control.config) ? () => connectControl(control) : undefined,
+  };
 }
 
 function hubConnectionItems(window: HubWindow): HubItem[] {
@@ -2061,8 +2399,8 @@ function handleHubInput(window: HubWindow, event: InputEvent, frameId: number): 
     frameTimings.finishFrame(frameId, "discarded: terminal page ignored input");
     return;
   }
-  const list = hubMenu(window);
-  list.setItems(hubItems(window));
+  setHubNotice("");
+  const list = syncHubMenu(window);
   switch (event.type) {
     case "scroll-up":
     case "scroll-down":
@@ -2109,16 +2447,33 @@ function viewWindowIdForSocket(connectionId: string, socket: string): string | n
   return null;
 }
 
+/** What a view is opened on: a listed session, or one just started. */
+type SessionToShow = { socket: string; label: string; isClaude: boolean };
+
+function sessionToShow(session: G2MirrorSession): SessionToShow {
+  return { socket: session.socket, label: sessionLabel(session), isClaude: session.claude === true };
+}
+
 /** Focus the window already showing a session; false if it has none. */
-function focusSessionWindow(control: ControlConnection, session: G2MirrorSession): boolean {
-  const windowId = viewWindowIdForSocket(control.config.id, session.socket);
+function focusSessionWindow(control: ControlConnection, socket: string): boolean {
+  const windowId = viewWindowIdForSocket(control.config.id, socket);
   if (!windowId) return false;
   post({ type: "focus-window", windowId });
   return true;
 }
 
-function openViewWindowFor(control: ControlConnection, session: G2MirrorSession): void {
-  openViewWindow(control, session.socket, sessionLabel(session));
+/**
+ * Shows a session where its hub is, so that going back leads to the list and
+ * windows don't pile up; in one of its own if that hub has moved on meanwhile.
+ */
+function showSession(hub: HubWindow, control: ControlConnection, session: SessionToShow): void {
+  if (focusSessionWindow(control, session.socket)) return;
+  if (windows.get(hub.windowId) === hub && hub.mode === "sessions") {
+    hub.menu?.close();
+    showSessionInHub(hub, control, session);
+  } else if (windows.size) {
+    openViewWindow(control, session);
+  }
 }
 
 /**
@@ -2146,16 +2501,17 @@ function replaceWindowContent(outgoing: TerminalWindow, incoming: TerminalWindow
   renderAndSubmit(incoming, 0);
 }
 
-/** A session was selected in the list: show it in the hub's own window. */
-function showSessionInHub(hub: HubWindow, control: ControlConnection, session: G2MirrorSession): void {
+/** Show a session in the hub's own window. */
+function showSessionInHub(hub: HubWindow, control: ControlConnection, session: SessionToShow): void {
   const options = clientOptionsFor(control.config);
   if (!options) return;
-  const label = sessionLabel(session);
+  const { socket, label, isClaude } = session;
   // Tall like a session in its own window (see openViewWindow).
   changeWindowHeight(hub.windowId, "max", (viewport) => {
     const view = createViewWindow(hub.windowId, hub.surfaceId, label, viewport, {
       connectionId: control.config.id,
-      socket: session.socket,
+      socket,
+      isClaude,
       label,
       glyph: "",
       options,
@@ -2211,23 +2567,25 @@ function allocateViewGlyph(): string {
   return "";
 }
 
-function openViewWindow(control: ControlConnection, socket: string, label: string): void {
+function openViewWindow(control: ControlConnection, session: SessionToShow): void {
   const options = clientOptionsFor(control.config);
   if (!options) return;
+  const { socket, label, isClaude } = session;
   const windowId = `terminal:view:${nextViewSerial++}`;
   const glyph = allocateViewGlyph();
-  pendingViews.set(windowId, { connectionId: control.config.id, socket, label, glyph, options });
+  pendingViews.set(windowId, { connectionId: control.config.id, socket, isClaude, label, glyph, options });
   post({
     type: "open-window-request",
     windowId,
     title: label,
     iconLetter: "T",
-    icon: "terminal",
+    icon: isClaude ? "bot" : "terminal",
     iconGlyph: glyph || undefined,
     focus: true,
     // Default to tall sessions; the app display setting can override this.
     heightMode: "max",
     acceptsKeys: true,
+    acceptsDirectional: true,
   });
 }
 
@@ -2241,20 +2599,61 @@ function launchPresetNames(): string[] {
   return names;
 }
 
-/**
- * A host heading in the hub was selected: launch a shell there. With a single
- * launch preset it starts right away; with several, a submenu titled with the
- * host's name picks which.
- */
+/** To a computer's own page, or back from it to the list of them, with its row selected. */
+function showComputer(window: HubWindow, control: ControlConnection | null): void {
+  const left = window.computerId;
+  window.computerId = control?.config.id ?? null;
+  const items = hubItems(window);
+  const row = control ? 0 : items.findIndex((item) => item.host?.config.id === left);
+  hubMenu(window).setItems(items, Math.max(0, row));
+  scheduleRender(window);
+}
+
+/** The computer whose page the hub shows, unless its connection was removed meanwhile. */
+function shownComputer(window: HubWindow): ControlConnection | null {
+  return (window.mode === "sessions" && window.computerId !== null && controls.get(window.computerId)) || null;
+}
+
+/** A computer's page: what runs there and what can be started. Claude comes first: it is what one picks a computer for. */
+function computerItems(window: HubWindow, control: ControlConnection): HubItem[] {
+  if (!isControlConnected(control)) {
+    return [{ label: connectionDisplayName(control.config), host: control, ...disconnectedHostAction(window, control) }];
+  }
+  const sessions = orderedSessions(window, control);
+  const items: HubItem[] = [{ label: "Claude", topLevel: true, onSelect: () => startClaudeOn(window, control) }];
+  if (runningClaude(control)) items.push({ label: "New Claude", topLevel: true, onSelect: () => launchClaudeOn(window, control) });
+  const presets = launchPresetNames();
+  if (!presets.length) items.push({ label: "Shell", topLevel: true, onSelect: () => launchFromUi(window, control, "shell") });
+  for (const preset of presets) {
+    items.push({ label: `Launch ${preset}`, topLevel: true, onSelect: () => launchFromUi(window, control, preset) });
+  }
+  items.push(...sessions.map((session) => sessionItem(window, control, session)));
+  if (sessions.length) {
+    items.push({ label: "End sessions", topLevel: true, submenu: true, opensMenu: true, onSelect: () => openEndMenu(window, control) });
+  }
+  return items;
+}
+
+function openEndMenu(window: HubWindow, control: ControlConnection): void {
+  const sessions = orderedSessions(window, control);
+  const refs = sessions.map(({ socket }) => ({ connectionId: control.config.id, socket }));
+  const items = sessions.map((session, index) => endSessionsItem(sessionLabel(session), [refs[index]!]));
+  if (sessions.length > 1) items.push(endSessionsItem(`End all ${sessions.length}`, refs));
+  windowMenu(window).open(items, "End sessions");
+}
+
+function sessionCount(control: ControlConnection): string | undefined {
+  const count = (control.state?.sessions ?? []).filter(
+    ({ socket }) => !endingSessions.has(recencyKey(control.config.id, socket)),
+  ).length;
+  return count ? `${count} ${count === 1 ? "session" : "sessions"}` : undefined;
+}
+
+/** A g2mirror host's heading was selected: launch its preset, or pick which. */
 function launchOnHost(window: HubWindow, control: ControlConnection): void {
   const presets = launchPresetNames();
-  if (presets.length === 0) {
-    // A tmux host with no presets configured: a new session running the login shell.
-    launchFromUi(control, "shell");
-    return;
-  }
   if (presets.length === 1) {
-    launchFromUi(control, presets[0]!);
+    launchFromUi(window, control, presets[0]!);
     return;
   }
   windowMenu(window).open(
@@ -2262,26 +2661,160 @@ function launchOnHost(window: HubWindow, control: ControlConnection): void {
       label: `Launch ${preset}`,
       onSelect: (ctx) => {
         ctx.stack.pop();
-        launchFromUi(control, preset);
+        launchFromUi(window, control, preset);
       },
     })),
     connectionDisplayName(control.config),
   );
 }
 
-/** Launch started from a menu or list row; failures only get logged. */
-function launchFromUi(control: ControlConnection, preset: string): void {
-  launchAndOpenView(control, preset).catch((error) => {
-    // The hub status line also shows the server's error message.
+/** Launch started from a menu or list row; the hub's status line says how it goes. */
+function launchFromUi(window: HubWindow, control: ControlConnection, preset: string): void {
+  setHubNotice(`Launching ${preset}...`);
+  const launched = control.client?.launchSession(preset) ?? Promise.reject(new Error("Not connected."));
+  launched.then((socket) => {
+    setHubNotice("");
+    showSession(window, control, { socket, label: preset, isClaude: false });
+  }).catch((error) => {
     console.warn(`terminal launch ${preset} failed: ${error}`);
+    setHubNotice(`Could not launch ${preset}: ${error instanceof Error ? error.message : String(error)}`);
   });
+}
+
+/** The hosts Claude Code can be started on, in stored order. */
+function claudeHosts(): ControlConnection[] {
+  return [...controls.values()].filter((control) => clientOptionsFor(control.config)?.kind === "tmux");
+}
+
+/** The Claude session last heard from on a host, if one is running there. */
+function runningClaude(control: ControlConnection): G2MirrorSession | null {
+  const running = (control.state?.sessions ?? []).filter(
+    (session) => session.claude && !endingSessions.has(recencyKey(control.config.id, session.socket)),
+  );
+  return running.reduce<G2MirrorSession | null>(
+    (latest, session) => (latest && (latest.lastOutputAt ?? 0) >= (session.lastOutputAt ?? 0) ? latest : session), null);
+}
+
+/**
+ * The host the Claude button is waiting on, from the press until its session
+ * opens or fails, so a second press doesn't start a second one. The hub's
+ * status line says so all the while.
+ */
+let claudeStart: { window: HubWindow; control: ControlConnection; launching: boolean } | null = null;
+
+function claudeStartStatus(): string {
+  if (!claudeStart) return "";
+  return claudeStart.launching ? "Starting Claude..." : `Connecting to ${connectionDisplayName(claudeStart.control.config)}...`;
+}
+
+/** The Claude button: to Claude Code on a host, asking which if there are several. */
+function startClaude(window: HubWindow): void {
+  const hosts = claudeHosts();
+  if (hosts.length === 1) {
+    startClaudeOn(window, hosts[0]!);
+    return;
+  }
+  windowMenu(window).open(
+    hosts.map((control) => ({
+      label: claudeHostLabel(control),
+      onSelect: (ctx) => {
+        ctx.stack.pop();
+        startClaudeOn(window, control);
+      },
+    })),
+    "Claude",
+  );
+}
+
+/** A host to pick for Claude, with what picking it will find there. */
+function claudeHostLabel(control: ControlConnection): string {
+  const name = connectionDisplayName(control.config);
+  if (runningClaude(control)) return `${name}  (running)`;
+  return isControlConnected(control) ? name : `${name}  (${controlStatusWord(control)})`;
+}
+
+/** To the Claude running on a host, or to a new one there, connecting first if need be. */
+function startClaudeOn(window: HubWindow, control: ControlConnection): void {
+  if (claudeStart?.launching) return;
+  claudeStart = null;
+  setHubNotice("");
+  if (isControlConnected(control)) {
+    const running = runningClaude(control);
+    if (running) showSession(window, control, sessionToShow(running));
+    else launchClaudeOn(window, control);
+    return;
+  }
+  if (control.sshIssue) {
+    openSshIssuePage(window, control);
+    return;
+  }
+  claudeStart = { window, control, launching: false };
+  if (control.state?.phase !== "connecting") connectControl(control);
+  renderHubWindows();
+}
+
+/** The host the Claude button waits on connected, or could not. */
+function continueClaudeStart(control: ControlConnection, state: G2MirrorState): void {
+  if (claudeStart?.control !== control || claudeStart.launching) return;
+  const { window } = claudeStart;
+  if (state.phase === "connected") {
+    startClaudeOn(window, control);
+  } else if (state.phase === "failed" || state.phase === "idle") {
+    claudeStart = null;
+    // One only the user can fix has a page of its own.
+    if (!control.sshIssue) showClaudeFailure(window, control, `Can't reach ${connectionDisplayName(control.config)}.\n${state.status}`);
+  }
+}
+
+function launchClaudeOn(window: HubWindow, control: ControlConnection): void {
+  if (claudeStart?.launching) return;
+  const start = { window, control, launching: true };
+  claudeStart = start;
+  renderHubWindows();
+  const launched = control.client?.launchClaude?.({ skipPermissions: terminalClaudeSkipPermissionsSetting.get() }) ?? Promise.reject(new Error("Not connected."));
+  launched.then((socket) => {
+    claudeStart = null;
+    // Every window was closed meanwhile: the session stays, listed for next time.
+    showSession(window, control, { socket, label: "Claude", isClaude: true });
+  }).catch((error) => {
+    claudeStart = null;
+    showClaudeFailure(window, control, `Could not start Claude.\n${error instanceof Error ? error.message : String(error)}`);
+  });
+}
+
+/** Why Claude did not start, on a page that stays until it is answered; on the status line if that hub shows something else by now. */
+function showClaudeFailure(window: HubWindow, control: ControlConnection, message: string): void {
+  if (windows.get(window.windowId) !== window || window.mode !== "sessions") {
+    setHubNotice(message);
+    return;
+  }
+  window.menu?.close();
+  openHubPage(window, {
+    title: connectionDisplayName(control.config),
+    body: () => message,
+    hint: gestureHints([[GESTURE_CLICK, "try again"], [GESTURE_DOUBLE_CLICK, "back"]]),
+    onClick: () => {
+      closeHubPage(window, "sessions");
+      startClaudeOn(window, control);
+    },
+    onBack: () => closeHubPage(window, "sessions"),
+  });
+}
+
+/** Stands in for the hub's status line until the next input there. */
+let hubNotice = "";
+
+function setHubNotice(notice: string): void {
+  if (notice === hubNotice) return;
+  hubNotice = notice;
+  for (const window of windows.values()) if (window.kind === "hub") scheduleRender(window);
 }
 
 /** Launch a preset on a host and open a view window on the new session. */
 async function launchAndOpenView(control: ControlConnection, preset: string): Promise<string> {
   if (!control.client) throw new Error("Not connected to the g2mirror server.");
   const socket = await control.client.launchSession(preset);
-  openViewWindow(control, socket, preset);
+  openViewWindow(control, { socket, label: preset, isClaude: false });
   return socket;
 }
 
@@ -2307,7 +2840,9 @@ function paintHub(window: HubWindow): GrayImage {
   // The header stays put inside the window's top padding, its title in line
   // with the rows' text. Long statuses get a wrapped block and move the list
   // below it.
-  const title = window.mode === "connections" ? "Terminal - Connections" : "Terminal";
+  const computer = shownComputer(window);
+  const title = computer ? connectionDisplayName(computer.config)
+    : window.mode === "connections" ? "Terminal - Connections" : "Terminal";
   const header = layoutHubHeader(font, title, hubStatusLine(window), { width, padding }, step);
   image.drawText(font, header.titleX, header.titleY, title, 220);
   header.lines.forEach((line, index) => image.drawText(font, header.x, header.y + index * step, line, 170));
@@ -2319,8 +2854,7 @@ function paintHub(window: HubWindow): GrayImage {
     listTop += 2 * step + 6;
   }
 
-  const list = hubMenu(window);
-  list.setItems(hubItems(window));
+  const list = syncHubMenu(window);
   // Selection boxes start at the left padding, above the text line; the menu
   // fills the selected box only while this window has focus (an outline alone
   // means the sidebar owns input), matching the shell convention. The list
@@ -2364,7 +2898,7 @@ function paintAddConnection(window: HubWindow): GrayImage {
   if (window.addError) {
     image.drawText(font, bodyX, draftY + step + 6, window.addError, 150);
   }
-  image.drawText(font, bodyX, height - padding.bottom - font.lineHeight, `click save  ${GESTURE_DOUBLE_CLICK} cancel`, 110);
+  image.drawText(font, bodyX, height - padding.bottom - font.lineHeight, gestureHints([[GESTURE_CLICK, "save"], [GESTURE_DOUBLE_CLICK, "cancel"]]), 110);
   return image;
 }
 
@@ -2404,7 +2938,7 @@ function hubStatusLine(window: HubWindow): string {
   if (window.mode === "connections") {
     return "Select a connection to connect, disconnect, or remove.";
   }
-  return sessionsStatusLine();
+  return claudeStartStatus() || hubNotice || sessionsStatusLine();
 }
 
 /** The sessions view's status line (also published with the session snapshot). */
@@ -2435,6 +2969,7 @@ function drawGridRow(
   text: string,
   value: number,
 ): void {
+  if (hasRtl(text)) return drawRtlGridRow(image, font, cellWidth, rowY, text, value);
   let col = 0;
   for (const char of text) {
     const codePoint = char.codePointAt(0) ?? 32;
@@ -2448,11 +2983,19 @@ function drawGridRow(
   }
 }
 
+/** Where a session's status is written before it has any output to show. */
+const VIEW_STATUS_X = 24;
+const VIEW_STATUS_Y = 110;
+/** Shown where the session's status is when text arrives with nothing to send it to. */
+const NOT_SENT_STATUS = "Not sent: the session is not connected.";
+
 function paintView(window: ViewWindow): GrayImage {
   const image = new GrayImage(window.viewportWidth, window.viewportHeight, 0);
   if (!window.receivedData) {
     const font = chromeFont();
-    image.drawText(font, 24, 110, window.status, 170);
+    const width = window.viewportWidth - 2 * VIEW_STATUS_X;
+    wrapText(font, window.status, width, { breakLongWords: true }).forEach((line, index) =>
+      image.drawText(font, VIEW_STATUS_X, VIEW_STATUS_Y + index * lineStep(font), line, 170));
     return image;
   }
 
@@ -2466,7 +3009,8 @@ function paintView(window: ViewWindow): GrayImage {
   // Draw the cursor only if its line is within the visible window.
   const cursorScreenRow = historyNext + window.emulator.cursorRow() - top;
   if (cursorScreenRow >= 0 && cursorScreenRow < rows) {
-    image.fillRect(window.emulator.cursorCol() * window.cellWidth, cursorScreenRow * window.cellHeight, window.cellWidth, window.cellHeight, 70);
+    const cursorColumn = rtlScreenColumn(window.emulator.lineAt(window.emulator.cursorRow()), window.emulator.cursorCol());
+    image.fillRect(cursorColumn * window.cellWidth, cursorScreenRow * window.cellHeight, window.cellWidth, window.cellHeight, 70);
   }
 
   // Stale content stays visible across a disconnect, so flag it: a status
@@ -2499,7 +3043,8 @@ function paintView(window: ViewWindow): GrayImage {
   }
   if (statusBannerY !== null) {
     image.fillRect(0, statusBannerY, window.viewportWidth, statusBannerHeight, 0);
-    image.drawText(statusFont, 0, centeredTextY(statusFont, statusBannerY, statusBannerHeight), window.status, 170);
+    image.drawText(statusFont, 0, centeredTextY(statusFont, statusBannerY, statusBannerHeight),
+      truncateText(statusFont, window.status, window.viewportWidth), 170);
   }
   return image;
 }
@@ -2561,6 +3106,7 @@ function renderAndSubmit(window: TerminalWindow, inputFrameId: number): void {
       frameTimings.span(frameId, "prepareFrameDraws", () => prepareFrameDraws(draws)),
     );
     window.lastSubmittedFingerprint = fingerprint;
+    if (window.kind === "view" && window.sentChoice?.target === null) window.sentChoice = null;
   } catch (error) {
     frameTimings.finishFrame(frameId, "discarded: terminal render failed");
     console.error(`terminal worker render failed: ${error}`);

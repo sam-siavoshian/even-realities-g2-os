@@ -2,12 +2,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { loader } = require('./helpers/load-typescript.cjs');
 const { bordered, unbordered } = require('./helpers/viewport.cjs');
+const { directionalFallback } = loader({}, {})('app/ui/gestures.ts');
 
 const HUB = 'terminal:hub';
 // Framed windows: the shell's messages carry what each edge touches and its padding.
 const MIN = bordered(552, 260);
 const MAX = bordered(552, 452);
 const font = { lineHeight: 12, measureText: (text) => text.length * 6, getGlyph: () => null };
+const terminalFont = { ...font, getGlyph: (codePoint) => ({ codePoint, bbxWidth: 6 }) };
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 // A recording stand-in for the worker's images: enough to see what a frame shows.
@@ -21,6 +23,10 @@ function fakeImageModule() {
       return new Proxy(this, { get: (target, key) => (key in target ? target[key] : () => {}) });
     }
     drawText(_font, x, y, text) { this.texts.push(text); this.positions.push([text, x, y]); }
+    drawGlyph(_font, glyph, x, y) {
+      const row = y / terminalFont.lineHeight;
+      this.texts[row] = (this.texts[row] ?? '').padEnd(x / glyph.bbxWidth) + String.fromCodePoint(glyph.codePoint);
+    }
     drawMenuSelection(row) { this.texts.push(...row.texts.map((text) => `[${text}]`)); }
   }
   return { GrayImage };
@@ -28,8 +34,9 @@ function fakeImageModule() {
 
 // Runs the real worker against the shell's message protocol, stubbing only what
 // sits behind it: the websocket client, the emulator, the display and the menu host.
-function terminal({ sessions = ['vim', 'top'], presets = '', bellWake = true } = {}) {
-  const replies = [], clients = [], frames = [], menus = [];
+// `hosts`: the sessions of each of several computers, by name; otherwise there is one, 'c1', with `sessions`.
+function terminal({ sessions = ['vim', 'top'], hosts = { c1: sessions }, presets = '', bellWake = true, launchSession, scrollback = 0, tmux = false, unendable = null, screen = [], realEmulator = false } = {}) {
+  const replies = [], clients = [], frames = [], menus = [], linesRead = [], ended = [], launchedOn = [], claudeOptions = [];
   const global = { postMessage: (message) => replies.push(message) };
 
   class FakeClient {
@@ -40,9 +47,10 @@ function terminal({ sessions = ['vim', 'top'], presets = '', bellWake = true } =
       this.sent = [];
       this.listeners = { state: [], bell: [], activity: [] };
       this.statusText = 'Connected.';
+      this.phase = 'connected';
       clients.push(this);
     }
-    state() { return { phase: this.stopped ? 'idle' : 'connected', status: this.statusText, serverName: 'host', sessions: sessions.map((title) => ({ socket: title, title, cwdHint: '' })) }; }
+    state() { return { phase: this.stopped ? 'idle' : this.attached ? 'attached' : this.phase, status: this.statusText, serverName: 'host', sessions: (hosts[this.options.stateKey] ?? sessions).map((title, index) => ({ socket: title, title, cwdHint: '', claude: title.startsWith('claude'), lastOutputAt: index })) }; }
     start() { this.stopped = false; this.listeners.state.forEach((listener) => listener(this.state())); }
     stop() { this.stopped = true; }
     setViewport(cols, rows) { this.viewport = [cols, rows]; }
@@ -50,45 +58,61 @@ function terminal({ sessions = ['vim', 'top'], presets = '', bellWake = true } =
     sendInput(text) { this.sent.push(text); }
     submitInput(text) { this.sent.push(text); }
     listSessions() {}
+    launchSession(preset) { return launchSession(preset); }
+    launchClaude(options) { launchedOn.push(this.options.stateKey); claudeOptions.push({ ...options }); return launchSession('Claude'); }
+    get endSession() { return tmux ? async (socket) => { if (socket === unendable) throw new Error('no channel'); ended.push(socket); } : undefined; }
     view() {}
     requestHistory() {}
     onStateChange(listener) { this.listeners.state.push(listener); return () => {}; }
     onBell(listener) { this.listeners.bell.push(listener); return () => {}; }
     onTitle() { return () => {}; }
     onActivity(listener) { this.listeners.activity.push(listener); return () => {}; }
-    onSnapshot() { return () => {}; }
+    onSnapshot(listener) { this.snapshot = listener; return () => {}; }
     onHistoryLines() { return () => {}; }
     onSessionAttached() { return () => {}; }
-    onTerminalData() { return () => {}; }
+    onTerminalData(listener) { this.terminalData = listener; return () => {}; }
     onSessionDetached() { return () => {}; }
   }
 
   class FakeEmulator {
+    applicationCursorKeys() { return false; }
+    cursorVisible() { return true; }
+    afterWrites(run) { run(); }
     dispose() { this.disposed = true; }
     write() {}
     reset() {}
-    bufferLength() { return 0; }
-    lineAt() { return ''; }
+    bufferLength() { return scrollback || screen.length; }
+    lineAt(index) { linesRead.push(index); return screen[index] ?? ''; }
     cursorRow() { return 0; }
     cursorCol() { return 0; }
   }
 
-  // Click runs the first item, the way the real menu does at its initial selection.
+  // A stack of menu pages, moved through and picked from the way the real one is.
   class FakeWindowMenu {
-    constructor(options) { this.options = options; this.opened = null; menus.push(this); }
-    isOpen() { return this.opened !== null; }
-    open(items = this.options.items()) { this.opened = items; }
-    close() { this.opened = null; }
+    constructor(options) { this.options = options; this.pages = []; menus.push(this); }
+    get opened() { return this.pages.at(-1)?.items ?? null; }
+    set opened(items) { this.pages = items ? [{ items, row: 0 }] : []; }
+    isOpen() { return this.pages.length > 0; }
+    open(items = this.options.items(), title = this.options.title()) { this.pages = [{ items, title, row: 0 }]; }
+    close() { this.pages = []; }
     resize(size) { this.options.size = size; }
     paint() { this.options.items(); return [this.options.paintBase()]; }
-    async handleInput(event) {
-      if (event.type === 'click') {
-        await this.opened[0].onSelect({ stack: { pop: () => { this.opened = null; }, push() {} } });
+    async handleInput(rawEvent) {
+      const { type } = directionalFallback(rawEvent), page = this.pages.at(-1);
+      if (type === 'scroll-down') page.row = (page.row + 1) % page.items.length;
+      if (type === 'double-click') this.pages.pop();
+      if (type === 'click') {
+        await page.items[page.row].onSelect({ stack: {
+          pop: () => { this.pages.pop(); },
+          push: ({ title, items }) => { this.pages.push({ items, title, row: 0 }); },
+          clearToBase: () => this.close(),
+        } });
       }
     }
   }
 
   const setting = (value) => ({ id: 'setting', get: () => value, set() {} });
+  const skipPermissions = { id: 'skip', value: false, get: () => skipPermissions.value, set: (value) => { skipPermissions.value = value; } };
   const image = fakeImageModule();
   const load = loader({ global, setTimeout, clearTimeout, setInterval, clearInterval }, {
     '@nativescript/core/globals': {},
@@ -102,10 +126,12 @@ function terminal({ sessions = ['vim', 'top'], presets = '', bellWake = true } =
     },
     '../../graphics/glyph-wire': { prepareFrameDraws: () => null },
     '../../graphics/ui-fonts': {
-      getDefaultSmallFont: () => font,
-      getTerminalFontConfig: () => ({ font, cellWidth: 6, cellHeight: 12 }),
+      getDefaultSmallFont: () => font, getDefaultMediumFont: () => font,
+      getTerminalFontConfig: () => ({ font: terminalFont, cellWidth: 6, cellHeight: 12 }),
     },
-    '../../graphics/icons': { TERMINAL_ICON_GLYPHS: ['1', '2', '3'] },
+    '../../graphics/icons': { renderIcon: () => null, TERMINAL_ICON_GLYPHS: ['1', '2', '3'] },
+    // The stand-in images can't be drawn into a scroll's strip.
+    './menu-scroll-motion': { MenuScrollMotion: class { navigate() {} bounce() {} paint() {} cancel() {} } },
     '../../native/frame-timings': {
       startFrame: () => 1, finishFrame() {}, logFrame() {},
       span: (_frame, _name, run) => run(), runWithFrame: (_frame, run) => run(),
@@ -115,37 +141,38 @@ function terminal({ sessions = ['vim', 'top'], presets = '', bellWake = true } =
         submitSurfaceFrame: ({ texts, positions }, surfaceId, _x, _y, width, height) => frames.push({ surfaceId, width, height, texts, positions }),
       }),
     },
-    '../../ui/gestures': { GESTURE_DOUBLE_CLICK: 'double-tap' },
+    '../../ui/gestures': { directionalFallback, GESTURE_DOUBLE_CLICK: 'double-tap', gestureHints: (hints) => hints.map(([, what]) => what).join(' ') },
     '../../native/g2mirror-client': { G2MirrorClient: FakeClient },
     '../../native/ssh': {
       copyToPhoneClipboard() {}, describeSshFailure: (failure) => failure.message, getSshSecret: () => '',
       openSshChannel() { throw new Error('no SSH in this test'); }, removeSshSecret() {}, setSshSecret() {},
       sshClientKey: () => ({ authorizedKey: 'ecdsa-sha2-nistp256 AAAA test', fingerprint: 'SHA256:test' }),
     },
-    './tmux-client': { TmuxClient: class {} },
+    './tmux-client': { TmuxClient: FakeClient },
     '../../native/settings-store': { onSettingsStoreChanged() {} },
     '../../ui/dashboard-settings': {
-      enumSettingMenuItem() {}, textSettingMenuItem() {}, toggleSettingMenuItem() {},
+      enumSettingMenuItem: (choice) => ({ label: choice.id }), textSettingMenuItem: (text) => ({ label: text.id }), toggleSettingMenuItem: (toggled) => ({ label: toggled.id }),
       terminalAutoReconnectSetting: setting(false),
+      terminalClaudeSkipPermissionsSetting: skipPermissions,
       terminalDisplayLayoutSetting: setting('default'),
       terminalLaunchPresetsSetting: setting(presets),
       terminalNewConnectionSetting: setting(''),
       terminalSshPasswordSetting: setting(''),
       terminalWakeOnBellSetting: setting(bellWake),
     },
-    '../../ui/font-picker': { terminalFontPickerMenuItem() {} },
+    '../../ui/font-picker': { terminalFontPickerMenuItem: () => ({ label: 'Font' }) },
     './connections': {
       TERMINAL_CONNECTIONS_KEY: 'terminal.connections',
       connectionDisplayName: (config) => config.id,
-      loadConnections: () => [{ id: 'c1', url: 'ok', serverName: 'host', enabled: true }],
+      loadConnections: () => Object.keys(hosts).map((id) => ({ id, url: 'ok', serverName: 'host', enabled: true })),
       parseConnectionString: () => ({ host: 'host' }),
-      parseAnyConnectionString: () => ({ kind: 'g2mirror', secure: false, host: 'host', port: 8737, authToken: 'token' }),
+      parseAnyConnectionString: () => tmux ? { kind: 'ssh', user: 'me', host: 'host', port: 22 } : { kind: 'g2mirror', secure: false, host: 'host', port: 8737, authToken: 'token' },
       connectionStringHostLabel: () => 'host',
       saveConnections() {}, updateConnection() {},
     },
-    './terminal-emulator': { TerminalEmulator: FakeEmulator },
+    ...(realEmulator ? { '@xterm/headless': require('@xterm/headless') } : { './terminal-emulator': { TerminalEmulator: FakeEmulator } }),
     '../../ui/menu': { drawSubmenuIndicator() {}, submenuItem: (label, onSelect) => ({ label, onSelect }) },
-    '../../ui/window-menu': { WindowMenu: FakeWindowMenu, WindowMenuLayer: class {} },
+    '../../ui/window-menu': { WindowMenu: FakeWindowMenu, WindowMenuLayer: class { constructor(title, items) { Object.assign(this, { title, items }); } } },
     '../../ui/shell/geometry': { appViewportSize: () => MAX },
   });
   load('app/apps/terminal/terminal-app.worker.ts');
@@ -158,16 +185,26 @@ function terminal({ sessions = ['vim', 'top'], presets = '', bellWake = true } =
   };
   const repliesOf = (type) => replies.filter((reply) => reply.type === type);
   return {
-    clients, frames, replies, menus, send, input, openWindow, repliesOf,
+    clients, frames, replies, sessions, linesRead, ended, launchedOn, claudeOptions, skipPermissions, screen, menus, send, input, openWindow, repliesOf,
     lastFrame: () => frames[frames.length - 1],
     // Where the last frame drew a line of text, as [x, y].
     textAt: (text) => frames[frames.length - 1].positions.find((entry) => entry[0] === text).slice(1),
     clearReplies: () => { replies.length = 0; },
     openMenu: (windowId = HUB) => input('short-then-long-press', windowId),
     menuLabels: () => Array.from(menus.find((menu) => menu.isOpen()).opened, (item) => item.label),
+    menuTitle: () => menus.find((menu) => menu.isOpen()).pages.at(-1).title,
+    /** Moves to a row of the open menu with a hand's gestures, and pinches. */
+    pick: async (label, windowId = HUB) => {
+      const page = menus.find((menu) => menu.isOpen()).pages.at(-1);
+      const row = page.items.findIndex((item) => item.label === label);
+      assert.ok(row >= 0, `${label} in ${page.items.map((item) => item.label)}`);
+      while (page.row !== row) input('swipe-down', windowId);
+      input('click', windowId);
+      await tick();
+    },
     closeMenu: () => menus.forEach((menu) => menu.close()),
-    // Past Manage Connections and Settings to the first session row.
-    selectFirstSession: () => { input('scroll-down'); input('scroll-down'); },
+    // Without a Claude button (tmux hosts have one) the list starts on the first session row.
+    selectFirstSession: () => {},
     answerHeight: (viewport, windowId = HUB) => send({ type: 'resize-window', windowId, viewport }),
   };
 }
@@ -218,6 +255,69 @@ test('text input reaches the session shown in place', () => {
   const t = hubShowingSession();
   t.send({ type: 'text-input', windowId: HUB, text: 'ls' });
   assert.deepEqual(t.clients[1].sent, ['ls']);
+});
+
+test('sending text while scrolled back returns to the live screen', async () => {
+  const t = terminal({ scrollback: 500 });
+  t.openWindow(HUB, MIN); t.selectFirstSession(); t.input('click'); t.answerHeight(MAX);
+  t.clients[1].snapshot(0, 0);
+  t.clients[1].terminalData('output');
+  // Whether the session's last line is on screen after this.
+  const atBottom = async (step) => {
+    step();
+    t.linesRead.length = 0; // a step may look at the screen itself; the paint comes later
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(t.linesRead.length, 'it painted');
+    return t.linesRead.includes(499);
+  };
+  assert.equal(await atBottom(() => t.input('scroll-up')), false);
+  assert.equal(await atBottom(() => t.send({ type: 'text-input', windowId: HUB, text: 'ls' })), true);
+});
+
+test('text for a session that lost its connection is not dropped in silence', async () => {
+  const t = hubShowingSession(), client = t.clients[1];
+  client.stopped = true;
+  t.send({ type: 'text-input', windowId: HUB, text: 'ls' });
+  assert.deepEqual(client.sent, []);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(t.lastFrame().texts.some((text) => text.includes('Not sent')), t.lastFrame().texts.join('|'));
+});
+
+test('text sent to the session list says to open a session first', async () => {
+  const t = hubShowingList();
+  t.send({ type: 'text-input', windowId: HUB, text: 'ls' });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(t.lastFrame().texts.includes('Open a session to send it text.'));
+  t.input('scroll-down');
+  assert.ok(!t.lastFrame().texts.includes('Open a session to send it text.'), 'the next input clears it');
+});
+
+test('the highlight stays on its session when one above it goes away', () => {
+  const t = terminal({ sessions: ['vim', 'top', 'claude'] });
+  t.openWindow(HUB, MIN);
+  t.selectFirstSession();
+  t.input('scroll-down');
+  const picked = t.lastFrame().texts.find((text) => text.startsWith('['));
+  assert.equal(picked, '[top]');
+  t.sessions.shift();
+  t.clients[0].listeners.state.forEach((listener) => listener(t.clients[0].state()));
+  t.input('click');
+  t.answerHeight(MAX);
+  assert.ok(picked.includes(t.clients[1].attached), `${t.clients[1].attached} opened, ${picked} was highlighted`);
+});
+
+test('launching a session says so, and says why when it fails', async () => {
+  let fail;
+  const t = terminal({ presets: 'claude', launchSession: () => new Promise((_resolve, reject) => { fail = reject; }) });
+  t.openWindow(HUB, MIN);
+  t.selectFirstSession();
+  // With a preset to launch, the host's own heading is the first row there.
+  t.input('click');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(t.lastFrame().texts.includes('Launching claude...'), t.lastFrame().texts.join('|'));
+  fail(new Error('no such preset'));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.match(t.lastFrame().texts.join('|'), /Could not launch claude: (Error: )?no such preset/);
 });
 
 test('double-tap in a session shown in place goes back to the list, not the sidebar', () => {
@@ -276,15 +376,16 @@ test('the window menu leads with Open in new window only while a session is sele
   const t = terminal();
   t.openWindow(HUB, MIN);
   t.openMenu();
+  assert.deepEqual(t.menuLabels().slice(0, 2), ['Open in new window', 'Settings']);
+  t.closeMenu();
+  t.input('scroll-down');
+  t.input('scroll-down');
+  t.openMenu();
   assert.equal(t.menuLabels()[0], 'Settings', 'Manage Connections is selected');
   t.closeMenu();
   t.input('scroll-down');
   t.openMenu();
   assert.equal(t.menuLabels()[0], 'Settings', 'Settings is selected');
-  t.closeMenu();
-  t.input('scroll-down');
-  t.openMenu();
-  assert.deepEqual(t.menuLabels().slice(0, 2), ['Open in new window', 'Settings']);
 });
 
 test('Open in new window on a selected session opens a window and leaves the list up', async () => {
@@ -529,4 +630,464 @@ test('the shell host resizes the surface before answering with the new viewport'
   worker.onmessage({ data: { type: 'set-height-mode', windowId: HUB, heightMode: 'max' } });
   await tick();
   assert.equal(surfaces.length, count);
+});
+
+// ---- the Claude button (tmux hosts) ----
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+const emitState = (client) => client.listeners.state.forEach((listener) => listener(client.state()));
+/** What the window at `index` in opening order does with a held button. */
+const voiceOf = (t, index) => t.menus[index].options.longPressVoice();
+
+test('the Claude button is the first row: one tap starts one session and lands in it, ready to talk', async () => {
+  const launches = [];
+  let launched;
+  const t = terminal({ tmux: true, launchSession: (what) => { launches.push(what); return new Promise((resolve) => { launched = resolve; }); } });
+  t.openWindow(HUB, MIN);
+  assert.ok(t.lastFrame().texts.includes('[Claude]'), 'and selected');
+  t.input('click');
+  t.input('click');
+  t.input('scroll-down');
+  await settle();
+  assert.deepEqual(launches, ['Claude'], 'a second tap meanwhile starts nothing');
+  assert.ok(t.lastFrame().texts.includes('Starting Claude...'), 'it says so until it has, whatever is done meanwhile');
+  launched('%7');
+  await settle();
+  t.answerHeight(MAX);
+  assert.deepEqual(t.repliesOf('open-window-request'), [], 'no window is added');
+  assert.equal(t.clients[1].attached, '%7');
+  assert.equal(voiceOf(t, t.menus.length - 1), 'send', 'before the host has listed the session');
+  t.input('swipe-left');
+  t.answerHeight(MIN);
+  assert.ok(t.lastFrame().texts.includes('Terminal'), 'back is the list');
+  assert.ok(!t.lastFrame().texts.includes('Starting Claude...'));
+});
+
+test('the Claude button asks which computer, says how each is, and goes back to a Claude already running there', async () => {
+  const t = terminal({ tmux: true, hosts: { mac: ['zsh'], linux: ['claude old', 'fish', 'claude new'], mini: [] }, launchSession: () => Promise.resolve('%7') });
+  t.openWindow(HUB, MIN);
+  t.clients[2].phase = 'failed'; emitState(t.clients[2]);
+  t.input('click');
+  assert.deepEqual(t.menuLabels(), ['mac', 'linux  (running)', 'mini  (failed)'], 'one that is off can be picked too');
+  await t.pick('linux  (running)');
+  t.answerHeight(MAX);
+  assert.deepEqual(t.launchedOn, []);
+  assert.equal(t.clients[3].attached, 'claude new', 'the one last heard from');
+  t.input('double-click');
+  t.answerHeight(MIN);
+  highlight(t, 'Claude');
+  t.input('click');
+  await t.pick('mac');
+  assert.deepEqual(t.launchedOn, ['mac']);
+});
+
+test('picking another computer while the first is being connected gives up on the first', async () => {
+  const t = terminal({ tmux: true, hosts: { mac: [], mini: [] }, launchSession: () => Promise.resolve('%7') });
+  t.openWindow(HUB, MIN);
+  t.clients[0].phase = 'connecting'; emitState(t.clients[0]);
+  t.input('click');
+  await t.pick('mac  (connecting)');
+  t.input('click');
+  await t.pick('mini');
+  t.clients[0].phase = 'connected'; emitState(t.clients[0]);
+  await settle();
+  assert.deepEqual(t.launchedOn, ['mini']);
+});
+
+test('the Claude button connects first when the host is not up yet, then starts once', async () => {
+  const launches = [];
+  const t = terminal({ tmux: true, launchSession: (what) => { launches.push(what); return Promise.resolve('%7'); } });
+  t.openWindow(HUB, MIN);
+  const control = t.clients[0];
+  control.phase = 'connecting'; emitState(control);
+  t.input('click');
+  await settle();
+  assert.deepEqual(launches, []);
+  assert.ok(t.lastFrame().texts.includes('Connecting to c1...'), t.lastFrame().texts.join('|'));
+  control.phase = 'connected'; emitState(control); emitState(control);
+  await settle();
+  assert.deepEqual(launches, ['Claude']);
+  assert.equal(t.repliesOf('set-height-mode').length, 1);
+});
+
+test('a host the Claude button cannot reach, or that cannot start it, says so and leaves nothing pending', async () => {
+  const launches = [];
+  const t = terminal({ tmux: true, sessions: [], launchSession: (what) => { launches.push(what); return Promise.reject(new Error('no tmux')); } });
+  t.openWindow(HUB, MIN);
+  const control = t.clients[0];
+  control.phase = 'connecting'; emitState(control);
+  t.input('click');
+  control.phase = 'failed'; control.statusText = 'Timed out.'; emitState(control);
+  await settle();
+  assert.match(t.lastFrame().texts.join(' '), /Can't reach c1\. Timed out\./);
+  t.input('scroll-down');
+  assert.match(t.lastFrame().texts.join(' '), /Can't reach c1\./, 'a stray move does not take the reason away');
+  control.phase = 'connected'; emitState(control);
+  await settle();
+  assert.deepEqual(launches, [], 'connecting later on its own starts nothing');
+  t.input('click');
+  await settle();
+  assert.match(t.lastFrame().texts.join(' '), /Could not start Claude\. (Error: )?no tmux/);
+  t.input('click');
+  await settle();
+  assert.equal(launches.length, 2, 'it can be tried again');
+});
+
+test('closing Terminal while the Claude button waits for its host calls the start off', async () => {
+  const launches = [];
+  const t = terminal({ tmux: true, launchSession: (what) => { launches.push(what); return Promise.resolve('%7'); } });
+  t.openWindow(HUB, MIN);
+  const control = t.clients[0];
+  control.phase = 'connecting'; emitState(control);
+  t.input('click');
+  t.send({ type: 'close-window', windowId: HUB });
+  control.phase = 'connected'; emitState(control);
+  await settle();
+  assert.deepEqual(launches, []);
+});
+
+test('a g2mirror host has no Claude button', () => {
+  const t = terminal();
+  t.openWindow(HUB, MIN);
+  assert.ok(!t.lastFrame().texts.some((text) => text.includes('Claude')));
+});
+
+test('holding the button talks to a session: Claude Code gets the words at once, others after a look', () => {
+  for (const [title, voice] of [['claude', 'send'], ['vim', 'review']]) {
+    const t = terminal({ tmux: true, sessions: [title] });
+    t.openWindow(HUB, MIN);
+    assert.equal(voiceOf(t, 0), null, 'the list has nothing to talk to');
+    openComputer(t, 'c1');
+    highlight(t, title);
+    t.input('click');
+    t.answerHeight(MAX);
+    assert.equal(voiceOf(t, t.menus.length - 1), voice);
+    t.clients[1].stopped = true;
+    assert.equal(voiceOf(t, t.menus.length - 1), null, 'nor has a session that lost its connection');
+  }
+});
+
+test('the session menu sends the keys a program\'s own menus need', async () => {
+  const t = hubShowingSession();
+  for (const [label, bytes] of [['Send <Enter>', '\r'], ['Send <Down>', '\u001b[B'], ['Send <Up>', '\u001b[A'], ['Send <Esc>', '\u001b']]) {
+    t.openMenu();
+    const menu = t.menus.find((candidate) => candidate.isOpen());
+    await menu.opened.find((item) => item.label === label).onSelect({ stack: { pop: () => { menu.opened = null; } } });
+    assert.equal(t.clients[1].sent.at(-1), bytes, label);
+  }
+});
+
+const listing = (t) => t.clients[0].listeners.state.forEach((listener) => listener(t.clients[0].state()));
+/** Goes through the list from its top until its highlighted row starts with `label`. */
+function highlight(t, label) {
+  for (let i = 0; i < 20 && !t.lastFrame().texts.includes('[Claude]'); i++) t.input('scroll-up');
+  for (let i = 0; i < 20 && !t.lastFrame().texts.some((text) => text.startsWith(`[${label}`)); i++) t.input('scroll-down');
+  assert.ok(t.lastFrame().texts.some((text) => text.startsWith(`[${label}`)), t.lastFrame().texts.join('|'));
+}
+
+/** From the list of computers to the page of one. */
+function openComputer(t, name) {
+  highlight(t, name);
+  t.input('click');
+  assert.equal(t.lastFrame().texts[0], name, 'titled with its name');
+}
+/** The rows on show, without the title and status line. */
+const rowsOf = (t) => Array.from(t.lastFrame().texts.slice(2), (text) => text.replace(/^\[(.*)\]$/, '$1'));
+
+test('sessions are listed only on the page of the computer they run on', () => {
+  const t = terminal({ tmux: true, hosts: { mac: ['zsh'], linux: ['fish', 'top'], mini: [] } });
+  t.openWindow(HUB, MIN);
+  const all = () => t.lastFrame().texts.join('|');
+  assert.doesNotMatch(all(), /zsh|fish|top/);
+  assert.match(all(), /mac\|1 session\|.*linux\|2 sessions\|.*mini\|/);
+  openComputer(t, 'linux');
+  assert.match(all(), /fish/);
+  assert.match(all(), /top/);
+  assert.doesNotMatch(all(), /zsh/);
+  t.input('double-click');
+  assert.deepEqual(t.repliesOf('yield-focus'), [], 'back is the list of computers first');
+  assert.ok(t.lastFrame().texts.includes('[linux]'), 'on the one just left');
+  t.input('swipe-right');
+  assert.equal(t.lastFrame().texts[0], 'linux', 'a hand goes in to the right');
+  t.input('swipe-left');
+  t.input('swipe-left');
+  assert.equal(t.repliesOf('yield-focus').length, 1);
+});
+
+test('a computer that goes away while its page is up says so, and its sessions come back with it', () => {
+  const t = terminal({ tmux: true, sessions: ['vim'] });
+  t.openWindow(HUB, MIN);
+  openComputer(t, 'c1');
+  t.clients[0].phase = 'failed'; emitState(t.clients[0]);
+  t.input('scroll-down');
+  assert.doesNotMatch(t.lastFrame().texts.join('|'), /vim|Shell/);
+  assert.match(t.lastFrame().texts.join('|'), /failed/);
+  t.clients[0].phase = 'connected'; emitState(t.clients[0]);
+  t.input('scroll-down');
+  assert.match(t.lastFrame().texts.join('|'), /vim/);
+});
+
+test('a computer opens its page, with Claude first and a shell only when asked for', async () => {
+  const launches = [];
+  const t = terminal({ tmux: true, sessions: ['claude', 'vim'], launchSession: (what) => { launches.push(what); return Promise.resolve('%9'); } });
+  t.openWindow(HUB, MIN);
+  openComputer(t, 'c1');
+  assert.deepEqual(launches, [], 'nothing starts by picking the computer');
+  assert.deepEqual(rowsOf(t).slice(0, 5), ['Claude', 'New Claude', 'Shell', 'claude', 'vim'], 'its sessions follow');
+  highlight(t, 'New Claude');
+  t.input('click');
+  await settle();
+  assert.deepEqual(launches, ['Claude'], 'though one is running');
+  t.answerHeight(MAX);
+  t.input('double-click');
+  t.answerHeight(MIN);
+  assert.equal(t.lastFrame().texts[0], 'c1', 'back on its page');
+  highlight(t, 'Shell');
+  t.input('click');
+  await settle();
+  t.answerHeight(MAX);
+  assert.deepEqual(launches, ['Claude', 'shell']);
+  assert.deepEqual(t.repliesOf('open-window-request'), []);
+});
+
+test('with a hand alone: End all ends a computer\'s sessions after one question, and only that computer\'s', async () => {
+  const t = terminal({ tmux: true, hosts: { mac: ['zsh'], linux: ['fish', 'claude', 'top'] } });
+  t.openWindow(HUB, MIN);
+  for (let i = 0; i < 20 && !t.lastFrame().texts.includes('[linux]'); i++) t.input('swipe-down');
+  t.input('swipe-right');
+  for (let i = 0; i < 20 && !t.lastFrame().texts.includes('[End sessions]'); i++) t.input('swipe-down');
+  t.input('swipe-right');
+  await t.pick('End all 3');
+  assert.equal(t.menuTitle(), 'End all 3?');
+  assert.deepEqual(t.ended, []);
+  t.input('double-click');
+  assert.deepEqual(t.ended, [], 'going back ends nothing');
+  await t.pick('End all 3');
+  await t.pick('End');
+  assert.deepEqual([...t.ended].sort(), ['claude', 'fish', 'top']);
+  assert.ok(!t.lastFrame().texts.some((text) => /fish|top|End sessions/.test(text)), 'gone at once');
+});
+
+test('a session that could not be ended comes back with the reason, and the others still end', async () => {
+  const t = terminal({ tmux: true, sessions: ['vim', 'top', 'htop'], unendable: 'top' });
+  t.openWindow(HUB, MIN);
+  openComputer(t, 'c1');
+  highlight(t, 'End sessions');
+  t.input('click');
+  await t.pick('End all 3');
+  await t.pick('End');
+  await settle();
+  assert.deepEqual(t.ended, ['vim', 'htop']);
+  assert.ok(t.lastFrame().texts.includes('top'));
+  assert.match(t.lastFrame().texts.join(' '), /Could not end the session: (Error: )?no channel/);
+});
+
+test('one session is ended from its computer, from its row and from within', async () => {
+  const t = terminal({ tmux: true, sessions: ['vim', 'top', 'htop'] });
+  t.openWindow(HUB, MIN);
+  openComputer(t, 'c1');
+  highlight(t, 'End sessions');
+  t.input('click');
+  assert.deepEqual(t.menuLabels(), ['vim', 'top', 'htop', 'End all 3']);
+  await t.pick('top');
+  assert.equal(t.menuTitle(), 'top?');
+  await t.pick('End');
+  assert.deepEqual(t.ended, ['top']);
+
+  highlight(t, 'htop');
+  t.input('swipe-right');
+  assert.equal(t.menuTitle(), 'htop');
+  await t.pick('End session');
+  await t.pick('End');
+  assert.deepEqual(t.ended, ['top', 'htop']);
+
+  highlight(t, 'vim');
+  t.input('click');
+  t.answerHeight(MAX);
+  t.input('swipe-right');
+  await t.pick('End session');
+  await t.pick('End');
+  assert.deepEqual(t.ended, ['top', 'htop', 'vim']);
+  t.answerHeight(MIN);
+  assert.equal(t.lastFrame().texts[0], 'c1', 'back on its computer');
+});
+
+test('a tilt to the right only ever opens what a row has inside', async () => {
+  const launches = [];
+  const t = terminal({ tmux: true, launchSession: (what) => { launches.push(what); return Promise.resolve('%9'); } });
+  t.openWindow(HUB, MIN);
+  const directions = () => t.menus.at(-1).options.takesDirections();
+  assert.equal(directions(), true);
+  t.input('swipe-right'); // on the Claude button, which starts one at once with a single computer
+  highlight(t, 'Manage Connections');
+  t.input('swipe-right');
+  await settle();
+  assert.deepEqual(launches, []);
+  assert.ok(t.lastFrame().texts.includes('Terminal'));
+  t.input('click');
+  assert.equal(directions(), false, 'elsewhere right would press what is there');
+});
+
+test('a session that ended closes its view by itself; one not listed yet, or on a host that cannot say, stays', async () => {
+  const t = terminal({ tmux: true, launchSession: () => Promise.resolve('%9') });
+  t.openWindow(HUB, MIN);
+  openComputer(t, 'c1');
+  highlight(t, 'vim');
+  t.openMenu();
+  await t.pick('Open in new window');
+  const { windowId } = t.repliesOf('open-window-request')[0];
+  t.openWindow(windowId, MAX);
+  highlight(t, 'top');
+  t.input('click');
+  t.answerHeight(MAX);
+  t.clearReplies();
+  t.sessions.splice(0);
+  listing(t);
+  assert.deepEqual(t.repliesOf('close-window-request').map((reply) => reply.windowId), [windowId]);
+  t.answerHeight(MIN);
+  assert.equal(t.lastFrame().texts[0], 'c1');
+
+  highlight(t, 'Claude');
+  t.input('click');
+  await settle();
+  t.answerHeight(MAX);
+  t.clearReplies();
+  listing(t);
+  assert.deepEqual(t.repliesOf('set-height-mode'), []);
+
+  const other = hubShowingSession();
+  other.sessions.splice(0);
+  listing(other);
+  assert.deepEqual(other.repliesOf('set-height-mode'), []);
+});
+
+test('a host that cannot end sessions offers nothing to', () => {
+  const t = hubShowingList();
+  t.openMenu();
+  assert.ok(!t.menuLabels().includes('End session'));
+});
+
+const QUESTION = '\x1b[?25lRun it?\r\n❯ 1. Yes\r\n  2. No\r\nEsc to cancel';
+// The program's redraw with the second choice highlighted.
+const MOVED = '\x1b[2;1H \x1b[3;1H❯\x1b[4;14H';
+const UP = '\x1b[A', DOWN = '\x1b[B';
+// Longer than the terminal's renders are put off to be drawn together.
+const drawn = () => new Promise((resolve) => setTimeout(resolve, 60));
+
+/** A session on a real emulator, small enough for its question to fill the screen. */
+function askingSession() {
+  const t = terminal({ realEmulator: true });
+  t.openWindow(HUB, MIN);
+  t.input('click');
+  t.answerHeight(bordered(120, 60));
+  const view = t.clients[1];
+  return {
+    ...t, view,
+    write: (text) => view.terminalData(Buffer.from(text), 'output'),
+    show: async (text) => { view.terminalData(Buffer.from(text), 'snapshot'); view.snapshot(0, 0); await drawn(); },
+  };
+}
+
+test('moving and tapping answer a question on the screen, and scroll otherwise', async () => {
+  const t = askingSession();
+  await t.show(QUESTION);
+  t.input('scroll-down');
+  t.input('scroll-up');
+  t.input('click');
+  assert.deepEqual(t.view.sent, [DOWN, UP, '\r']);
+  await t.show(`${QUESTION}\x1b[?1h`);
+  t.input('scroll-down');
+  assert.equal(t.view.sent.at(-1), '\x1bOB', 'application cursor keys');
+  await t.show('$ make\r\nok\r\n$ ');
+  t.input('scroll-up');
+  t.input('click');
+  assert.equal(t.view.sent.length, 4);
+  assert.equal(t.repliesOf('start-voice-input').length, 1, 'a tap talks again');
+});
+
+test('moving and then tapping picks the choice whose highlight was shown', async () => {
+  const t = askingSession();
+  await t.show(QUESTION);
+  t.input('scroll-down');
+  t.input('click');
+  assert.deepEqual(t.view.sent, [DOWN], 'the highlight has not moved yet');
+  t.write(MOVED);
+  t.input('click');
+  await tick();
+  assert.deepEqual(t.view.sent, [DOWN], 'it moved, but no frame shows it');
+  await drawn();
+  t.input('click');
+  assert.deepEqual(t.view.sent, [DOWN, '\r']);
+  t.input('click');
+  t.input('scroll-up');
+  assert.deepEqual(t.view.sent, [DOWN, '\r'], 'answered, and not redrawn yet');
+});
+
+test('a tap after a move that did nothing works again a moment later', async () => {
+  const t = askingSession();
+  await t.show(QUESTION);
+  t.input('scroll-up');
+  t.input('click');
+  assert.deepEqual(t.view.sent, [UP]);
+  await new Promise((resolve) => setTimeout(resolve, 1050));
+  t.input('click');
+  assert.deepEqual(t.view.sent, [UP, '\r']);
+});
+
+test('a tap never answers a question that was not shown', async () => {
+  const t = askingSession();
+  await t.show(QUESTION);
+  t.write('\x1b[HWipe it?');
+  t.input('click');
+  await tick();
+  assert.deepEqual(t.view.sent, [], 'replaced by output still being parsed');
+  await drawn();
+  t.input('click');
+  assert.deepEqual(t.view.sent, ['\r'], 'shown');
+});
+
+test('gestures never reach a shell that a question left behind, or that only prints one', async () => {
+  const t = askingSession();
+  await t.show(QUESTION);
+  t.write('\r\n❯ \x1b[?25h');
+  t.input('scroll-up');
+  t.input('click');
+  await drawn();
+  // The same words are only text while the cursor shows.
+  for (const text of [QUESTION.replace('\x1b[?25l', ''), `${QUESTION}\x1b[!p`, `${QUESTION}\x1b[?25h`]) {
+    await t.show(text);
+    t.input('click');
+    t.input('scroll-down');
+  }
+  assert.deepEqual(t.view.sent, []);
+});
+
+test('a tap does not reach a session closed before its output was parsed', async () => {
+  const t = askingSession();
+  await t.show(QUESTION);
+  t.write('\x1b[?25l');
+  t.input('click');
+  t.send({ type: 'close-window', windowId: HUB });
+  await tick();
+  assert.deepEqual(t.view.sent, []);
+});
+
+test('Claude Code asks for permission until its risks were read and taken', async () => {
+  const t = terminal({ tmux: true, sessions: [], launchSession: () => Promise.reject(new Error('stand-in')) });
+  t.openWindow(HUB, MIN);
+  const start = async () => { highlight(t, 'Claude'); t.input('click'); await settle(); return t.claudeOptions.at(-1); };
+  assert.deepEqual(await start(), { skipPermissions: false });
+  const turnOn = async () => {
+    t.openMenu();
+    await t.pick('Settings');
+    await t.pick('skip');
+    assert.match(t.lastFrame().texts.join(' '), /without asking first/);
+  };
+  await turnOn();
+  t.input('double-click');
+  assert.equal(t.skipPermissions.value, false, 'cancelled');
+  await turnOn();
+  t.input('click');
+  assert.equal(t.skipPermissions.value, true);
+  assert.deepEqual(await start(), { skipPermissions: true });
 });

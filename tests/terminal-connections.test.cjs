@@ -54,3 +54,13 @@ test('stored connections keep pinned host keys', () => {
   settings.set(connections.TERMINAL_CONNECTIONS_KEY, JSON.stringify([{ id: 'c2', url: 'g2mirror://t@h', enabled: true }]));
   assert.deepEqual(plain(connections.loadConnections()[0].hostKeys), []);
 });
+
+test('a connection keeps its name and icon; an unknown icon is dropped', () => {
+  const entry = { id: 'c1', url: 'ssh://jim@laptop', serverName: 'jims-laptop.local', enabled: true, hostKeys: [], name: 'Laptop', icon: 'laptop' };
+  connections.saveConnections([entry, { ...entry, id: 'c2', name: '', icon: 'toaster' }]);
+  const [first, second] = connections.loadConnections();
+  assert.deepEqual(plain(first), entry);
+  assert.equal(connections.connectionDisplayName(first), 'Laptop');
+  assert.equal(second.icon, undefined);
+  assert.equal(connections.connectionDisplayName(second), 'jims-laptop.local');
+});

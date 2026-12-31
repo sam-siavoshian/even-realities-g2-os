@@ -16,6 +16,8 @@ const terminalApp: AppDefinition = {
       matchExistingBy: "windowId",
       // The hub window can show a session too, so it takes keys like one.
       acceptsKeys: true,
+      // Right opens the menu of what is selected or shown.
+      acceptsDirectional: true,
     }),
 };
 
