@@ -509,7 +509,11 @@ test('a tap speaks while no key is lit, and a click presses the key once one is'
 
 test('hand tilts move like swipes, right included', async () => {
   const c = opened();
-  assert.deepEqual(['left', 'right', 'up', 'down'].map((way) => c.env.shell.tiltInput(way)), ['swipe-left', 'swipe-right', 'swipe-up', 'swipe-down']);
+  assert.deepEqual(['left', 'right', 'up', 'down'].map((way) => c.env.shell.tiltInput(way)), ['swipe-left', 'tilt-right', 'swipe-up', 'swipe-down']);
+  await c.watch('swipe-left');
+  const [row, column] = [c.layer.row, c.layer.column];
+  await c.env.shell.receiveInput(c.env.makeInputEvent({ type: 'swipe-right', source: 'watch', tilted: true }));
+  assert.deepEqual([c.layer.row, c.layer.column], [row, column + 1]);
 });
 
 test('left of the keys are the earlier sums, and left of them the way out', async () => {

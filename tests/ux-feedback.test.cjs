@@ -246,11 +246,12 @@ test('coming back from a pairing or firmware page reconnects, unless the wearer 
     const seen = [];
     const go = functionFrom('app/phone-ui/main-page.ios.ts', 'navigateDevicePage', {
       isAutoReconnectSuppressed: () => suppressed, suppressAutoReconnect: () => { suppressed = true; }, resumeAutoReconnect: () => { suppressed = false; },
+      holdAutoConnect: (hold) => { seen.push(['hold', hold]); },
       controller: { disconnect: async () => { seen.push(['disconnect', suppressed]); } },
       Frame: { topmost: () => ({ navigate: ({ moduleName }) => seen.push([moduleName]) }) },
     });
     await go('phone-ui/config-page');
-    assert.deepEqual(seen, [['disconnect', true], ['phone-ui/config-page']], 'let go of first, with no redial in between');
+    assert.deepEqual(seen, [['disconnect', true], ['hold', true], ['phone-ui/config-page']], 'let go of first, with no redial in between or while the page is open');
     assert.equal(suppressed, disconnected);
   }
 });
