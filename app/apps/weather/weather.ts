@@ -124,7 +124,7 @@ export class WeatherLayer implements Layer {
       this.drawMessage(image, font, page, weather.status);
       return image;
     }
-    if (weather.phase === "error") {
+    if (weather.phase === "error" && !weather.current) {
       this.drawMessage(image, font, page, weather.status, `${GESTURE_CLICK} retry`);
       return image;
     }
@@ -194,7 +194,8 @@ export class WeatherLayer implements Layer {
     const sourceName = weather.source ? `${WEATHER_SOURCE_NAMES[weather.source]} ` : "";
     const source = `${sourceName}${current.observed ? "observed" : "forecast"}`;
     const age = current.timestampMs ? formatAge(Date.now() - current.timestampMs) : "";
-    const updating = weather.phase === "locating" || weather.phase === "loading" ? " · updating" : "";
+    const updating = weather.phase === "locating" || weather.phase === "loading" ? " · updating"
+      : weather.phase === "error" ? ` · update failed, ${GESTURE_CLICK} retry` : "";
     image.drawText(small, textX, cy, `${source}${age ? ` ${age}` : ""}${updating}`, 105);
     const ruleY = page.top + FORECAST_RULE_OFFSET_Y;
     image.drawLine(page.textX, ruleY, page.textRight - 1, ruleY, 40);
@@ -282,7 +283,7 @@ export class WeatherLayer implements Layer {
 /** Whether paint shows the forecast table (ready, or refreshing over earlier data). */
 function showsForecast(weather: WeatherState): boolean {
   if (weather.phase === "ready") return true;
-  return (weather.phase === "locating" || weather.phase === "loading") && weather.current !== null;
+  return weather.phase !== "permission-required" && weather.current !== null;
 }
 
 /** Forecast row pitch, including the gap between selection boxes. */

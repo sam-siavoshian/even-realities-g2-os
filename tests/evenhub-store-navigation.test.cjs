@@ -54,7 +54,7 @@ const storeApp = (packageId, name, version) => ({
 const emptyPage = { apps: [], total: 0, page: 1, pageSize: 20 };
 
 /** A signed-in store layer; `updates` is what the update check reports. */
-const loadStore = ({ updates = [] } = {}) => {
+const loadStore = ({ updates = [], listApps = async () => emptyPage } = {}) => {
   const drawn = [];
   const installs = [];
   const setting = { get: () => '', set() {} };
@@ -72,7 +72,7 @@ const loadStore = ({ updates = [] } = {}) => {
         get() { return this.value; } set(next) { this.value = next; return next; } },
     },
     './even-api': {
-      evenHubApi: { listApps: async () => emptyPage, listNewApps: async () => emptyPage, searchApps: async () => emptyPage },
+      evenHubApi: { listApps, listNewApps: async () => emptyPage, searchApps: async () => emptyPage },
       EvenHubAuthenticationError: class extends Error {},
       isEvenHubStoreConfigured: () => true,
     },
@@ -305,4 +305,21 @@ test('the permission dialog scrolls a page at a time with one line of overlap', 
   assert.equal(outcome.confirmed, null);
   dialog.handleInput({ type: 'scroll-up' }, ctx);
   assert.deepEqual(paint(), pages[0]);
+});
+
+test('a store page that failed to load can be tried again with a tap', async () => {
+  let online = false;
+  const { layer, drawn } = loadStore({ listApps: async () => {
+    if (!online) throw new Error('No network.');
+    return { apps: [storeApp('a', 'Alpha', '1')], total: 1, page: 1, pageSize: 20 };
+  } });
+  const ctx = makeCtx();
+  layer.paint(ctx);
+  await settle();
+  const failed = repaint(layer, drawn, ctx);
+  assert.ok(failed.includes('No network.') && failed.includes('click retry'), failed.join('|'));
+  online = true;
+  await layer.handleInput({ type: 'click', source: 'ring' }, ctx);
+  await settle();
+  assert.ok(repaint(layer, drawn, ctx).includes('Alpha'));
 });

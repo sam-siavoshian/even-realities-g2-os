@@ -10,6 +10,7 @@ import {
 import { GESTURE_DOUBLE_CLICK, type InputEvent } from "../../ui/gestures";
 import { Layer, type LayerContext } from "../../ui/layers";
 import { shell } from "../../ui/shell/shell";
+import { APP_NAME } from "../../version";
 
 // Passive poll period requested from the firmware (it clamps to 100..5000 ms).
 const POLL_INTERVAL_MS = 250;
@@ -124,7 +125,7 @@ export class LightSensorDemoLayer implements Layer {
     if (!report) {
       const message = this.enabled ? "Waiting for a report…" : "Paused (page not visible).";
       image.drawText(small, bodyX, top + 36, message, 190);
-      image.drawText(small, bodyX, top + 58, "Needs Faceclaw's custom firmware.", 120);
+      image.drawText(small, bodyX, top + 58, `Needs ${APP_NAME}'s custom firmware.`, 120);
       image.drawText(small, left, footerY, `${GESTURE_DOUBLE_CLICK} back`, 110);
       return image;
     }

@@ -4,7 +4,7 @@ import { GrayImage, type UiFont } from "../../graphics/image";
 import { renderIcon, type IconName } from "../../graphics/icons";
 import { type MenuItem } from "../../ui/menu";
 import { Menu, type MenuDrawArgs } from "../../ui/menu-core";
-import { IconGrid, ICON_GRID_ICON_SIZE } from "../../ui/icon-grid";
+import { IconGrid, iconGridIconSize } from "../../ui/icon-grid";
 import { centeredTextY, tightRowHeight } from "../../ui/metrics";
 import { ConfigSettingEnum } from "../../ui/dashboard-settings";
 import { getStringSetting, setStringSetting } from "../../native/settings-store";
@@ -18,6 +18,7 @@ import {
 } from "../../native/file-access";
 import { directionalFallback, type InputEvent } from "../../ui/gestures";
 import { Layer, type LayerContext } from "../../ui/layers";
+import { APP_NAME } from "../../version";
 
 /** List view: the selection box extends this far left and right of the row text. */
 const LIST_HIGHLIGHT_PAD = 6;
@@ -258,6 +259,10 @@ export class FileBrowserLayer implements Layer {
     return items;
   }
 
+  get clickOnlyOpens(): boolean {
+    return this.currentItem()?.kind === "entry";
+  }
+
   /** The item an entry-specific action would apply to, if one is selected. */
   private currentItem(): BrowserItem | null {
     const rows = this.flatRows();
@@ -358,7 +363,7 @@ export class FileBrowserLayer implements Layer {
       for (const path of getBookmarkedPaths()) {
         rows.push(this.bookmarkItem(path));
       }
-      rows.push(this.placeItem(global.isIOS ? "Faceclaw documents" : "Internal storage", externalStorageRootPath()));
+      rows.push(this.placeItem(global.isIOS ? `${APP_NAME} documents` : "Internal storage", externalStorageRootPath()));
       if (!global.isIOS) rows.push(this.placeItem("/", "/"));
       return rows;
     }
@@ -435,7 +440,7 @@ function itemValue(item: BrowserItem, selected: boolean): number {
 }
 
 function gridIcon(item: EntryItem): GrayImage | null {
-  const icon = renderIcon(item.icon, ICON_GRID_ICON_SIZE);
+  const icon = renderIcon(item.icon, iconGridIconSize());
   return icon && !item.supported ? dimmedIcon(item.icon, icon) : icon;
 }
 

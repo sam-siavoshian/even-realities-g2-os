@@ -151,7 +151,7 @@ const NWS_API_ROOT = "https://api.weather.gov";
 const NWS_HEADERS = {
   Accept: "application/geo+json",
   // NWS asks callers to identify themselves with a contact address.
-  "User-Agent": `${USER_AGENT} (https://github.com/jimrandomh/faceclaw)`,
+  "User-Agent": `${USER_AGENT} (https://github.com/sam-siavoshian/SamOS)`,
 };
 // Free for non-commercial use without a key; data is CC BY 4.0, credited
 // on the Weather app's source line and in ACKNOWLEDGEMENTS.md.

@@ -82,6 +82,7 @@ import {
 import { parseWindowIcon, WindowIconRenderer } from "./window-icon";
 import { availableFontFamilies, containerFace, measureContainerText } from "./fonts";
 import { parseFontSpec } from "./font-spec";
+import { APP_NAME } from "../../version";
 
 
 /**
@@ -937,7 +938,7 @@ export class EvenHubSession implements EvenHubMicClient, EvenHubImuClient, EvenH
       case "getLocalStorage":
         return ApplicationSettings.getString(this.storageKey(readString(data, "key", "")), "");
       case "getUserInfo":
-        return { uid: 0, name: "Faceclaw", avatar: "", country: "" };
+        return { uid: 0, name: APP_NAME, avatar: "", country: "" };
       case "getGlassesInfo": {
         const status = this.deviceStatus();
         return { model: "g2", sn: status.sn, status };

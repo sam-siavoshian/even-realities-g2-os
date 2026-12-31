@@ -33,16 +33,16 @@ import { GrayImage, type UiFont } from "../../graphics/image";
 import { flattenPlanesWithDraws, planesFingerprint, type Plane } from "../../graphics/plane";
 import { prepareFrameDraws } from "../../graphics/glyph-wire";
 import { getDefaultSmallFont } from "../../graphics/ui-fonts";
-import { truncateText, wrapText } from "../../graphics/textwrap";
+import { clampLines, truncateText, wrapText } from "../../graphics/textwrap";
 import * as frameTimings from "../../native/frame-timings";
 import { getActiveDisplay } from "../../native/active-display";
 import { onSettingsStoreChanged } from "../../native/settings-store";
 import { openSocket } from "../../native/socket";
 import { fetchWithUserAgent } from "../../util/http";
-import { drawSubmenuIndicator, submenuItem, type MenuItem } from "../../ui/menu";
+import { drawSubmenuIndicator, MENU_ROW_INSET, MENU_ROW_TEXT_INSET, submenuItem, type MenuItem } from "../../ui/menu";
 import { Menu, type MenuDrawArgs } from "../../ui/menu-core";
 import { LIST_ROW_TEXT_INSET, lineStep, listRowHeight } from "../../ui/metrics";
-import { WindowMenu, WindowMenuLayer } from "../../ui/window-menu";
+import { WINDOW_MENU_LAYOUT, WindowMenu, WindowMenuLayer } from "../../ui/window-menu";
 import type { Viewport } from "../../ui/viewport";
 import type { WorkerAppMessage, WorkerAppReply } from "../../ui/shell/worker-window";
 import type { ToolResult, ToolSpec } from "../../assistant/tool-registry";
@@ -118,6 +118,7 @@ import {
 import { parsePairingInput, baseUrlLabel } from "./t3-pairing";
 import type { RpcSocketFactory } from "./t3-rpc";
 import { TranscriptLayout } from "./t3-transcript";
+import { APP_NAME } from "../../version";
 
 declare const global: any;
 
@@ -773,6 +774,16 @@ function openWindowMenu(items: MenuItem[], title: string, selectedIndex?: number
   else open();
 }
 
+/** Rows of text (a command to approve) a menu shows above its choices. */
+const MENU_TEXT_MAX_ROWS = 4;
+
+/** Text to read above a menu's choices, wrapped to the menu and never highlighted. */
+function menuTextRows(text: string): MenuItem[] {
+  const width = WINDOW_MENU_LAYOUT.width - 2 * (MENU_ROW_INSET + MENU_ROW_TEXT_INSET);
+  const lines = clampLines(font(), wrapText(font(), text, width, { breakLongWords: true }), MENU_TEXT_MAX_ROWS, width);
+  return lines.map((label) => ({ label, heading: true, onSelect: () => {} }));
+}
+
 function windowMenu(win: AppWindow): WindowMenu {
   win.menu ??= new WindowMenu({
     windowId: win.windowId,
@@ -955,7 +966,8 @@ function openResponseMenu(pending: PendingRequest): void {
   if (pending.kind === "approval") {
     const { label, detail } = describeRequest(pending.item);
     const items: MenuItem[] = [];
-    if (detail) items.push({ label: detail, disabled: true, onSelect: () => {} });
+    // Rows of its own, which the highlight skips: the menu opens on the first answer.
+    if (detail) items.push(...menuTextRows(detail));
     for (const option of approvalOptions(pending.item)) {
       items.push({
         label: option.label,
@@ -1195,14 +1207,14 @@ async function pairFromDraft(): Promise<void> {
       throw new Error(
         descriptor.orchestrationProtocolVersion < T3_ORCHESTRATION_PROTOCOL
           ? `That server runs an older T3 Code (${descriptor.serverVersion || "unknown version"}). Update it with \`t3 update\`.`
-          : "That server runs a newer T3 Code protocol than Faceclaw supports.",
+          : `That server runs a newer T3 Code protocol than ${APP_NAME} supports.`,
       );
     }
     if (screen.kind !== "pair") return;
     busyText = `Pairing with ${descriptor.label || baseUrlLabel(target.httpBaseUrl)}…`;
     render();
     const credential = await exchangePairingCredential(fetchAdapter, target.httpBaseUrl, target.credential, {
-      label: "Faceclaw (G2 glasses)",
+      label: `${APP_NAME} (G2 glasses)`,
       os: clientOs(),
     });
     const existing = loadEnvironments();
@@ -1817,7 +1829,8 @@ function openEnvironmentActions(client: T3EnvironmentClient): void {
   if (!window) return;
   const name = environmentName(client);
   const items: MenuItem[] = [
-    { label: baseUrlLabel(client.config.httpBaseUrl), disabled: true, onSelect: () => {} },
+    ...menuTextRows(baseUrlLabel(client.config.httpBaseUrl)),
+    ...(client.status ? menuTextRows(client.status) : []),
     client.config.enabled
       ? { label: "Disconnect", onSelect: (ctx) => { ctx.stack.pop(); setEnvironmentEnabled(client, false); } }
       : { label: "Connect", onSelect: (ctx) => { ctx.stack.pop(); setEnvironmentEnabled(client, true); } },
@@ -1831,7 +1844,6 @@ function openEnvironmentActions(client: T3EnvironmentClient): void {
       },
     },
   ];
-  if (client.status) items.splice(1, 0, { label: client.status, disabled: true, onSelect: () => {} });
   openWindowMenu(items, name);
 }
 

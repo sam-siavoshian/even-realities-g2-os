@@ -204,7 +204,7 @@ function loadMainPage(f) {
   return load('app/apps/nightscout/nightscout.ts', {
     ...f.deps,
     '../../graphics/textwrap': { truncateText: (font, text) => text },
-    '../../ui/gestures': {}, '../../ui/layers': {}, '../../ui/menu': {},
+    '../../ui/gestures': { GESTURE_SHORT_THEN_LONG_PRESS: 'tap-then-hold' }, '../../ui/layers': {}, '../../ui/menu': {},
     '../../ui/dashboard/settings-panel': {}, '../../ui/metrics': { lineStep: () => 16 },
     '~/util/date-util': { formatAgeShortFromTimestamp: () => '1m', formatTimestamp: () => '12:00' },
   }, { Date: { now: () => now } });
@@ -339,4 +339,12 @@ test('polling starts once and stops even while the initial HTTP request is pendi
   // Five requests per refresh, plus the last-reading fallback for the empty glucose window.
   assert.equal(calls, 12);
   await bridge.stop();
+});
+
+test('the setup page names the gesture that opens the app menu', () => {
+  const f = fixture();
+  f.state.configurationMissing = true;
+  const page = loadMainPage(f);
+  const draws = new page.NightscoutLayer().paint({ stack: { getBaseSize: () => bordered(576, 260) } }).draws;
+  assert.ok(draws.some(d => d[0] === 'text' && d[3].startsWith('tap-then-hold for the menu')), JSON.stringify(draws));
 });
