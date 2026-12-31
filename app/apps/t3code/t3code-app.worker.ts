@@ -33,10 +33,11 @@ import { GrayImage, type UiFont } from "../../graphics/image";
 import { flattenPlanesWithDraws, planesFingerprint, type Plane } from "../../graphics/plane";
 import { prepareFrameDraws } from "../../graphics/glyph-wire";
 import { getDefaultSmallFont } from "../../graphics/ui-fonts";
-import { clampLines, truncateText, wrapText } from "../../graphics/textwrap";
+import { truncateText, wrapText } from "../../graphics/textwrap";
 import * as frameTimings from "../../native/frame-timings";
 import { getActiveDisplay } from "../../native/active-display";
 import { onSettingsStoreChanged } from "../../native/settings-store";
+import { followTimeZone } from "../../native/time-zone";
 import { openSocket } from "../../native/socket";
 import { fetchWithUserAgent } from "../../util/http";
 import { drawSubmenuIndicator, MENU_ROW_INSET, MENU_ROW_TEXT_INSET, submenuItem, type MenuItem } from "../../ui/menu";
@@ -472,6 +473,7 @@ function inferForeground(focused: boolean): void {
   updateListRefreshTimer();
 }
 
+followTimeZone(render);
 onSettingsStoreChanged((key) => {
   if (key.startsWith("glanceboard.")) {
     // The widget was added or removed, or the board switched on or off.
@@ -774,14 +776,26 @@ function openWindowMenu(items: MenuItem[], title: string, selectedIndex?: number
   else open();
 }
 
-/** Rows of text (a command to approve) a menu shows above its choices. */
-const MENU_TEXT_MAX_ROWS = 4;
+/** A menu's rows of text: dimmer than the choices below them, bright enough to read. */
+const TEXT_ROW_VALUE = 140;
+const SELECTED_TEXT_ROW_VALUE = 255;
 
-/** Text to read above a menu's choices, wrapped to the menu and never highlighted. */
+/**
+ * Text to read before a menu's choices (a command to approve), wrapped to the
+ * menu. The highlight goes through it, so that long text can be scrolled to its
+ * end and a tap right after the menu opens lands on text, which ignores it, and
+ * not on the first choice.
+ */
 function menuTextRows(text: string): MenuItem[] {
   const width = WINDOW_MENU_LAYOUT.width - 2 * (MENU_ROW_INSET + MENU_ROW_TEXT_INSET);
-  const lines = clampLines(font(), wrapText(font(), text, width, { breakLongWords: true }), MENU_TEXT_MAX_ROWS, width);
-  return lines.map((label) => ({ label, heading: true, onSelect: () => {} }));
+  return wrapText(font(), text, width, { breakLongWords: true }).map((label) => ({
+    label,
+    disabled: true,
+    onSelect: () => {},
+    render: ({ image, x, y, selected }) => {
+      image.drawText(font(), x, y + LIST_ROW_TEXT_INSET, label, selected ? SELECTED_TEXT_ROW_VALUE : TEXT_ROW_VALUE);
+    },
+  }));
 }
 
 function windowMenu(win: AppWindow): WindowMenu {
@@ -966,7 +980,7 @@ function openResponseMenu(pending: PendingRequest): void {
   if (pending.kind === "approval") {
     const { label, detail } = describeRequest(pending.item);
     const items: MenuItem[] = [];
-    // Rows of its own, which the highlight skips: the menu opens on the first answer.
+    // The menu opens on the command, so a stray second tap doesn't answer.
     if (detail) items.push(...menuTextRows(detail));
     for (const option of approvalOptions(pending.item)) {
       items.push({

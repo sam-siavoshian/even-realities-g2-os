@@ -39,6 +39,8 @@ export interface TerminalClient {
   launchSession(preset: string): Promise<string>;
   /** Start a session running Claude Code. Only tmux hosts can: a g2mirror server runs just its own presets. */
   launchClaude?(options: ClaudeOptions): Promise<string>;
+  /** Start the Claude that manages the user's cloud sessions. Only tmux hosts can. */
+  launchCloud?(): Promise<string>;
   /** End what runs in a session. Only tmux hosts can. */
   endSession?(socket: string): Promise<void>;
   connectSession(socket: string): void;

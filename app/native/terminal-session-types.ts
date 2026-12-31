@@ -21,6 +21,8 @@ export type G2MirrorSession = {
   title: string | null;
   /** Claude Code is running in it (tmux only, which knows the running command). */
   claude?: boolean;
+  /** The Claude that manages the user's cloud sessions (tmux-client.ts cloudCommand). */
+  cloud?: boolean;
 };
 
 export type G2MirrorPhase =

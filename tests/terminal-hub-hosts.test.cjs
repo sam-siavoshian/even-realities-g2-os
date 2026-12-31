@@ -13,6 +13,7 @@ function hub({ presets = [], kind } = {}) {
   const selected = source.statements.filter((s) => ts.isFunctionDeclaration(s) && functions.has(s.name?.text));
   const connected = [], fixes = [];
   const context = {
+    CLAUDE_KINDS: { cloud: { label: 'Cloud sessions' } },
     controls: new Map(), sessionRecency: new Map(), endingSessions: new Set(),
     launchPresetNames: () => presets,
     connectionDisplayName: (config) => config.name,
@@ -79,8 +80,8 @@ test('a tap on a host that needs the user opens what it needs', () => {
   h.add('idle', { phase: 'connected' });
   h.add('busy', { phase: 'connected', sessions: ['vim', 'top'] });
   const items = h.items();
-  assert.deepEqual(rows(items), ['Claude', '# new: Verify host key...', '# locked: Enter password...', '# bare: tmux is not installed.', '# idle', '# busy: 2 sessions']);
-  for (const item of items.slice(1, 4)) item.onSelect();
+  assert.deepEqual(rows(items), ['Claude', 'Cloud sessions', '# new: Verify host key...', '# locked: Enter password...', '# bare: tmux is not installed.', '# idle', '# busy: 2 sessions']);
+  for (const item of items.slice(2, 5)) item.onSelect();
   assert.deepEqual(h.fixes, ['new', 'locked']);
   assert.deepEqual(h.connected, ['bare'], 'one the user can only fix on the host is tried again');
 });

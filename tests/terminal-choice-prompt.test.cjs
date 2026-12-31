@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { loader } = require('./helpers/load-typescript.cjs');
-const { highlightedChoice } = loader({}, {})('app/apps/terminal/choice-prompt.ts');
+const { highlightedChoice, questionText } = loader({}, {})('app/apps/terminal/choice-prompt.ts');
 
 const HIDDEN = false, VISIBLE = true;
 /** A drawing of a screen, with the blank rows a terminal has under it. */
@@ -146,4 +146,31 @@ test('parts of a question', () => {
 test('an agent at work, or waiting for words', () => {
   assert.equal(asks('✻ Thinking… (esc to interrupt)\n\n❯ \n  ? for shortcuts'), false);
   assert.equal(asks('❯ fix the bug\n\n✻ Working… (esc to interrupt)'), false);
+});
+
+test('a question is the same whatever moves above it and whichever choice is highlighted, and another once its command changes', () => {
+  const screen = (spinner, command, highlighted) => [spinner, '─'.repeat(40), ' Bash command', `   ${command}`,
+    ...['Yes', 'No'].map((choice, i) => ` ${i === highlighted ? '❯' : ' '} ${i + 1}. ${choice}`), highlighted ? ' enter to confirm' : ' space to toggle · esc to cancel'];
+  const asked = questionText(screen('✻ Working', 'make', 0));
+  assert.equal(questionText(screen('✶ Working', 'make', 1)), asked);
+  assert.notEqual(questionText(screen('✻ Working', 'make install', 0)), asked);
+  // Without the line over it, all of the screen counts.
+  assert.notEqual(questionText(['Remove a?', '❯ Yes', 'enter to confirm']), questionText(['Remove b?', '❯ Yes', 'enter to confirm']));
+});
+
+test('the words of a question are the same wherever the pointer is and whatever moves above it', () => {
+  const rule = '─'.repeat(40);
+  const text = (drawing) => questionText(screen(drawing));
+  const question = `✻ Working\n${rule}${PERMISSION}`;
+  const words = text(question);
+  assert.match(words, /npm test[^]*Do you want to proceed\?[^]*3\. No/);
+  assert.doesNotMatch(words, /Working|Esc to cancel|❯/);
+  assert.equal(text(question.replace('❯ 1.', '  1.').replace('  3.', '❯ 3.').replace('Working', 'Thinking')), words);
+  assert.notEqual(text(question.replaceAll('npm test', 'rm -rf build')), words);
+
+  const parted = `${rule}\nWhich one?\n\n❯ 1. Postgres\n  2. SQLite\n${rule}\n  3. Something else\n\nEsc to cancel`;
+  assert.equal(text(parted.replace('❯ 1.', '  1.').replace('  3.', '❯ 3.')), text(parted), 'a divider among the choices');
+  const boxed = '✻ Working\n╭──────────╮\n│ Proceed? │\n│ ❯ 1. Yes │\n│   2. No  │\n╰──────────╯\n Esc to cancel';
+  assert.equal(text(boxed.replace('❯ 1.', '  1.').replace('  2.', '❯ 2.').replace('Working', 'Thinking')), text(boxed), 'in a box');
+  assert.match(text(boxed), /Proceed\?/);
 });

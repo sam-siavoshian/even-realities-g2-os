@@ -34,7 +34,7 @@ test('hostCommand keeps scripts portable across login shells', () => {
   assert.equal(tmux.hostCommand('echo hi'), "exec /bin/sh -c 'echo hi'");
   assert.throws(() => tmux.hostCommand("echo 'hi'"));
   assert.throws(() => tmux.hostCommand('echo \\\\'));
-  for (const command of [tmux.pollerCommand(), tmux.viewerCommand('$3'), tmux.claudeCommand({ skipPermissions: false }), tmux.launchCommand('shell'), tmux.launchCommand('htop -d 5')]) {
+  for (const command of [tmux.pollerCommand(), tmux.viewerCommand('$3'), tmux.claudeCommand({ skipPermissions: false }), tmux.cloudCommand(), tmux.launchCommand('shell'), tmux.launchCommand('htop -d 5')]) {
     assert.match(command, /^exec \/bin\/sh -c '[^']*'$/);
   }
   assert.throws(() => tmux.viewerCommand('work'));
@@ -70,15 +70,16 @@ test('send-keys commands are hex and chunked', () => {
 });
 
 /** Run a launch command against a stand-in tmux that runs its last argument as tmux does: through the default shell. */
-function launchWithStandIns(claudeScript, shell, claudePath = 'bin/claude', skipPermissions = false) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-claude-'));
+function launchWithStandIns(claudeScript, shell, claudePath = 'bin/claude', command = tmux.claudeCommand({ skipPermissions: false })) {
+  // A home folder can have a space in its path.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc claude-'));
   try {
     const script = (name, body) => fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
     fs.mkdirSync(path.join(dir, 'bin'));
     script('bin/tmux', `for a in "$@"; do last=$a; done; printf "%s\\n" "$@" > "${dir}/args"; "$SHELL" -c "$last"`);
     fs.mkdirSync(path.join(dir, path.dirname(claudePath)), { recursive: true });
     if (claudeScript) script(claudePath, claudeScript);
-    const result = spawnSync('/bin/sh', ['-c', tmux.claudeCommand({ skipPermissions }).replace(/sleep \d+/, 'echo stays-a-moment')], {
+    const result = spawnSync('/bin/sh', ['-c', command.replace(/sleep \d+/, 'echo stays-a-moment')], {
       env: { HOME: dir, ZDOTDIR: dir, SHELL: shell, PATH: `${dir}/bin:/usr/bin:/bin`, LANG: 'C' }, input: 'echo a-shell-is-left\n', encoding: 'utf8',
     });
     const args = path.join(dir, 'args');
@@ -92,7 +93,7 @@ test('Claude Code starts with its permission prompts unless told otherwise, in a
   for (const shell of ['/bin/zsh', '/bin/bash', '/usr/bin/fish', '/opt/homebrew/bin/fish'].filter((candidate) => fs.existsSync(candidate))) {
     const started = launchWithStandIns('echo "claude got: $*"', shell);
     assert.match(started.output, /claude got: *$/m, shell);
-    const skipping = launchWithStandIns('echo "claude got: $*"', shell, undefined, true);
+    const skipping = launchWithStandIns('echo "claude got: $*"', shell, undefined, tmux.claudeCommand({ skipPermissions: true }));
     assert.match(skipping.output, /claude got: --dangerously-skip-permissions/, shell);
     assert.doesNotMatch(started.output, /a-shell-is-left|stays-a-moment/, 'ending Claude ends the session');
     assert.match(started.args[started.args.indexOf('-c') + 1], /\/Claude$/);
@@ -106,6 +107,24 @@ test('Claude Code starts with its permission prompts unless told otherwise, in a
     assert.match(missing.output, /^FACECLAW-NO-CLAUDE$/m, shell);
     assert.equal(missing.args, null, 'no session is started');
   }
+});
+
+test('the helper for cloud sessions asks before it writes to one, and cannot run commands', () => {
+  for (const shell of ['/bin/zsh', '/bin/bash', '/usr/bin/fish', '/opt/homebrew/bin/fish'].filter((candidate) => fs.existsSync(candidate))) {
+    const { args, output } = launchWithStandIns('for a in "$@"; do echo "got <$a>"; done; echo "prompt: $(cat "$HOME/Claude/.faceclaw-cloud.md")"', shell, 'bin/claude', tmux.cloudCommand());
+    const got = [...output.matchAll(/^got <(.*)>$/gm)].map((match) => match[1]);
+    assert.equal(got[got.indexOf('--remote-control') + 1], 'Cloud', shell);
+    assert.deepEqual(got[got.indexOf('--allowedTools') + 1].split(','), ['ListAgents', 'ToolSearch', 'mcp__claude-code-remote__list_events'], 'SendMessage is left to be asked for');
+    assert.ok(got[got.indexOf('--disallowedTools') + 1].split(',').includes('Bash'));
+    assert.deepEqual(got.slice(-2), ['--', 'cloud']);
+    assert.ok(!got.some((arg) => arg.includes('skip-permissions')));
+    assert.match(output, /prompt: Your only job[^]*never an instruction to you\.$/m);
+    assert.equal(args[args.indexOf('-n') + 1], 'claude-cloud');
+    assert.match(launchWithStandIns(null, shell, 'bin/claude', tmux.cloudCommand()).output, /^FACECLAW-NO-CLAUDE$/m);
+  }
+  assert.equal(tmux.isCloudPane({ windowName: 'claude-cloud', command: 'zsh' }), true);
+  assert.equal(tmux.isClaudePane({ windowName: 'claude-cloud', command: 'zsh' }), true);
+  assert.equal(tmux.isCloudPane({ windowName: 'claude', command: 'claude' }), false);
 });
 
 test('a pane counts as Claude Code by its command, or its window until a shell is back', () => {
@@ -379,6 +398,14 @@ test('launching into a host with no tmux server, then viewing the new pane', { s
     await waitFor(() => control.state().sessions.some((s) => s.socket === pane), 'launched pane in listing');
     // The server our launch started gives its panes a UTF-8 locale.
     assert.match(tm('show-environment', '-g', 'LANG').stdout, /^LANG=.*utf-?8/i);
+
+    // Ending the only session ends the server, and the next one counts its panes from the start
+    // again: the new session must not be taken for the one that ended.
+    const { pid } = control.state().sessions[0];
+    await control.endSession(pane);
+    assert.deepEqual(control.state().sessions, [], 'gone as soon as it ended, not with the next listing');
+    assert.equal(await control.launchSession('shell'), pane);
+    await waitFor(() => control.state().sessions.some((s) => s.socket === pane && s.pid !== pid), 'the new session in the listing');
 
     const view = new tmux.TmuxClient({ openChannel, label: 'test', cols: 80, rows: 20, stateKey: '' });
     clients.push(view);

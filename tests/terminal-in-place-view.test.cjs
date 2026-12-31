@@ -20,8 +20,10 @@ function fakeImageModule() {
       this.height = height;
       this.texts = [];
       this.positions = [];
+      this.glyphs = [];
       return new Proxy(this, { get: (target, key) => (key in target ? target[key] : () => {}) });
     }
+    drawGlyph(_font, { codePoint }, x, y) { this.glyphs.push([codePoint, x, y]); }
     drawText(_font, x, y, text) { this.texts.push(text); this.positions.push([text, x, y]); }
     drawGlyph(_font, glyph, x, y) {
       const row = y / terminalFont.lineHeight;
@@ -60,6 +62,7 @@ function terminal({ sessions = ['vim', 'top'], hosts = { c1: sessions }, presets
     listSessions() {}
     launchSession(preset) { return launchSession(preset); }
     launchClaude(options) { launchedOn.push(this.options.stateKey); claudeOptions.push({ ...options }); return launchSession('Claude'); }
+    launchCloud() { launchedOn.push(this.options.stateKey); return launchSession('Cloud'); }
     get endSession() { return tmux ? async (socket) => { if (socket === unendable) throw new Error('no channel'); ended.push(socket); } : undefined; }
     view() {}
     requestHistory() {}
@@ -121,7 +124,7 @@ function terminal({ sessions = ['vim', 'top'], hosts = { c1: sessions }, presets
     '../../graphics/image': image,
     '../graphics/image': image,
     '../../graphics/plane': {
-      planesFingerprint: (planes) => JSON.stringify([planes[0].width, planes[0].height, planes[0].texts, planes[0].positions]),
+      planesFingerprint: (planes) => JSON.stringify([planes[0].width, planes[0].height, planes[0].texts, planes[0].positions, planes[0].glyphs]),
       flattenPlanesWithDraws: (planes) => ({ image: { ...planes[0], width: planes[0].width, height: planes[0].height, texts: planes[0].texts, to8bppBuffer: () => ({ buffer: planes[0] }) }, draws: [] }),
     },
     '../../graphics/glyph-wire': { prepareFrameDraws: () => null },
@@ -178,7 +181,7 @@ function terminal({ sessions = ['vim', 'top'], hosts = { c1: sessions }, presets
   load('app/apps/terminal/terminal-app.worker.ts');
 
   const send = (message) => global.onmessage({ data: message });
-  const input = (type, windowId = HUB) => send({ type: 'input', windowId, event: { type }, frameId: 0, focused: true });
+  const input = (type, windowId = HUB, timestampMs = Date.now()) => send({ type: 'input', windowId, event: { type, timestampMs }, frameId: 0, focused: true });
   const openWindow = (windowId, viewport) => {
     send({ type: 'open-window', windowId, surfaceId: `window:${windowId}`, title: 'Terminal', viewport });
     send({ type: 'foreground', windowId, foreground: true, focused: true });
@@ -567,7 +570,7 @@ test('the shell host resizes the surface before answering with the new viewport'
     '../../graphics/image': {},
     './chrome-layer': { windowIcon() {} },
     '../../assistant/tool-registry': { toolRegistry: { removeAppTools() {} } },
-    './geometry': { appViewport: (mode) => (mode === 'max' ? MAX : MIN) },
+    './geometry': { appViewport: (mode) => (mode === 'max' ? MAX : MIN), setAppImmersive: () => false },
     '../../native/frame-timings': {},
     './worker-state': {},
     './shell': { shell: {
@@ -679,6 +682,24 @@ test('the Claude button asks which computer, says how each is, and goes back to 
   t.input('click');
   await t.pick('mac');
   assert.deepEqual(t.launchedOn, ['mac']);
+});
+
+test('Cloud sessions, under Claude, starts its own helper and not another Claude', async () => {
+  const launches = [];
+  let launched;
+  const t = terminal({ tmux: true, launchSession: (what) => { launches.push(what); return new Promise((resolve) => { launched = resolve; }); } });
+  t.openWindow(HUB, MIN);
+  highlight(t, 'Cloud sessions');
+  t.input('click');
+  t.input('click');
+  await settle();
+  assert.deepEqual(launches, ['Cloud'], 'a second tap meanwhile starts nothing');
+  assert.ok(t.lastFrame().texts.includes('Starting Cloud sessions...'));
+  launched('%9');
+  await settle();
+  t.answerHeight(MAX);
+  assert.equal(t.clients[1].attached, '%9');
+  assert.equal(voiceOf(t, t.menus.length - 1), 'send', 'ready to talk');
 });
 
 test('picking another computer while the first is being connected gives up on the first', async () => {
@@ -975,15 +996,17 @@ const UP = '\x1b[A', DOWN = '\x1b[B';
 const drawn = () => new Promise((resolve) => setTimeout(resolve, 60));
 
 /** A session on a real emulator, small enough for its question to fill the screen. */
-function askingSession() {
+function askingSession(size = bordered(120, 60)) {
   const t = terminal({ realEmulator: true });
   t.openWindow(HUB, MIN);
   t.input('click');
-  t.answerHeight(bordered(120, 60));
+  t.answerHeight(size);
   const view = t.clients[1];
   return {
     ...t, view,
     write: (text) => view.terminalData(Buffer.from(text), 'output'),
+    /** A tap made this long from now: a question is answered once it was on the glasses for a second. */
+    tap: (inMs = 1000) => t.input('click', HUB, Date.now() + inMs),
     show: async (text) => { view.terminalData(Buffer.from(text), 'snapshot'); view.snapshot(0, 0); await drawn(); },
   };
 }
@@ -993,14 +1016,14 @@ test('moving and tapping answer a question on the screen, and scroll otherwise',
   await t.show(QUESTION);
   t.input('scroll-down');
   t.input('scroll-up');
-  t.input('click');
+  t.tap();
   assert.deepEqual(t.view.sent, [DOWN, UP, '\r']);
   await t.show(`${QUESTION}\x1b[?1h`);
   t.input('scroll-down');
   assert.equal(t.view.sent.at(-1), '\x1bOB', 'application cursor keys');
   await t.show('$ make\r\nok\r\n$ ');
   t.input('scroll-up');
-  t.input('click');
+  t.tap();
   assert.equal(t.view.sent.length, 4);
   assert.equal(t.repliesOf('start-voice-input').length, 1, 'a tap talks again');
 });
@@ -1009,16 +1032,16 @@ test('moving and then tapping picks the choice whose highlight was shown', async
   const t = askingSession();
   await t.show(QUESTION);
   t.input('scroll-down');
-  t.input('click');
+  t.tap();
   assert.deepEqual(t.view.sent, [DOWN], 'the highlight has not moved yet');
   t.write(MOVED);
-  t.input('click');
+  t.tap();
   await tick();
   assert.deepEqual(t.view.sent, [DOWN], 'it moved, but no frame shows it');
   await drawn();
-  t.input('click');
+  t.tap();
   assert.deepEqual(t.view.sent, [DOWN, '\r']);
-  t.input('click');
+  t.tap();
   t.input('scroll-up');
   assert.deepEqual(t.view.sent, [DOWN, '\r'], 'answered, and not redrawn yet');
 });
@@ -1027,10 +1050,10 @@ test('a tap after a move that did nothing works again a moment later', async () 
   const t = askingSession();
   await t.show(QUESTION);
   t.input('scroll-up');
-  t.input('click');
+  t.tap();
   assert.deepEqual(t.view.sent, [UP]);
   await new Promise((resolve) => setTimeout(resolve, 1050));
-  t.input('click');
+  t.tap();
   assert.deepEqual(t.view.sent, [UP, '\r']);
 });
 
@@ -1038,11 +1061,11 @@ test('a tap never answers a question that was not shown', async () => {
   const t = askingSession();
   await t.show(QUESTION);
   t.write('\x1b[HWipe it?');
-  t.input('click');
+  t.tap();
   await tick();
   assert.deepEqual(t.view.sent, [], 'replaced by output still being parsed');
   await drawn();
-  t.input('click');
+  t.tap();
   assert.deepEqual(t.view.sent, ['\r'], 'shown');
 });
 
@@ -1051,12 +1074,12 @@ test('gestures never reach a shell that a question left behind, or that only pri
   await t.show(QUESTION);
   t.write('\r\n❯ \x1b[?25h');
   t.input('scroll-up');
-  t.input('click');
+  t.tap();
   await drawn();
   // The same words are only text while the cursor shows.
   for (const text of [QUESTION.replace('\x1b[?25l', ''), `${QUESTION}\x1b[!p`, `${QUESTION}\x1b[?25h`]) {
     await t.show(text);
-    t.input('click');
+    t.tap();
     t.input('scroll-down');
   }
   assert.deepEqual(t.view.sent, []);
@@ -1066,9 +1089,40 @@ test('a tap does not reach a session closed before its output was parsed', async
   const t = askingSession();
   await t.show(QUESTION);
   t.write('\x1b[?25l');
-  t.input('click');
+  t.tap();
   t.send({ type: 'close-window', windowId: HUB });
   await tick();
+  assert.deepEqual(t.view.sent, []);
+});
+
+test('a tap answers only a question that has been on the glasses for a second', async () => {
+  const question = (command, highlighted = 1) => `\x1b[?25l\x1b[2J\x1b[H✻ Working\r\n${'─'.repeat(20)}\r\n   ${command}\r\n Proceed?\r\n`
+    + ` ${highlighted === 1 ? '❯' : ' '} 1. Yes\r\n ${highlighted === 2 ? '❯' : ' '} 2. No\r\n Esc to cancel`;
+  const t = askingSession(bordered(300, 160));
+  const tapAfter = (ms) => { t.tap(ms); return t.view.sent.splice(0); };
+  await t.show(question('touch first.txt'));
+  assert.deepEqual(tapAfter(300), [], 'just shown');
+  assert.deepEqual(tapAfter(1000), ['\r']);
+  // The program asks the next thing within a few milliseconds; the second tap was meant for the first.
+  await t.show(question('rm -rf build'));
+  for (const ms of [50, 233, 900]) assert.deepEqual(tapAfter(ms), [], `${ms} ms after the first tap`);
+  assert.deepEqual(tapAfter(1000), ['\r']);
+  assert.equal(t.repliesOf('start-voice-input').length, 0, 'an early tap does nothing at all');
+
+  // Moving the pointer, or something else moving above the question, does not start the second over.
+  await t.show(question('make'));
+  const shownAt = Date.now();
+  await t.show(question('make', 2).replace('✻', '✶'));
+  t.input('click', HUB, shownAt + 1005);
+  assert.deepEqual(t.view.sent.splice(0), ['\r']);
+});
+
+test('a question behind the menu has not been read', async () => {
+  const t = askingSession();
+  t.openMenu();
+  await t.show(QUESTION);
+  t.closeMenu();
+  t.tap(5000);
   assert.deepEqual(t.view.sent, []);
 });
 

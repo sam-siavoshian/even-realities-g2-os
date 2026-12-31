@@ -21,6 +21,8 @@ const NUMBERED = /^(\d+)[.)]\s/;
 /** The sides of a box drawn round the question, and lines that are only its top, bottom or a divider. */
 const BOX_SIDES = /^(\s*)[│┃]|[│┃]\s*$/g;
 const BOX_LINE = /^[\s─━╌╭╮╰╯┌┐└┘├┤]*$/;
+/** The line over a question, or the top of its box. What a question quotes is indented, so it can't pass for one. */
+const QUESTION_TOP = /^[─╭┌]─+[╮┐]?$/;
 /** Lines between the last choice and the keys, at most. */
 const MAX_HINT_GAP = 3;
 
@@ -70,4 +72,20 @@ export function highlightedChoice(screen: readonly string[], isCursorVisible: bo
   while (top > 0 && indentOf(lines[top - 1]!) >= column) top--;
   const above = lines.slice(top, pointer).filter(isChoice).length;
   return above > 0 || below.some(isChoice) ? above + 1 : null;
+}
+
+/**
+ * The question asked by a screen highlightedChoice finds one on, with its
+ * choices, whichever of them is highlighted. The keys under it, which can
+ * depend on the highlight, and what moves above it (a spinner, a clock) are no
+ * part of it.
+ */
+export function questionText(screen: readonly string[]): string {
+  const lines = screen.map((line) => line.replace(/[❯›]/, " ").trimEnd());
+  const pointer = screen.findLastIndex((line) => POINTER_LINE.test(line.replace(BOX_SIDES, "$1 ")));
+  const keys = lines.findLastIndex((line) => line !== "");
+  // From the first choice, since a line can also part the choices.
+  const first = lines.slice(0, pointer + 1).findLastIndex((line) => numberOf(line.replace(BOX_SIDES, "")) === 1);
+  const start = lines.slice(0, first < 0 ? pointer : first).findLastIndex((line) => QUESTION_TOP.test(line)) + 1;
+  return lines.slice(start, keys).join("\n");
 }

@@ -65,7 +65,7 @@ import type { KeyEvent } from "../../g2/keyboard/keys";
 import { encodeTerminalKey, terminalScrollbackKey } from "./terminal-keys";
 import { G2MirrorClient, type G2MirrorSession, type G2MirrorState } from "../../native/g2mirror-client";
 import type { TerminalClient } from "./terminal-client";
-import { highlightedChoice } from "./choice-prompt";
+import { highlightedChoice, questionText } from "./choice-prompt";
 import { TmuxClient, type OpenLineChannel } from "./tmux-client";
 import { drawRtlGridRow, rtlScreenColumn } from "./rtl-row";
 import { hasRtl } from "../../graphics/bidi";
@@ -83,6 +83,7 @@ import {
 } from "../../native/ssh";
 import { truncateText, wrapText } from "../../graphics/textwrap";
 import { onSettingsStoreChanged } from "../../native/settings-store";
+import { followTimeZone } from "../../native/time-zone";
 import { clamp } from "../../util/numeric-util";
 import {
   enumSettingMenuItem,
@@ -274,6 +275,8 @@ type ViewWindow = BaseWindow & {
    */
   sentChoice: { target: number | null; atMs: number } | null;
   historyFetchInFlight: boolean;
+  /** The question the glasses show, and since when: it has not changed, or been answered, since. */
+  shownQuestion: { text: string; sinceMs: number } | null;
   /**
    * The websocket dropped and hasn't been reconnected yet. While the view is
    * hidden this just sits set (content resync deferred); the next
@@ -583,6 +586,7 @@ global.onmessage = (event: { data: WorkerAppMessage }) => {
 
 // React to setting changes (connections edited here or in another isolate,
 // the window menu's settings, the Add-connection draft typed on the phone).
+followTimeZone(() => { for (const window of windows.values()) scheduleRender(window); });
 onSettingsStoreChanged((key) => {
   if (key.startsWith("glanceboard.")) {
     reportIdle();
@@ -1191,6 +1195,7 @@ function createViewWindow(
     scrollTop: null,
     sentChoice: null,
     historyFetchInFlight: false,
+    shownQuestion: null,
     needsReconnect: false,
     reconnectTimer: null,
     reconnectDelayMs: RECONNECT_MIN_DELAY_MS,
@@ -1317,19 +1322,34 @@ function windowMenu(window: TerminalWindow): WindowMenu {
  */
 function sessionVoice(window: TerminalWindow): LongPressVoice | null {
   if (window.kind !== "view" || window.client.state().phase !== "attached") return null;
-  if (offeredChoice(window) !== null) return null;
+  if (offeredQuestion(window)) return null;
   const listed = controls.get(window.connectionId)?.state?.sessions.find((session) => session.socket === window.socket);
   return (listed ? listed.claude : window.isClaude) ? "send" : "review";
 }
 
-/** The highlighted choice, if the session's live screen is on show and waits for one, which moving and tapping then make. */
-function offeredChoice(window: ViewWindow): number | null {
+/** What the session's live screen asks, if it is on show and waits for a choice, which moving and tapping then make. */
+function offeredQuestion(window: ViewWindow): { choice: number; text: string } | null {
   if (window.scrollTop !== null) return null;
   const state = window.client.state();
   if (state.phase !== "attached") return null;
   const end = window.emulator.bufferLength(), lines: string[] = [];
   for (let row = Math.max(0, end - window.gridRows); row < end; row++) lines.push(window.emulator.lineAt(row));
-  return highlightedChoice(lines, window.emulator.cursorVisible());
+  const choice = highlightedChoice(lines, window.emulator.cursorVisible());
+  return choice === null ? null : { choice, text: questionText(lines) };
+}
+
+/**
+ * How long a question must have been on the glasses before a tap answers it.
+ * A program can ask the next thing milliseconds after an answer, and a second
+ * tap meant for the first question must not approve what nobody has read.
+ */
+const QUESTION_READ_MS = 1000;
+
+/** Notes which question a frame that was just submitted shows. */
+function noteShownQuestion(window: ViewWindow): void {
+  const text = window.menu?.isOpen() ? null : offeredQuestion(window)?.text ?? null;
+  if (text === (window.shownQuestion?.text ?? null)) return;
+  window.shownQuestion = text === null ? null : { text, sinceMs: Date.now() };
 }
 
 /**
@@ -1342,18 +1362,23 @@ function isShowingLatest(window: ViewWindow): boolean {
   return planesFingerprint(paint(window)) === window.lastSubmittedFingerprint;
 }
 
-/** How long a click waits for the highlight to follow the arrows. After that they did nothing, as at the end of a list. */
-const ARROW_REPLY_MS = 1000;
+/** How long a key has to show on the screen. After that it did nothing, like an arrow at the end of a list. */
+const KEY_REPLY_MS = 1000;
 
 /** Answer the question on the screen with a gesture's key. False if there is none, and the gesture means what it always does. */
-function answerChoice(window: ViewWindow, key: SentKey): boolean {
-  const choice = offeredChoice(window);
-  if (choice === null) return false;
-  const sent = window.sentChoice;
+function answerChoice(window: ViewWindow, key: SentKey, madeAtMs: number): boolean {
+  const question = offeredQuestion(window);
+  if (!question) return false;
+  const { choice, text } = question;
+  const sent = window.sentChoice && Date.now() - window.sentChoice.atMs < KEY_REPLY_MS ? window.sentChoice : null;
   if (sent?.target === null) return true; // answered, and not redrawn yet
-  const target = sent && Date.now() - sent.atMs < ARROW_REPLY_MS ? sent.target : choice;
+  const target = sent ? sent.target : choice;
   if (key === "Enter") {
     if (target !== choice || !isShowingLatest(window)) return true;
+    const shown = window.shownQuestion;
+    if (shown?.text !== text || madeAtMs - shown.sinceMs < QUESTION_READ_MS) return true;
+    // The next question can have the same words, so it takes another second.
+    shown.sinceMs = Date.now();
     window.sentChoice = { target: null, atMs: Date.now() };
   } else {
     window.sentChoice = { target: target + (key === "ArrowUp" ? -1 : 1), atMs: Date.now() };
@@ -1608,7 +1633,7 @@ function handleInput(window: TerminalWindow, rawEvent: InputEvent, frameId: numb
   emulator.afterWrites(() => {
     if (emulator !== window.emulator || windows.get(window.windowId) !== window) {
       frameTimings.finishFrame(frameId, "discarded: terminal view replaced");
-    } else if (answerChoice(window, choosingKey)) {
+    } else if (answerChoice(window, choosingKey, event.timestampMs)) {
       frameTimings.finishFrame(frameId, "discarded: terminal answering a prompt");
     } else {
       handleViewGesture(window, event, frameId);
@@ -2129,7 +2154,8 @@ function hubSessionItems(window: HubWindow): HubItem[] {
   if (computer) return computerItems(window, computer);
   const items: HubItem[] = [];
   if (claudeHosts().length) {
-    items.push({ label: "Claude", claudeButton: true, opensMenu: claudeHosts().length > 1, onSelect: () => startClaude(window) });
+    items.push({ label: "Claude", claudeButton: true, opensMenu: claudeHosts().length > 1, onSelect: () => startClaude(window, "claude") });
+    items.push({ label: CLAUDE_KINDS.cloud.label, topLevel: true, opensMenu: claudeHosts().length > 1, onSelect: () => startClaude(window, "cloud") });
   }
   const multiHost = controls.size > 1;
   const canLaunch = launchPresetNames().length > 0;
@@ -2620,8 +2646,8 @@ function computerItems(window: HubWindow, control: ControlConnection): HubItem[]
     return [{ label: connectionDisplayName(control.config), host: control, ...disconnectedHostAction(window, control) }];
   }
   const sessions = orderedSessions(window, control);
-  const items: HubItem[] = [{ label: "Claude", topLevel: true, onSelect: () => startClaudeOn(window, control) }];
-  if (runningClaude(control)) items.push({ label: "New Claude", topLevel: true, onSelect: () => launchClaudeOn(window, control) });
+  const items: HubItem[] = [{ label: "Claude", topLevel: true, onSelect: () => startClaudeOn(window, control, "claude") }];
+  if (runningClaude(control, "claude")) items.push({ label: "New Claude", topLevel: true, onSelect: () => launchClaudeOn(window, control, "claude") });
   const presets = launchPresetNames();
   if (!presets.length) items.push({ label: "Shell", topLevel: true, onSelect: () => launchFromUi(window, control, "shell") });
   for (const preset of presets) {
@@ -2686,10 +2712,17 @@ function claudeHosts(): ControlConnection[] {
   return [...controls.values()].filter((control) => clientOptionsFor(control.config)?.kind === "tmux");
 }
 
-/** The Claude session last heard from on a host, if one is running there. */
-function runningClaude(control: ControlConnection): G2MirrorSession | null {
+/** Claude Code itself, or the one that manages the user's cloud sessions. */
+type ClaudeKind = "claude" | "cloud";
+const CLAUDE_KINDS: Record<ClaudeKind, { label: string; launch: (client: TerminalClient) => Promise<string> | undefined }> = {
+  claude: { label: "Claude", launch: (client) => client.launchClaude?.({ skipPermissions: terminalClaudeSkipPermissionsSetting.get() }) },
+  cloud: { label: "Cloud sessions", launch: (client) => client.launchCloud?.() },
+};
+
+/** The Claude session of a kind last heard from on a host, if one is running there. */
+function runningClaude(control: ControlConnection, kind: ClaudeKind): G2MirrorSession | null {
   const running = (control.state?.sessions ?? []).filter(
-    (session) => session.claude && !endingSessions.has(recencyKey(control.config.id, session.socket)),
+    (session) => session.claude && Boolean(session.cloud) === (kind === "cloud") && !endingSessions.has(recencyKey(control.config.id, session.socket)),
   );
   return running.reduce<G2MirrorSession | null>(
     (latest, session) => (latest && (latest.lastOutputAt ?? 0) >= (session.lastOutputAt ?? 0) ? latest : session), null);
@@ -2700,55 +2733,55 @@ function runningClaude(control: ControlConnection): G2MirrorSession | null {
  * opens or fails, so a second press doesn't start a second one. The hub's
  * status line says so all the while.
  */
-let claudeStart: { window: HubWindow; control: ControlConnection; launching: boolean } | null = null;
+let claudeStart: { window: HubWindow; control: ControlConnection; kind: ClaudeKind; launching: boolean } | null = null;
 
 function claudeStartStatus(): string {
   if (!claudeStart) return "";
-  return claudeStart.launching ? "Starting Claude..." : `Connecting to ${connectionDisplayName(claudeStart.control.config)}...`;
+  return claudeStart.launching ? `Starting ${CLAUDE_KINDS[claudeStart.kind].label}...` : `Connecting to ${connectionDisplayName(claudeStart.control.config)}...`;
 }
 
-/** The Claude button: to Claude Code on a host, asking which if there are several. */
-function startClaude(window: HubWindow): void {
+/** The Claude and cloud buttons: to that Claude on a host, asking which if there are several. */
+function startClaude(window: HubWindow, kind: ClaudeKind): void {
   const hosts = claudeHosts();
   if (hosts.length === 1) {
-    startClaudeOn(window, hosts[0]!);
+    startClaudeOn(window, hosts[0]!, kind);
     return;
   }
   windowMenu(window).open(
     hosts.map((control) => ({
-      label: claudeHostLabel(control),
+      label: claudeHostLabel(control, kind),
       onSelect: (ctx) => {
         ctx.stack.pop();
-        startClaudeOn(window, control);
+        startClaudeOn(window, control, kind);
       },
     })),
-    "Claude",
+    CLAUDE_KINDS[kind].label,
   );
 }
 
 /** A host to pick for Claude, with what picking it will find there. */
-function claudeHostLabel(control: ControlConnection): string {
+function claudeHostLabel(control: ControlConnection, kind: ClaudeKind): string {
   const name = connectionDisplayName(control.config);
-  if (runningClaude(control)) return `${name}  (running)`;
+  if (runningClaude(control, kind)) return `${name}  (running)`;
   return isControlConnected(control) ? name : `${name}  (${controlStatusWord(control)})`;
 }
 
 /** To the Claude running on a host, or to a new one there, connecting first if need be. */
-function startClaudeOn(window: HubWindow, control: ControlConnection): void {
+function startClaudeOn(window: HubWindow, control: ControlConnection, kind: ClaudeKind): void {
   if (claudeStart?.launching) return;
   claudeStart = null;
   setHubNotice("");
   if (isControlConnected(control)) {
-    const running = runningClaude(control);
+    const running = runningClaude(control, kind);
     if (running) showSession(window, control, sessionToShow(running));
-    else launchClaudeOn(window, control);
+    else launchClaudeOn(window, control, kind);
     return;
   }
   if (control.sshIssue) {
     openSshIssuePage(window, control);
     return;
   }
-  claudeStart = { window, control, launching: false };
+  claudeStart = { window, control, kind, launching: false };
   if (control.state?.phase !== "connecting") connectControl(control);
   renderHubWindows();
 }
@@ -2756,34 +2789,35 @@ function startClaudeOn(window: HubWindow, control: ControlConnection): void {
 /** The host the Claude button waits on connected, or could not. */
 function continueClaudeStart(control: ControlConnection, state: G2MirrorState): void {
   if (claudeStart?.control !== control || claudeStart.launching) return;
-  const { window } = claudeStart;
+  const { window, kind } = claudeStart;
   if (state.phase === "connected") {
-    startClaudeOn(window, control);
+    startClaudeOn(window, control, kind);
   } else if (state.phase === "failed" || state.phase === "idle") {
     claudeStart = null;
     // One only the user can fix has a page of its own.
-    if (!control.sshIssue) showClaudeFailure(window, control, `Can't reach ${connectionDisplayName(control.config)}.\n${state.status}`);
+    if (!control.sshIssue) showClaudeFailure(window, control, kind, `Can't reach ${connectionDisplayName(control.config)}.\n${state.status}`);
   }
 }
 
-function launchClaudeOn(window: HubWindow, control: ControlConnection): void {
+function launchClaudeOn(window: HubWindow, control: ControlConnection, kind: ClaudeKind): void {
   if (claudeStart?.launching) return;
-  const start = { window, control, launching: true };
+  const start = { window, control, kind, launching: true };
   claudeStart = start;
   renderHubWindows();
-  const launched = control.client?.launchClaude?.({ skipPermissions: terminalClaudeSkipPermissionsSetting.get() }) ?? Promise.reject(new Error("Not connected."));
+  const { label, launch } = CLAUDE_KINDS[kind];
+  const launched = (control.client && launch(control.client)) ?? Promise.reject(new Error("Not connected."));
   launched.then((socket) => {
     claudeStart = null;
     // Every window was closed meanwhile: the session stays, listed for next time.
-    showSession(window, control, { socket, label: "Claude", isClaude: true });
+    showSession(window, control, { socket, label, isClaude: true });
   }).catch((error) => {
     claudeStart = null;
-    showClaudeFailure(window, control, `Could not start Claude.\n${error instanceof Error ? error.message : String(error)}`);
+    showClaudeFailure(window, control, kind, `Could not start ${label}.\n${error instanceof Error ? error.message : String(error)}`);
   });
 }
 
 /** Why Claude did not start, on a page that stays until it is answered; on the status line if that hub shows something else by now. */
-function showClaudeFailure(window: HubWindow, control: ControlConnection, message: string): void {
+function showClaudeFailure(window: HubWindow, control: ControlConnection, kind: ClaudeKind, message: string): void {
   if (windows.get(window.windowId) !== window || window.mode !== "sessions") {
     setHubNotice(message);
     return;
@@ -2795,7 +2829,7 @@ function showClaudeFailure(window: HubWindow, control: ControlConnection, messag
     hint: gestureHints([[GESTURE_CLICK, "try again"], [GESTURE_DOUBLE_CLICK, "back"]]),
     onClick: () => {
       closeHubPage(window, "sessions");
-      startClaudeOn(window, control);
+      startClaudeOn(window, control, kind);
     },
     onBack: () => closeHubPage(window, "sessions"),
   });
@@ -3107,6 +3141,7 @@ function renderAndSubmit(window: TerminalWindow, inputFrameId: number): void {
     );
     window.lastSubmittedFingerprint = fingerprint;
     if (window.kind === "view" && window.sentChoice?.target === null) window.sentChoice = null;
+    if (window.kind === "view") noteShownQuestion(window);
   } catch (error) {
     frameTimings.finishFrame(frameId, "discarded: terminal render failed");
     console.error(`terminal worker render failed: ${error}`);
