@@ -110,7 +110,7 @@ A real keypad with the answer as you type and a history beside it. You can also 
 ### Apple Watch
 
 - **The whole watch face is a touch pad** for the glasses. Turn the crown to scroll, press it to select.
-- A direct Bluetooth link next to Apple's own. Whichever is first wins. In our test the direct one was first for 85% of inputs.
+- A direct, encrypted Bluetooth link next to Apple's own. Whichever is first wins. In our test the direct one was first for 85% of inputs.
 - Open the remote from your watch face or with a shortcut.
 - **Hand gestures** (experimental): flick your arm to move, pinch to select, with your wrist down.
 

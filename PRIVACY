@@ -221,7 +221,14 @@ The phone does nothing watch-related on phones without Google Play services.
 
 The SamOS app for Apple Watch (apple-watch/) talks to the iPhone app over
 Apple's WatchConnectivity, and SamOS does not send any of it to a server.
-Gestures and commands (such as which app to open) also travel over a Bluetooth
-link between the two apps, because that is faster. They are signed, so that nobody else can control your glasses, but not
-encrypted, so someone nearby with radio equipment could read them. Typed text
-and assistant questions never use that link.
+Gestures and commands (such as which app to open) also travel over a direct
+Bluetooth link between the two apps, because that is faster. They are encrypted
+and signed with keys made new each time the iPhone app starts, so someone nearby
+can neither read them nor control your glasses. Typed text and assistant
+questions never use that link.
+
+So that the watch can find it, the iPhone sends out a Bluetooth identifier while
+the glasses are connected and not known to be off your head, unless the watch
+remote is switched off in Settings, and stops once the watch has connected. The
+identifier is random and also changes with each start of the app, but anyone
+nearby can notice it until then.

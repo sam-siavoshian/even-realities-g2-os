@@ -20,7 +20,8 @@ SamOS starts from Faceclaw 0.9.1 and the changes made to it up to commit
 * Launcher: move, rename and remove apps, folders, undo
 * Calls with Answer and Decline, message banners, notifications grouped by chat
 * Silent mode and Immersive mode
-* Apple Watch: a direct Bluetooth link, the crown, a watch face button, hand gestures (experimental)
+* The iPhone app connects to the glasses by itself when iOS starts it in the background
+* Apple Watch: a direct, encrypted Bluetooth link, the crown, a watch face button, hand gestures (experimental)
 * Removed: the AI Chat app and all usage statistics
 
 ## 0.9.1 - 2026-11-21
