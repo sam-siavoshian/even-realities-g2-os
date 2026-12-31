@@ -26,6 +26,9 @@ import { allocateFontFingerprintId, type Glyph } from "./bdffont";
 import { GrayImage, coverageToNibble, type GlyphFont } from "./image";
 import { toUint8Array } from "../util/array-util";
 import { fontRenderer } from "../native/font-renderer";
+import { hasRtl } from "./bidi";
+import { drawRtlText, FarsiFace, measureRtlText, rtlAdvances, type FarsiStyle, type LineFont } from "./farsi-font";
+import { toCodePoints } from "./rtl-line";
 
 declare const global: any;
 
@@ -39,7 +42,7 @@ const DEFAULT_TTF_GAMMA = 1.0;
 
 const loadedFonts = new Map<string, TtfFont | null>();
 
-export class TtfFont implements GlyphFont {
+export class TtfFont implements GlyphFont, LineFont {
   readonly fingerprintId = allocateFontFingerprintId();
   /** Stable cross-context atlas identity: face + size + gamma. */
   readonly atlasKey: string;
@@ -48,6 +51,7 @@ export class TtfFont implements GlyphFont {
   readonly lineHeight: number;
   private readonly glyphCache = new Map<number, Glyph | null>();
   private readonly kernCache = new Map<number, number>();
+  private farsiFace: FarsiFace | null | undefined;
 
   private constructor(
     readonly path: string,
@@ -110,11 +114,26 @@ export class TtfFont implements GlyphFont {
     return this.getGlyph(codePoint) !== undefined;
   }
 
+  /** The face for Farsi words among this font's text, of the nearest weight. */
+  get farsi(): FarsiFace | null {
+    return (this.farsiFace ??= FarsiFace.beside(this.sizePx, farsiStyle(this.path)));
+  }
+
+  advance(codePoint: number, next?: number): number {
+    return this.advanceOf(codePoint) + (next === undefined ? 0 : this.kernBetween(codePoint, next));
+  }
+
+  /** See WrapFont. */
+  shapedAdvances(text: string): Float64Array {
+    return rtlAdvances(this, text);
+  }
+
   /**
    * Pixel width of the widest line in `text` (fractional; kerning included),
    * for wrapping and truncation.
    */
   measureText(text: string): number {
+    if (hasRtl(text)) return measureRtlText(this, text);
     const cps = toCodePoints(text);
     let width = 0;
     let maxWidth = 0;
@@ -140,6 +159,7 @@ export class TtfFont implements GlyphFont {
    * line (baseline at y + ascent), matching GrayImage.drawText.
    */
   drawText(image: GrayImage, x: number, y: number, text: string, value: number): void {
+    if (hasRtl(text)) return drawRtlText(image, this, x, y, text, value);
     const cps = toCodePoints(text);
     let penX = x;
     let lineY = y;
@@ -254,12 +274,11 @@ export class TtfFont implements GlyphFont {
   }
 }
 
-function toCodePoints(text: string): number[] {
-  const cps: number[] = [];
-  for (const char of text) {
-    cps.push(char.codePointAt(0)!);
-  }
-  return cps;
+/** The Farsi face's weight for a font file, by the style in its name ("Inter_18pt-Bold.ttf"). */
+function farsiStyle(path: string): FarsiStyle {
+  const file = path.slice(path.lastIndexOf("/") + 1);
+  if (/bold|black|heavy/i.test(file)) return "Bold";
+  return /light|thin/i.test(file) ? "Light" : "Regular";
 }
 
 function fnv32(text: string): number {

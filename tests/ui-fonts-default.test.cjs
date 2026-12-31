@@ -14,7 +14,8 @@ function fixture(entries = []) {
       onSettingsStoreChanged: (listener) => listeners.push(listener),
     },
     './image': { G2_LENS_WIDTH: 640, G2_LENS_HEIGHT: 480, RAYNEO_IO_WIDTH: 540, RAYNEO_IO_HEIGHT: 220 },
-    './bdffont': { getFont: (name) => ({ name }) },
+    './bdffont': { TERMINUS_SIZES: [12, 14, 16, 18, 20, 22, 24, 28, 32], getTerminusFont: (size) => ({ name: `terminus${size}`, lineHeight: size }),
+      getFont: (name) => ({ name, lineHeight: Number(name.match(/\d+/)[0]) }) },
     './ttf-font': { TtfFont: { load: (path, size) => ({ path, size, lineHeight: size + 4 }) } },
     './installed-fonts': { ensurePreinstalledFonts() {}, getInstalledFont: () => null, installedFontPath: (file) => `/fonts/${file}` },
   });
@@ -42,4 +43,43 @@ test('a chosen UI font keeps its size on either glasses', () => {
   assert.equal(fonts.getUiFontSelection().size, 17);
   store.set(screen.GLASSES_TYPE_KEY, 'g2');
   assert.equal(fonts.getUiFontSelection().size, 17);
+});
+
+test('the Immersive display mode, and only it, draws text a step larger', () => {
+  const roboto = JSON.stringify({ kind: 'ttf', file: 'Roboto-Regular.ttf', size: 16 });
+  const { fonts, store, listeners } = fixture([['display.uiFont2', roboto]]);
+  const setLayout = (layout) => { store.set('display.layout', layout); for (const listener of listeners) listener('display.layout'); };
+  const sizes = () => [fonts.getDefaultSmallFont(), fonts.getDefaultMediumFont(), fonts.getDefaultLargeFont()].map((font) => font.size);
+  const normal = sizes();
+  assert.deepEqual(normal, [16, 16, 22]);
+  for (const layout of ['band-middle', 'tall', 'fullscreen']) {
+    setLayout(layout);
+    assert.deepEqual(sizes(), normal, layout);
+  }
+  setLayout('immersive');
+  assert.deepEqual(sizes(), [21, 22, 30]);
+  assert.equal(fonts.getUnscaledSmallFont().size, 16);
+  // The setting itself is untouched, and leaving goes straight back.
+  assert.equal(fonts.getUiFontSelection().size, 16);
+  setLayout('tall');
+  assert.deepEqual(sizes(), normal);
+});
+
+test('at the largest text size, Immersive keeps lines within the status bar', () => {
+  const { fonts } = fixture([['display.layout', 'immersive'], ['display.uiFont2', JSON.stringify({ kind: 'ttf', file: 'Roboto-Regular.ttf', size: 17 })]]);
+  assert.equal(fonts.getDefaultSmallFont().lineHeight, 26);
+  // A font at its smallest grows too, rather than rounding to nothing.
+  assert.equal(fonts.scaledTtfSize('/fonts/Roboto-Regular.ttf', 8), 10);
+});
+
+test('Immersive takes the bitmap fonts and the terminal to their next size', () => {
+  const { fonts, store, listeners } = fixture([['display.uiFont2', JSON.stringify({ kind: 'bitmap', face: 'terminusv' })]]);
+  const names = () => [fonts.getDefaultSmallFont(), fonts.getDefaultMediumFont(), fonts.getDefaultLargeFont()].map((font) => font.name);
+  const cell = () => { const { font, cellWidth, cellHeight } = fonts.getTerminalFontConfig(); return [font.name, cellWidth, cellHeight]; };
+  assert.deepEqual(names(), ['terminusv12', 'terminus16', 'terminus24']);
+  assert.deepEqual(cell(), ['terminus12', 6, 12]);
+  store.set('display.layout', 'immersive');
+  for (const listener of listeners) listener('display.layout');
+  assert.deepEqual(names(), ['terminus16', 'terminus22', 'terminus32']);
+  assert.deepEqual(cell(), ['terminus16', 8, 16]);
 });

@@ -62,6 +62,50 @@ export const ICON_SVGS = {
     '<svg viewBox="0 0 24 24" fill="none"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>',
   music:
     '<svg viewBox="0 0 24 24" fill="none"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
+  // The Spotify mark (filled).
+  spotify:
+    '<svg viewBox="0 0 24 24"><path d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z"/></svg>',
+  // A coding agent, in the Terminal app.
+  bot:
+    '<svg viewBox="0 0 24 24" fill="none"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>',
+  // Computers in the Terminal app's list: pixel characters (filled), 16 pixels wide.
+  linux:
+    '<svg viewBox="0 0 16 16"><path d="M5 1h6v1H5zM4 2h8v1H4zM4 3h1v1H4zM6 3h4v1H6zM11 3h1v1H11zM4 4h8v1H4zM4 5h3v1H4zM9 5h3v1H9zM3 6h4v1H3zM9 6h4v1H9zM2 7h3v1H2zM11 7h3v1H11zM2 8h2v1H2zM12 8h2v1H12zM1 9h3v1H1zM12 9h3v1H12zM1 10h3v1H1zM12 10h3v1H12zM1 11h1v1H1zM3 11h1v1H3zM12 11h1v1H12zM14 11h1v1H14zM3 12h2v1H3zM11 12h2v1H11zM4 13h8v1H4zM3 14h3v1H3zM10 14h3v1H10zM2 15h4v1H2zM10 15h4v1H10z"/></svg>',
+  "mac-mini":
+    '<svg viewBox="0 0 16 16"><path d="M2 3h12v1H2zM1 4h14v1H1zM0 5h16v1H0zM0 6h4v1H0zM5 6h6v1H5zM12 6h4v1H12zM0 7h4v1H0zM5 7h6v1H5zM12 7h4v1H12zM0 8h16v1H0zM0 9h6v1H0zM7 9h2v1H7zM10 9h6v1H10zM0 10h7v1H0zM9 10h7v1H9zM0 11h16v1H0zM1 12h14v1H1zM2 13h2v1H2zM12 13h2v1H12z"/></svg>',
+  laptop:
+    '<svg viewBox="0 0 16 16"><path d="M2 2h12v1H2zM2 3h1v1H2zM13 3h1v1H13zM2 4h1v1H2zM5 4h1v1H5zM10 4h1v1H10zM13 4h1v1H13zM2 5h1v1H2zM5 5h1v1H5zM10 5h1v1H10zM13 5h1v1H13zM2 6h1v1H2zM13 6h1v1H13zM2 7h1v1H2zM6 7h1v1H6zM9 7h1v1H9zM13 7h1v1H13zM2 8h1v1H2zM7 8h2v1H7zM13 8h1v1H13zM2 9h1v1H2zM13 9h1v1H13zM2 10h12v1H2zM0 12h16v1H0zM1 13h14v1H1z"/></svg>',
+  // Player controls; the transport ones are filled.
+  "skip-back":
+    '<svg viewBox="0 0 24 24"><path d="M19 4v16L8 12zM5 4h2v16H5z"/></svg>',
+  play:
+    '<svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg>',
+  pause:
+    '<svg viewBox="0 0 24 24"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>',
+  "skip-forward":
+    '<svg viewBox="0 0 24 24"><path d="M5 4l11 8-11 8zM17 4h2v16h-2z"/></svg>',
+  heart:
+    '<svg viewBox="0 0 24 24" fill="none"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>',
+  "heart-filled":
+    '<svg viewBox="0 0 24 24"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>',
+  shuffle:
+    '<svg viewBox="0 0 24 24" fill="none"><path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/></svg>',
+  repeat:
+    '<svg viewBox="0 0 24 24" fill="none"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>',
+  "repeat-1":
+    '<svg viewBox="0 0 24 24" fill="none"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/><path d="M11 10h1v4"/></svg>',
+  library:
+    '<svg viewBox="0 0 24 24" fill="none"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></svg>',
+  search:
+    '<svg viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>',
+  "list-music":
+    '<svg viewBox="0 0 24 24" fill="none"><path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/></svg>',
+  volume:
+    '<svg viewBox="0 0 24 24" fill="none"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/></svg>',
+  speaker:
+    '<svg viewBox="0 0 24 24" fill="none"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M12 6h.01"/><path d="M12 14h.01"/><circle cx="12" cy="14" r="4"/></svg>',
+  ellipsis:
+    '<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>',
   package:
     '<svg viewBox="0 0 24 24" fill="none"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>',
   activity:
@@ -89,6 +133,11 @@ export const ICON_SVGS = {
     '<svg viewBox="0 0 24 24" fill="none"><path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/><circle cx="12" cy="10" r="3"/></svg>',
   tv:
     '<svg viewBox="0 0 24 24" fill="none"><path d="m17 2-5 5-5-5"/><rect width="20" height="15" x="2" y="7" rx="2"/></svg>',
+  // Silent mode on and off.
+  moon:
+    '<svg viewBox="0 0 24 24" fill="none"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>',
+  sun:
+    '<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>',
   "cloud-sun":
     '<svg viewBox="0 0 24 24" fill="none"><path d="M12 2v2"/><path d="m4.93 4.93 1.42 1.42"/><path d="M20 12h2"/><path d="m19.07 4.93-1.42 1.42"/><path d="M15.947 12.65a4 4 0 0 0-5.925-4.128"/><path d="M13 22H7a5 5 0 1 1 4.9-6H13a3 3 0 0 1 0 6Z"/></svg>',
   "flask-conical":

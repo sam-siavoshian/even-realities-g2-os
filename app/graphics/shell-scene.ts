@@ -25,13 +25,9 @@ export function encodeShellScene(planes: readonly Plane[], screenDepth = 0): Uin
   const layers: { image: GrayImage; x: number; y: number; key: number; depth: number; dim: number; selections: Uint8Array[] }[] = []
   for (const plane of planes) {
     const image = plane.image.withDrawsBaked(false)
-    let left = image.width, top = image.height, right = -1, bottom = -1
-    for (let y = 0; y < image.height; y++) for (let x = 0; x < image.width; x++) {
-      if (image.pixels[y * image.width + x] === 0) continue
-      left = Math.min(left, x); right = Math.max(right, x); top = Math.min(top, y); bottom = Math.max(bottom, y)
-    }
-    if (right < left) continue
-    const w = right - left + 1, h = bottom - top + 1
+    const bounds = image.rasterBounds()
+    if (!bounds) continue
+    const { x: left, y: top, width: w, height: h } = bounds
     if (5 + Math.ceil(w / 2) * h > 65536) throw new Error(`Shell surface ${plane.shellKey} exceeds 64 KiB (${w}×${h})`)
     const cropped = shellCrop(image, left, top, w, h, plane.shellKey!)
     const selections = plane.image.draws

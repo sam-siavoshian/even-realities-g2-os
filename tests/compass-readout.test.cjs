@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 const { bordered, unbordered, edged } = require('./helpers/viewport.cjs');
 
 function load(file, modules = {}, globals = {}) {
@@ -17,9 +18,9 @@ function load(file, modules = {}, globals = {}) {
   }).outputText, context, { filename: file });
   return context.exports;
 }
-const textwrap = load('app/graphics/textwrap.ts');
+const textwrap = load('app/graphics/textwrap.ts', rtlModules);
 const graphics = require('../.test-build/app/graphics/image.js');
-const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {} });
+const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {}, ...rtlModules });
 const font = (size) => BdfFont.parse(fs.readFileSync(path.join(__dirname, `../app/fonts/terminus/ter-u${size}n.bdf`), 'utf8'));
 const small = font(18), large = font(32);
 const diagnostics = { magneticAccuracy: 3, magneticAnomalies: 2, orientationSource: 3, flags: 0x8c, sampleTimeMs: 1234 };

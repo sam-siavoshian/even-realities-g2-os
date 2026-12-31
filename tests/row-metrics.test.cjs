@@ -4,19 +4,20 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 const { GrayImage } = require('../.test-build/app/graphics/image.js');
 const { textInkBounds, textInkHeight, centeredTextY, tightRowHeight } = require('../.test-build/app/ui/metrics.js');
 const { Menu } = require('../.test-build/app/ui/menu-core.js');
 
-function load(file) {
+function load(file, modules) {
   const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
-  const context = { exports: {}, require: () => ({}) };
+  const context = { exports: {}, require: (name) => modules[name] ?? {} };
   vm.runInNewContext(ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText, context);
   return context.exports;
 }
-const { BdfFont } = load('app/graphics/bdffont.ts');
+const { BdfFont } = load('app/graphics/bdffont.ts', rtlModules);
 const terminus = (size) => BdfFont.parse(fs.readFileSync(path.join(__dirname, `../app/fonts/terminus/ter-u${size}n.bdf`), 'utf8'));
 const SIZES = [12, 14, 16, 18, 20, 22, 24];
 

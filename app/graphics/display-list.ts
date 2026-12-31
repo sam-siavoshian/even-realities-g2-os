@@ -13,6 +13,8 @@ export const DISPLAY_LIST_RECORD = 7;
 const CLIPPED = 128;
 /** Bridge sentinel for a rounded rect without an outside color. */
 const NO_OUTSIDE = 16;
+/** Gray8 black that covers what is below it, where 0 is transparent (see plane.ts). Both show as level 0. */
+export const OPAQUE_BLACK = 1;
 export type ListImage = { readonly width: number; readonly height: number; readonly pixels: Uint8Array };
 /** Revision 35: a call draws only inside its clip, in list coordinates (and moves with its depth). */
 export type ListClip = { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
@@ -30,8 +32,9 @@ export type ListCall = (
   /**
    * Glyph and icon draws offset by (x, y). `records`/`count` are the wire form;
    * `source` holds the same draws for software painting (a decoded list has none).
+   * `image` is them already painted, for dimming a list whose draws stay at a fixed (x, y).
    */
-  | { op: typeof DrawOp.DRAWS; x: DrawValue; y: DrawValue; records: Uint8Array; count: number; source?: GrayImage }
+  | { op: typeof DrawOp.DRAWS; x: DrawValue; y: DrawValue; records: Uint8Array; count: number; source?: GrayImage; image?: ListImage }
 ) & { depth?: number; clip?: ListClip };
 export type DisplayList = {
   readonly resources: readonly ListImage[];
@@ -160,13 +163,28 @@ export function readDisplayList(bytes: Uint8Array, offset: number, now = Date.no
   return { placed, end: offset + envelope.offset };
 }
 
+/** The list with its DRAWS calls as IMAGE calls, or null when one has no painted image. */
+function withDrawsAsImages(list: DisplayList): DisplayList | null {
+  const resources = [...list.resources], calls: ListCall[] = [];
+  for (const call of list.calls) {
+    if (call.op !== DrawOp.DRAWS) { calls.push(call); continue; }
+    const { image, x, y, depth, clip } = call;
+    if (!image || typeof x !== 'number' || typeof y !== 'number') return null;
+    calls.push({ op: DrawOp.IMAGE, resource: resources.length, x, y, transparent: true, depth, clip });
+    resources.push(image);
+  }
+  return { ...list, resources, calls };
+}
+
 /**
  * The list at `factor` brightness. Replayed icons cannot be dimmed on the
- * glasses, so a list with DRAWS calls becomes empty instead: the dimmed frame
- * underneath then shows its final state.
+ * glasses, so DRAWS calls become their painted image; a list with one that has
+ * none becomes empty instead, and the dimmed frame underneath shows its final
+ * state.
  */
-export function dimDisplayList(list: DisplayList, factor: number): DisplayList {
-  if (list.calls.some(c => c.op === DrawOp.DRAWS)) return { ...list, calls: [] };
+export function dimDisplayList(replayed: DisplayList, factor: number): DisplayList {
+  const list = withDrawsAsImages(replayed);
+  if (!list) return { ...replayed, calls: [] };
   const dim = (v: number) => v === 0 ? 0 : Math.max(1, Math.round(v * factor));
   return { ...list, resources: list.resources.map(r => ({ ...r, pixels: r.pixels.map(dim) })),
     calls: list.calls.map(c => c.op === DrawOp.ROUNDED_RECT ? { ...c, background: Math.min(15, Math.round(c.background * factor)), border: c.border === 16 ? 16 : Math.min(15, Math.round(c.border * factor)),
@@ -197,7 +215,7 @@ export function paintDisplayList(output: Uint8Array, screen: Uint8Array, width: 
     const writable = (x: number, y: number) => x >= 0 && y >= 0 && x < width && y < height &&
       x >= clip.x && y >= clip.y && x < clip.x + clip.width && y < clip.y + clip.height;
     if (c.op === DrawOp.CLEAR) {
-      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (writable(x, y)) output[y * width + x] = c.color * 16;
+      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (writable(x, y)) output[y * width + x] = c.color * 16 || OPAQUE_BLACK;
     } else if (c.op === DrawOp.DRAWS) {
       const at = (v: DrawValue) => evaluate(v, elapsed, presentTime).value;
       c.source?.paintReplayDraws(output, width, height, placed.x + at(c.x) + shift, placed.y + at(c.y), clip);

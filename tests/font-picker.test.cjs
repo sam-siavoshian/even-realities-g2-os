@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 
 function load(file, modules) {
   const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
@@ -18,10 +19,10 @@ function load(file, modules) {
 const build = (name) => require(`../.test-build/app/${name}.js`);
 const graphics = build('graphics/image');
 const metrics = build('ui/metrics');
-const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {} });
+const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {}, ...rtlModules });
 const bdf = (size) => BdfFont.parse(fs.readFileSync(path.join(__dirname, `../app/fonts/terminus/ter-u${size}n.bdf`), 'utf8'));
 const font = bdf(14);
-const textwrap = load('app/graphics/textwrap.ts', {});
+const textwrap = load('app/graphics/textwrap.ts', rtlModules);
 const coreDeps = {
   '../graphics/image': graphics, './menu-highlight-motion': build('ui/menu-highlight-motion'),
   '../graphics/menu-scroll-list': build('graphics/menu-scroll-list'), './menu-scroll-motion': build('ui/menu-scroll-motion'),

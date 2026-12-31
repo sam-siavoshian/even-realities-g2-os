@@ -4,7 +4,7 @@
  * styles), and a pixel size, with a live preview line rendered in the draft
  * font. Selections only persist on Save; double-click cancels.
  *
- * Used for the UI font (Settings > Customization), the terminal font (the
+ * Used for the UI font (Settings > Display), the terminal font (the
  * Terminal app's settings, filtered to monospace faces), and per-app
  * overrides of the UI font (UiFontOverride, which add an "inherit" face
  * ahead of the others).
@@ -366,7 +366,7 @@ function collectFamilies(monospaceOnly: boolean): FontFamily[] {
 /** Settings row for the UI font: label + current value, opens the picker. */
 export function uiFontPickerMenuItem(): MenuItem {
   return fontPickerMenuItem({
-    rowLabel: "Font",
+    rowLabel: "Font and size",
     description:
       "Typeface for UI text on the glasses: a bitmap Terminus variant or any installed TTF face at a chosen weight and size. Install more fonts from the Files app.",
     title: "UI font",

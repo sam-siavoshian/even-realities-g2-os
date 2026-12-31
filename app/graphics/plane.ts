@@ -61,7 +61,13 @@ export function flattenPlanes(
     // Baking first (rather than bitBlt's glyph carry-over) is what enforces
     // the plane ordering: the next plane's raster must be able to cover this
     // plane's glyphs.
-    target.bitBlt(plane.image.withDrawsBaked(), plane.x, plane.y, { transparentZero: true });
+    const baked = plane.image.withDrawsBaked();
+    // An overlay is mostly transparent: blend only the part with ink.
+    const ink = baked.rasterBounds();
+    if (ink) {
+      target.bitBlt(baked, (plane.x | 0) + ink.x, (plane.y | 0) + ink.y,
+        { sx: ink.x, sy: ink.y, width: ink.width, height: ink.height, transparentZero: plane !== planes[0] });
+    }
   }
   return target;
 }
@@ -82,19 +88,22 @@ export function flattenPlanesWithDraws(
   const rasters = planes.map(p => p.image.withDrawsBaked(false));
   const image = flattenPlanes(planes.map((plane, i) => ({ ...plane, image: plane.depth ? new GrayImage(plane.image.width, plane.image.height) : rasters[i]! })), size);
   const draws: DeferredDraw[] = [];
+  // The planes that can hide a presentation draw beneath them, and where in the frame their ink is.
+  const findCovers = () => planes.flatMap((plane, index) => {
+    const ink = index > 0 && !plane.depth ? rasters[index]!.rasterBounds() : null;
+    return ink ? [{ index, plane, pixels: rasters[index]!.pixels, ink: { ...ink, x: ink.x + plane.x, y: ink.y + plane.y } }] : [];
+  });
+  let covers: ReturnType<typeof findCovers> | null = null;
   for (const [index, plane] of planes.entries()) {
     const retained: DeferredDraw[] = [];
     if (plane.depth) {
       // Keep the whole menu off the screen buffer, including its black background.
       const raster = rasters[index]!;
-      let left = raster.width, top = raster.height, right = -1, bottom = -1;
-      for (let y = 0; y < raster.height; y++) for (let x = 0; x < raster.width; x++) if (raster.pixels[y*raster.width+x]) {
-        left = Math.min(left,x); top = Math.min(top,y); right = Math.max(right,x); bottom = Math.max(bottom,y);
-      }
-      if (right >= left) {
-        const crop = new GrayImage(right-left+1,bottom-top+1);
-        for(let y=0;y<crop.height;y++) crop.pixels.set(raster.pixels.subarray((y+top)*raster.width+left,(y+top)*raster.width+right+1),y*crop.width);
-        retained.push({ kind: "image", source: crop, x: left, y: top,
+      const ink = raster.rasterBounds();
+      if (ink) {
+        const crop = new GrayImage(ink.width, ink.height);
+        crop.bitBlt(raster, -ink.x, -ink.y);
+        retained.push({ kind: "image", source: crop, x: ink.x, y: ink.y,
           presentation: { mode: "masked-image", radius: 0, background: 0, border: 0, depth: plane.depth } });
       }
     }
@@ -112,10 +121,16 @@ export function flattenPlanesWithDraws(
         const leftShift = Math.floor(depth / 2), rightShift = -Math.floor((depth + 1) / 2);
         const left = Math.max(0, translated.x + Math.min(leftShift, rightShift));
         const right = Math.min(image.width, translated.x + translated.source.width + Math.max(leftShift, rightShift));
+        const above = (covers ??= findCovers()).filter(cover => cover.index > index);
         for (let y = Math.max(0, translated.y); y < Math.min(image.height, translated.y + translated.source.height); y++) {
+          const row = above.filter(({ ink }) => y >= ink.y && y < ink.y + ink.height);
+          if (!row.length) continue;
           let start = -1;
           for (let x = left; x <= right; x++) {
-            const covered = x < right && planes.some((p, i) => i > index && !p.depth && x >= p.x && y >= p.y && x < p.x + p.image.width && y < p.y + p.image.height && rasters[i]!.pixels[(y-p.y)*p.image.width+x-p.x] !== 0);
+            let covered = false;
+            if (x < right) for (const { ink, plane: p, pixels } of row) {
+              if (x >= ink.x && x < ink.x + ink.width && pixels[(y - p.y) * p.image.width + x - p.x] !== 0) { covered = true; break; }
+            }
             if (covered && start < 0) start = x;
             if (!covered && start >= 0) {
               const previous = occlusions.find(r => r.x === start && r.width === x - start && r.y + r.height === y);
