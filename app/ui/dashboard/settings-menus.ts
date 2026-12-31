@@ -23,6 +23,10 @@ import {
   type AsrModelId,
 } from "../../native/asr-model";
 import { TextViewerLayer } from "../../apps/files/text-viewer";
+import { glanceShowOnHeadTiltSetting, glanceTiltTimeoutSetting } from "../../apps/glanceboard/glanceboard-settings";
+import { lookUpAngleMenuItem } from "../../apps/glanceboard/look-up-angle";
+import { openGlanceboardApp } from "../../apps/glanceboard/shortcuts";
+import { SETTINGS_WINDOW_ID } from "../../apps/settings/settings-app";
 import { DepthPage } from "../../apps/onboarding/depth-page";
 import { DisplayModePage } from "../../apps/onboarding/display-mode-page";
 import { LayoutPage } from "../../apps/onboarding/layout-page";
@@ -169,6 +173,19 @@ function settingsSections(): SettingsSection[] {
         toggleSettingMenuItem(wakeToLastAppSetting),
         toggleSettingMenuItem(armTapsSleepSetting),
         toggleSettingMenuItem(silentModeSetting),
+      ],
+    },
+    {
+      label: "Look up",
+      items: [
+        toggleSettingMenuItem(glanceShowOnHeadTiltSetting, { label: "Show on look up" }),
+        lookUpAngleMenuItem(SETTINGS_WINDOW_ID),
+        enumSettingMenuItem(glanceTiltTimeoutSetting),
+        {
+          label: "Edit the screen",
+          description: "Choose the cards and shortcuts of the screen you see when you look up.",
+          onSelect: () => openGlanceboardApp(),
+        },
       ],
     },
     {

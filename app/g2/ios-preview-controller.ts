@@ -27,6 +27,10 @@ import { PreviewDisplayTarget, type DisplayTarget } from '../native/preview-disp
 import { AncsClient, ANCS_FIRMWARE_VERSION } from './ancs-client'
 import { G1V0_IMAGE } from '../g1/firmware/g1v0-image'
 import { GlanceHost, type GlanceDisplay } from './glance-host'
+import { GLANCE_TILT_MAX_MS, glanceTiltMaxMs, type GlanceEvent } from './glance-state'
+import { applyGlanceAngle, glassesHeadUpTrigger, syncGlanceAngleOriginal } from './head-angle'
+import { glanceAngleTriggerDegrees, glanceTapTimeoutMs } from '../apps/glanceboard/glanceboard-settings'
+import { followTimeZone } from '../native/time-zone'
 import { SilentModeLink } from './silent-mode'
 import { createLockScreenImage, LOCK_SCREEN_SURFACE_ID, LOCK_SCREEN_TIMEOUT_MS } from './lock-screen'
 import { OsEventTypeList } from './events'
@@ -46,6 +50,8 @@ import { createNotificationsAppWindow, NOTIFICATIONS_SURFACE_ID, NOTIFICATIONS_W
 import { ALL_APPS } from '../apps/all-apps'
 import type { AppContext, AppDefinition, AppLaunchParams, TextEditorHost } from '../apps/app-definition'
 import { WorkerAppHost } from '../ui/shell/worker-window'
+import { readWorkerState } from '../ui/shell/worker-state'
+import { NAVIGATE_TRIP_STATE } from '../apps/navigate/trip-state'
 import { createInProcessWindow, YieldAtRootLayer, type InProcessAppOptions, type InProcessWindow } from '../ui/shell/in-process-window'
 import { readPhoneBatteryState } from '../native/phone-battery'
 import { iosAppUnavailableReason } from '../apps/ios-availability'
@@ -176,6 +182,7 @@ export class IosPreviewController {
   private active = false
   private runtimeRunning = false
   private clockMinute = -1
+  private lookUpDegrees = 0
   private shellRenderInProgress = false
   private shellRenderQueued = false
   /** Repaints inputs asked for (see deferInputPaint), each with whether it was settled since the last input. */
@@ -385,6 +392,7 @@ export class IosPreviewController {
     // Every capture end (drained, failed, replaced) may leave continuous capture to restart.
     iosVoiceInput.onSpeechEnd(() => { this.syncContinuousCapture(); this.retryContinuousCapture() })
     iosVoiceInput.onTranscript(() => { this.continuousRetries = 0 })
+    followTimeZone(() => this.handleTimeZoneChange())
     for (const app of ALL_APPS) if (app.appId !== 'launcher' && !iosAppUnavailableReason(app.appId)) app.boot?.(this.buildAppContext(app))
     this.wearRemote = new WearRemote({
       apps: () => ALL_APPS.filter(app => app.showInLauncher !== false && app.isSupported?.() !== false && !isAppRemoved(app.appId) && !iosAppUnavailableReason(app.appId)),
@@ -541,6 +549,7 @@ export class IosPreviewController {
       this.syncContinuousRecording()
       this.notifications?.resume()
       this.pushBrightness()
+      this.syncLookUpAngle()
       this.prepareGlance()
       this.relayout()
       shell.foregroundWindow()?.requestRender()
@@ -561,6 +570,28 @@ export class IosPreviewController {
       this.clockTimer = setTimeout(() => { this.refreshClock(); nextMinute() }, MINUTE_MS - Date.now() % MINUTE_MS)
     }
     nextMinute()
+  }
+  /** The wearer travelled: every time on screen is another one now. */
+  private handleTimeZoneChange(): void {
+    this.logBluetooth('Time zone changed')
+    for (const window of shell.getWindows()) window.requestRender()
+    this.requestShellRender()
+    this.glance.refresh()
+  }
+  /** Have the glasses wake at the look-up angle set; `connected` states it anew for a new session. */
+  private syncLookUpAngle(connected = false): void {
+    const degrees = glanceAngleTriggerDegrees()
+    if (!connected && degrees === this.lookUpDegrees) return
+    this.lookUpDegrees = degrees
+    applyGlanceAngle()
+  }
+  /** As on Android: a look-up the glasses may never report the end of closes by itself. */
+  private lookUpEvent(event: GlanceEvent | null): GlanceEvent | null {
+    if (event?.type !== 'tilt') return event
+    return { type: 'tilt', maxMs: glanceTiltMaxMs({
+      capMs: event.maxMs === undefined ? GLANCE_TILT_MAX_MS : event.maxMs, resumedSession: false,
+      triggerDegrees: glassesHeadUpTrigger() ?? (glanceAngleTriggerDegrees() || null), tapTimeoutMs: glanceTapTimeoutMs(),
+    }) }
   }
   private pushBrightness(): void {
     const communicator = this.communicator
@@ -637,6 +668,7 @@ export class IosPreviewController {
     if (!shell.isScreenOn()) return
     const minute = Math.floor(Date.now() / MINUTE_MS)
     if (minute !== this.clockMinute) { this.clockMinute = minute; this.requestShellRender() }
+    syncGlanceAngleOriginal()
   }
   private async configureWindow(window: ShellWindow, target: DisplayTarget | null = this.display): Promise<void> {
     if (!target) return
@@ -862,7 +894,18 @@ export class IosPreviewController {
       return
     }
     if (!shell.isScreenOn()) {
-      const glanceEvent = this.glance.eventForGesture(headTilt ? 'head-tilt' : event.type)
+      const action = this.glance.handleInput(event)
+      if (action === 'handled') return
+      if (action) {
+        this.glance.dismiss()
+        shell.wake('window')
+        await this.launchApp(action.launch)
+        this.requestShellRender()
+        return
+      }
+      const glanceEvent = this.lookUpEvent(this.glance.eventForGesture(headTilt ? 'head-tilt' : event.type))
+      const isLook = glanceEvent?.type === 'tilt' || event.type === 'click'
+      if (isLook && !this.glance.isVisible() && this.showTrip()) return
       if (glanceEvent?.type === 'dismiss') this.glance.dismiss()
       else if (glanceEvent) {
         await this.glance.handleEvent(glanceEvent, 0)
@@ -870,6 +913,11 @@ export class IosPreviewController {
       }
     }
     await this.applyInput(event)
+  }
+  /** While a route is being followed, a look at the dark display is for the directions. */
+  private showTrip(): boolean {
+    const windowId = readWorkerState(NAVIGATE_TRIP_STATE)
+    return typeof windowId === 'string' && (this.appHosts.get('navigate')?.wakeWindow(windowId, true) ?? false)
   }
   /** Hand an input to the shell and have what it changed repainted. */
   private async applyInput(event: InputEvent): Promise<void> {
@@ -1248,6 +1296,7 @@ export class IosPreviewController {
     if (phase === 'connected') {
       this.syncNotifications(communicator)
       this.ensureWearDetection(communicator)
+      this.syncLookUpAngle(true)
       this.handRingBackToGlassesIfNeeded(communicator)
     } else if ((phase === 'disconnected' || phase === 'error') && !this.stopping) {
       // The session ended on its own (an arm unpaired, incompatible firmware): release it and go headless.

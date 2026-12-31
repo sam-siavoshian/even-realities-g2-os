@@ -3,7 +3,7 @@ import { getDefaultSmallFont } from "../../graphics/ui-fonts";
 import { weatherBridge } from "../../native/weather";
 import { onAnySettingChanged } from "../../ui/dashboard-settings";
 import { shell, type TrayWidget } from "../../ui/shell/shell";
-import { isSystemCardWidgetInUse } from "../glanceboard/configuration";
+import { isWeatherCardInUse } from "../glanceboard/configuration";
 import { drawWeatherReading, measureWeatherReading, weatherReading, type WeatherReading } from "./weather-icons";
 import { weatherShowInStatusBarSetting, weatherShowOnSystemCardSetting } from "./weather-settings";
 
@@ -33,7 +33,7 @@ export function startWeatherIndicators(widget?: TrayWidget): void {
 
 function syncWeatherIndicators(): void {
   const inStatusBar = weatherShowInStatusBarSetting.get();
-  weatherBridge.setBackgroundRefresh(inStatusBar || (weatherShowOnSystemCardSetting.get() && isSystemCardWidgetInUse()));
+  weatherBridge.setBackgroundRefresh(inStatusBar || (weatherShowOnSystemCardSetting.get() && isWeatherCardInUse()));
 
   const reading = inStatusBar ? weatherReading(weatherBridge.snapshot(), Date.now()) : null;
   const font = getDefaultSmallFont();

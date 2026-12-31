@@ -6,8 +6,6 @@ import { uiFontOverridePickerMenuItem } from "../../ui/font-picker";
 import { type InputEvent } from "../../ui/gestures";
 import { type Layer, type LayerContext } from "../../ui/layers";
 import { drawSelectionHighlight, isMenuItemDisabled, menuHeadingItem, MenuLayer, openModalMenu, submenuItem, type MenuItem } from "../../ui/menu";
-import { liveHeadPitchFooter } from "../../g2/head-angle";
-import { headUpControlsAvailable } from "../../native/glasses-controls";
 import { Menu } from "../../ui/menu-core";
 import { LIST_ROW_TEXT_INSET, lineStep, listRowHeight } from "../../ui/metrics";
 import { createInProcessWindow, type InProcessAppOptions, type InProcessWindow } from "../../ui/shell/in-process-window";
@@ -22,7 +20,6 @@ import {
   glanceLayout,
   glanceLayoutSetting,
   glanceShowLinesSetting,
-  glanceAngleSetting,
   glanceShowOnHeadTiltSetting,
   glanceTiltTimeoutSetting,
   glanceShowOnLongPressSetting,
@@ -31,7 +28,9 @@ import {
   glanceTapDurationSetting,
   type GlanceSlotChoice,
 } from "./glanceboard-settings";
-import { resolveGlanceRegions, slotDividers } from "./layout";
+import { HomeEditorLayer } from "./home-editor";
+import { GLANCEBOARD_HEIGHT, HOME_LAYOUT, resolveGlanceRegions, slotDividers } from "./layout";
+import { lookUpAngleMenuItem } from "./look-up-angle";
 import { type GlanceWidgetDefinition } from "./widget";
 import { findGlanceWidget, glanceWidgetSpans } from "./widgets";
 
@@ -59,19 +58,18 @@ const HOME_ROW_TEXT_X = 10;
 const NO_MENU = new MenuLayer(null, []);
 
 const INTRO =
-  "Your Glanceboard is a display for things you want to look at quickly. Starting " +
-  "from the screen being off, you can show the glanceboard with a tap or " +
-  "long-press-and-hold. It will close automatically.";
+  "What you see when you look up, tap, or press and hold while the screen is off. " +
+  "It closes by itself.";
 
 /** Full-page list layout shared by the sub-screens. */
 const PAGE_MENU_LAYOUT = { page: true } as const;
 
 /**
  * The Glanceboard app's entry page. Left half: title, a short description
- * and the menu (enable toggle, live preview, slot contents, settings). Right
+ * and the menu (enable toggle, live preview, editing, angle, settings). Right
  * half: a scaled preview of the board's slots with their dividers and the
- * name of the widget in each. "Select Contents" moves focus into that
- * preview, where scroll picks a slot and a tap opens the picker for it;
+ * name of the widget in each. "Edit" opens the look-up screen's editor, or
+ * for a grid of cards moves focus into that preview, where scroll picks a slot and a tap opens the picker for it;
  * a double-tap returns focus to the menu.
  *
  * The menu's row boxes and the preview's outline sit at the padding
@@ -100,11 +98,20 @@ class GlanceboardHomeLayer implements Layer {
           },
         },
         {
-          label: "Select Contents",
-          onSelect: () => {
-            this.focus = "preview";
+          label: "Edit",
+          onSelect: (ctx) => {
+            if (glanceLayout() !== HOME_LAYOUT) {
+              this.focus = "preview";
+              return;
+            }
+            ctx.stack.push(new HomeEditorLayer(
+              () => ctx.actions.requestRender(),
+              () => this.setPreviewVisible(false),
+            ));
+            this.setPreviewVisible(true);
           },
         },
+        lookUpAngleMenuItem(GLANCEBOARD_WINDOW_ID),
         {
           label: "Settings",
           onSelect: openGlanceSettings,
@@ -341,14 +348,7 @@ function openGlanceSettings(ctx: LayerContext): void {
       toggleSettingMenuItem(glanceShowOnLongPressSetting),
       toggleSettingMenuItem(glanceShowOnHeadTiltSetting),
       enumSettingMenuItem(glanceTiltTimeoutSetting),
-      // Only Android can change the glasses' head-up setting (glasses-controls.ts).
-      // The controller's settings listener sends a new angle to the glasses; the
-      // picker shows the head's current angle to choose by.
-      ...(headUpControlsAvailable()
-        ? [enumSettingMenuItem(glanceAngleSetting, {
-            pickerFooter: liveHeadPitchFooter(() => shell.isWindowVisible(GLANCEBOARD_WINDOW_ID)),
-          })]
-        : []),
+      lookUpAngleMenuItem(GLANCEBOARD_WINDOW_ID),
 
       menuHeadingItem("Display"),
       toggleSettingMenuItem(glanceShowLinesSetting),
@@ -419,7 +419,7 @@ class GlancePreviewLayer implements Layer {
 
 export function createGlanceboardAppWindow(options: InProcessAppOptions): InProcessWindow {
   let previewVisible = false;
-  const heightMode = () => previewVisible && glanceLayoutSetting.get() === "2x3" ? "max" as const : "medium" as const;
+  const heightMode = () => previewVisible && glanceLayout().height > GLANCEBOARD_HEIGHT ? "max" as const : "medium" as const;
   const app = createInProcessWindow({
     appId: "glanceboard",
     windowId: GLANCEBOARD_WINDOW_ID,
@@ -428,7 +428,7 @@ export function createGlanceboardAppWindow(options: InProcessAppOptions): InProc
     icon: "eye",
     closeable: true,
     // Settings and the contents picker stay in the default 576x288 viewport;
-    // only the live six-slot preview needs the taller window.
+    // only a taller board, shown live, needs the taller window.
     heightMode: heightMode(),
     actions: options.actions,
     // Not wrapped in YieldAtRootLayer: the home page routes double-click

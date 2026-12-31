@@ -1,18 +1,22 @@
+import { getBooleanSetting, setBooleanSetting } from "../../native/settings-store";
 import { ConfigSettingBoolean, ConfigSettingEnum, glassesHaveCompass } from "../../ui/dashboard-settings";
 import {
-  DEFAULT_QUADRANT_CHOICES,
+  GLANCE_LAYOUT_CHOICES,
+  GLANCE_LAYOUT_DEFAULT,
   GLANCEBOARD_ENABLED_DEFAULT,
-  QUADRANT_LAYOUT,
-  SIX_SLOT_LAYOUT,
+  glanceLayoutFor,
+  glanceSlotStorage,
   slotsVerticallyAdjacent,
   type GlanceLayout,
+  type GlanceLayoutChoice,
+  type GlanceSlot,
 } from "./layout";
 import { type GlanceWidgetId } from "./widget";
 import { glanceWidgetSpans } from "./widgets";
 
 export type GlanceSlotChoice = GlanceWidgetId | "none";
 
-const SLOT_CHOICES: readonly GlanceSlotChoice[] = ["none", "system-card", "calendar", "terminal", "t3code", "nightscout", "compass", "music", "health"];
+const CARD_CHOICES: readonly GlanceSlotChoice[] = ["none", "music", "calendar", "notifications", "health", "terminal", "system-card", "t3code", "nightscout", "compass"];
 
 const SLOT_CHOICE_LABELS: Record<GlanceSlotChoice, string> = {
   none: "Empty",
@@ -24,7 +28,14 @@ const SLOT_CHOICE_LABELS: Record<GlanceSlotChoice, string> = {
   compass: "Compass",
   music: "Music",
   health: "Health",
+  notifications: "Notifications",
+  clock: "Clock",
+  shortcuts: "Shortcuts",
 };
+
+function slotChoices(slot: GlanceSlot): readonly GlanceSlotChoice[] {
+  return slot.holds ? ["none", slot.holds] : CARD_CHOICES;
+}
 
 export function glanceSlotChoiceLabel(choice: GlanceSlotChoice): string {
   return SLOT_CHOICE_LABELS[choice] ?? choice;
@@ -35,17 +46,30 @@ function slotChoiceAvailable(choice: GlanceSlotChoice): boolean {
   return choice !== "compass" || glassesHaveCompass();
 }
 
-export const glanceLayoutSetting = new ConfigSettingEnum<"2x2" | "2x3">({
+const HOME_INTRODUCED_KEY = "glanceboard.homeIntroduced";
+/** Once per phone: a wearer who had another board, or none, meets the look-up screen; what they choose after that stays. */
+export function introduceHomeLayout(): void {
+  if (getBooleanSetting(HOME_INTRODUCED_KEY, false)) return;
+  setBooleanSetting(HOME_INTRODUCED_KEY, true);
+  glanceLayoutSetting.set("home");
+  glanceboardEnabledSetting.set(true);
+  glanceShowOnHeadTiltSetting.set(true);
+}
+
+const LAYOUT_LABELS: Record<GlanceLayoutChoice, string> = { home: "Big clock", "2x2": "4 cards", "2x3": "6 cards" };
+
+export const glanceLayoutSetting = new ConfigSettingEnum<GlanceLayoutChoice>({
   id: "glanceboard-layout",
   label: "Layout",
   storageKey: "glanceboard.layout",
-  defaultValue: "2x2",
-  values: ["2x2", "2x3"],
-  description: "Choose two columns with two or three rows of widgets.",
+  defaultValue: GLANCE_LAYOUT_DEFAULT,
+  values: GLANCE_LAYOUT_CHOICES,
+  formatValue: (value) => LAYOUT_LABELS[value],
+  description: "Big clock: the time, two cards and your shortcuts. Or a plain grid of cards.",
 });
 
 export function glanceLayout(): GlanceLayout {
-  return glanceLayoutSetting.get() === "2x3" ? SIX_SLOT_LAYOUT : QUADRANT_LAYOUT;
+  return glanceLayoutFor(glanceLayoutSetting.get());
 }
 
 /**
@@ -164,17 +188,17 @@ export type GlanceAngle = (typeof GLANCE_ANGLE_VALUES)[number];
  * pitch reading (degrees). "glasses" keeps the glasses' own setting (from the
  * Even app), writing back their original values if Faceclaw changed them. A
  * number is written to the glasses' head-up setting on every connection while
- * the Glanceboard is enabled (head-angle.ts). Android only.
+ * the Glanceboard is enabled (head-angle.ts).
  */
 export const glanceAngleSetting = new ConfigSettingEnum<GlanceAngle>({
   id: "glanceboard-head-tilt-angle",
-  label: "Head tilt angle",
+  label: "Look-up angle",
   storageKey: "glanceboard.headTiltAngle",
   defaultValue: "glasses",
   values: GLANCE_ANGLE_VALUES,
   formatValue: (value) => (value === "glasses" ? "Glasses default" : `${value}°`),
   description:
-    "How far you tilt your head up to wake the display; the list shows your head's angle now. Glasses default uses the glasses' own setting from the Even app. " +
+    "How far you tilt your head up to wake the display. Glasses default uses the glasses' own setting from the Even app. " +
     "The board hides when your head drops 20° below this angle; under 25°, looking straight ahead may not count, so it hides after the tap duration instead.",
 });
 
@@ -221,27 +245,24 @@ export const glanceShowLinesSetting = new ConfigSettingBoolean({
   description: "Draw the separator lines between the Glanceboard's slots.",
 });
 
-/**
- * Both grid sizes share the original storage keys so changing row count
- * preserves the first four choices and remembers the hidden bottom row.
- */
+/** What each slot holds (stored as glanceSlotStorage says). */
 export function glanceSlotSettings(layout: GlanceLayout = glanceLayout()): ConfigSettingEnum<GlanceSlotChoice>[] {
-  const grid = layout === QUADRANT_LAYOUT || layout === SIX_SLOT_LAYOUT;
-  const storageId = grid ? QUADRANT_LAYOUT.id : layout.id;
   return layout.slots.map((slot, index) => {
-    const defaultValue: GlanceSlotChoice = (grid ? DEFAULT_QUADRANT_CHOICES[index] : undefined) ?? "none";
+    const { key, defaultChoice } = glanceSlotStorage(layout, index);
+    const defaultValue = defaultChoice as GlanceSlotChoice;
+    const choices = slotChoices(slot);
     return new ConfigSettingEnum<GlanceSlotChoice>({
       id: `glanceboard-${layout.id}-slot-${index}`,
       label: slot.label,
-      storageKey: `glanceboard.${storageId}.slot.${index}`,
+      storageKey: key,
       defaultValue,
-      values: SLOT_CHOICES.filter(slotChoiceAvailable),
+      values: choices.filter(slotChoiceAvailable),
       // A stored choice the glasses can't drive reads as Empty, not the slot's
       // default (which could put a widget on the board twice). The stored value
       // stays, so pairing glasses that can drive it brings it back.
       normalize: (value) => {
         const choice = value as GlanceSlotChoice;
-        if (!SLOT_CHOICES.includes(choice)) return defaultValue;
+        if (!choices.includes(choice)) return defaultValue;
         return slotChoiceAvailable(choice) ? choice : "none";
       },
       formatValue: glanceSlotChoiceLabel,

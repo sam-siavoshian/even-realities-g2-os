@@ -6,7 +6,10 @@ import { NightscoutWidget } from "./nightscout-widget";
 import { SystemCardWidget, systemCardSettingsMenuItems } from "./system-card";
 import { T3CodeWidget } from "./t3code-widget";
 import { TerminalWidget } from "./terminal-widget";
+import { ClockWidget, clockSettingsMenuItems } from "./clock-widget";
 import { HealthWidget } from "./health-widget";
+import { NotificationsWidget } from "./notifications-widget";
+import { ShortcutsWidget } from "./shortcuts-widget";
 
 /** Every widget a board slot can hold. */
 export const GLANCE_WIDGETS: readonly GlanceWidgetDefinition[] = [
@@ -16,8 +19,11 @@ export const GLANCE_WIDGETS: readonly GlanceWidgetDefinition[] = [
   { id: "t3code", label: "T3 Code", tall: true, create: () => new T3CodeWidget() },
   { id: "nightscout", label: "Nightscout", create: () => new NightscoutWidget() },
   { id: "compass", label: "Compass", onlyWhileShowing: true, create: () => new CompassWidget() },
-  { id: "music", label: "Music", settingsMenuItems: musicSettingsMenuItems, create: () => new MusicWidget() },
+  { id: "music", label: "Music", onlyWhileShowing: true, settingsMenuItems: musicSettingsMenuItems, create: () => new MusicWidget() },
   { id: "health", label: "Health", create: () => new HealthWidget() },
+  { id: "notifications", label: "Notifications", tall: true, onlyWhileShowing: true, create: () => new NotificationsWidget() },
+  { id: "clock", label: "Clock", settingsMenuItems: clockSettingsMenuItems, create: () => new ClockWidget() },
+  { id: "shortcuts", label: "Shortcuts", create: () => new ShortcutsWidget() },
 ];
 
 export function findGlanceWidget(id: GlanceWidgetId | (string & {})): GlanceWidgetDefinition | null {

@@ -277,7 +277,7 @@ function indicatorHarness() {
       onAnySettingChanged: listener => { settingListeners.add(listener); return () => settingListeners.delete(listener); },
     },
     '../../ui/shell/shell': { shell: { setTrayIcon: (id, icon) => trays.push([id, icon]) } },
-    '../glanceboard/configuration': { isSystemCardWidgetInUse: () => systemCardInUse },
+    '../glanceboard/configuration': { isWeatherCardInUse: () => systemCardInUse },
   })('app/apps/weather/weather-indicators.ts');
   return {
     api, trays, background,

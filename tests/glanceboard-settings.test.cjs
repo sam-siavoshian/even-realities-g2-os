@@ -30,6 +30,8 @@ function harness() {
     }
     set(value) { values.set(this.storageKey, value); }
   }
+  const store = { getStringSetting: (key, fallback) => values.get(key) ?? fallback, getBooleanSetting: (key, fallback) => values.get(key) ?? fallback,
+    setStringSetting: (key, value) => values.set(key, value), setBooleanSetting: (key, value) => values.set(key, value) };
   const config = {
     ConfigSettingBoolean: Setting, ConfigSettingEnum: Setting,
     glassesHaveCompass: () => glasses.haveCompass,
@@ -42,7 +44,7 @@ function harness() {
     }) }),
   };
   const settings = load('app/apps/glanceboard/glanceboard-settings.ts', {
-    '../../ui/dashboard-settings': config, './layout': layout, './widgets': widgets,
+    '../../native/settings-store': store, '../../ui/dashboard-settings': config, './layout': layout, './widgets': widgets,
   });
   class GrayImage {
     constructor(width, height) { this.width = width; this.height = height; }
@@ -52,14 +54,17 @@ function harness() {
   const { GlanceBoard } = load('app/apps/glanceboard/board.ts', {
     '../../graphics/image': { GrayImage }, '../../ui/dashboard-settings': config,
     './glanceboard-settings': settings, './layout': layout, './widgets': widgets,
+    './widgets/shortcuts-widget': { ShortcutsWidget: class {} },
   });
   return { settings, GlanceBoard, values, listeners, live, glasses, notify: () => [...listeners].forEach((listener) => listener()) };
 }
 
-test('layout defaults to 2x2; expanding preserves stored slots and remembers the extra row', () => {
+test('a grid of cards: expanding preserves stored slots and remembers the extra row', () => {
   const { settings: s, values } = harness();
   values.set('glanceboard.quadrants.slot.0', 'compass');
-  assert.equal(s.glanceLayoutSetting.get(), '2x2');
+  assert.equal(s.glanceLayoutSetting.get(), 'home', 'the big clock, until a grid is chosen');
+  assert.equal(s.glanceLayout(), layout.HOME_LAYOUT);
+  s.glanceLayoutSetting.set('2x2');
   assert.equal(s.glanceLayout(), layout.QUADRANT_LAYOUT);
   s.glanceLayoutSetting.set('2x3');
   assert.equal(s.glanceLayout(), layout.SIX_SLOT_LAYOUT);
@@ -88,6 +93,7 @@ test('a spanning widget in the middle row keeps only one adjacent partner', () =
 
 test('an active empty board resizes and requests a frame when the layout changes', () => {
   const h = harness();
+  h.values.set('glanceboard.layout', '2x2');
   for (const slot of h.settings.glanceSlotSettings(layout.SIX_SLOT_LAYOUT)) slot.set('none');
   let renders = 0;
   const board = new h.GlanceBoard(() => renders++);
@@ -108,6 +114,7 @@ test('an active empty board resizes and requests a frame when the layout changes
 
 test('glasses without a compass: no compass in the picker, and a stored one reads as Empty until a G2 returns', () => {
   const h = harness();
+  h.values.set('glanceboard.layout', '2x2');
   h.values.set('glanceboard.quadrants.slot.0', 'compass');
   assert.ok(h.settings.glanceSlotSettings()[0].values.includes('compass'));
   assert.equal(h.settings.glanceSlotSettings()[0].get(), 'compass');
@@ -125,12 +132,14 @@ test('glasses without a compass: no compass in the picker, and a stored one read
 
 test('an unknown stored slot value still falls back to the slot default', () => {
   const { settings: s, values } = harness();
+  values.set('glanceboard.layout', '2x2');
   values.set('glanceboard.quadrants.slot.0', 'removed-widget');
   assert.equal(s.glanceSlotSettings()[0].get(), 'system-card');
 });
 
 test('a live board drops the compass widget when the paired glasses have no compass', () => {
   const h = harness();
+  h.values.set('glanceboard.layout', '2x2');
   h.values.set('glanceboard.quadrants.slot.0', 'compass');
   const board = new h.GlanceBoard(() => {});
   board.start();
@@ -139,4 +148,31 @@ test('a live board drops the compass widget when the paired glasses have no comp
   h.notify();
   assert.ok(!h.live.has('compass'));
   board.stop();
+});
+
+test('the look-up screen: a clock, two cards and shortcuts, each place with its own choices', () => {
+  const { settings: s, values } = harness();
+  const slots = s.glanceSlotSettings();
+  assert.deepEqual(Array.from(slots, (slot) => slot.get()), ['clock', 'music', 'calendar', 'shortcuts']);
+  assert.deepEqual(Array.from(slots[0].values), ['none', 'clock']);
+  assert.deepEqual(Array.from(slots[3].values), ['none', 'shortcuts']);
+  assert.ok(slots[1].values.includes('notifications') && !slots[1].values.includes('clock'));
+  slots[1].set('health');
+  assert.equal(values.get('glanceboard.home.slot.1'), 'health', "the grid's own choices are kept apart");
+  values.set('glanceboard.home.slot.2', 'clock');
+  assert.equal(slots[2].get(), 'calendar', 'a card cannot hold the clock');
+  assert.equal(layout.resolveGlanceRegions(layout.HOME_LAYOUT, ['clock', 'terminal', 'calendar', 'shortcuts'], () => true).length, 4, 'nothing here spans two places');
+});
+
+test('the look-up screen replaces an older board once, and never again', () => {
+  const { settings: s, values } = harness();
+  values.set('glanceboard.layout', '2x3');
+  values.set('glanceboard.enabled', false);
+  values.set('glanceboard.showOnHeadTilt', false);
+  s.introduceHomeLayout();
+  assert.deepEqual([s.glanceLayoutSetting.get(), s.glanceboardEnabledSetting.get(), s.glanceShowOnHeadTiltSetting.get()], ['home', true, true]);
+  s.glanceLayoutSetting.set('2x2');
+  s.glanceboardEnabledSetting.set(false);
+  s.introduceHomeLayout();
+  assert.deepEqual([s.glanceLayoutSetting.get(), s.glanceboardEnabledSetting.get()], ['2x2', false]);
 });

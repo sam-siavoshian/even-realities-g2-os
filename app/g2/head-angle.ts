@@ -6,19 +6,21 @@ import { glanceAngleTriggerDegrees } from "../apps/glanceboard/glanceboard-setti
 // Same ImuReportPace code the accelerometer demo uses (not literal Hz).
 const IMU_REPORT_PACE = 200;
 /** How often the live reading checks visibility and repaints a changed value. */
-const LIVE_TICK_MS = 250;
+const LIVE_TICK_MS = 125;
 /** Weight of each new sample in the smoothed pitch. */
 const LIVE_SMOOTHING = 0.3;
 /** A reading older than this (or none this long after the stream started) is shown as missing. */
 const LIVE_STALE_MS = 3_000;
 
+export type LiveHeadPitchState = "waiting" | "live" | "missing";
+
 /**
- * The head's pitch, live, for the Head tilt angle picker. The IMU report
+ * The head's pitch, live, for the look-up angle page. The IMU report
  * stream runs while `visible()` holds (checked every tick, so it stops while
  * the screen is off or the window is in the background) and until stop().
- * text() is the footer line; a changed value repaints at most once a tick.
+ * A changed whole degree repaints at most once a tick.
  */
-class LiveHeadPitch {
+export class LiveHeadPitch {
   private pitch: number | null = null;
   private lastSampleAt = 0;
   private streaming = false;
@@ -36,8 +38,15 @@ class LiveHeadPitch {
     this.tick();
   }
 
-  text(): string {
-    return this.shown;
+  /** Whole degrees up from level, or null while there is no fresh reading. */
+  degrees(): number | null {
+    return this.pitch !== null && Date.now() - this.lastSampleAt < LIVE_STALE_MS ? Math.round(this.pitch) : null;
+  }
+
+  state(): LiveHeadPitchState {
+    if (this.degrees() !== null) return "live";
+    if (!this.streaming) return "waiting";
+    return Date.now() - Math.max(this.streamingSince, this.lastSampleAt) < LIVE_STALE_MS ? "waiting" : "missing";
   }
 
   stop(): void {
@@ -57,44 +66,19 @@ class LiveHeadPitch {
   }
 
   private tick(): void {
-    const now = Date.now();
     const visible = this.visible();
     if (visible !== this.streaming) {
       setImuReportEnabled(visible, IMU_REPORT_PACE);
       this.streaming = visible;
-      this.streamingSince = now;
+      this.streamingSince = Date.now();
       this.pitch = null;
     }
-    const text = this.format(now);
-    if (text !== this.shown) {
-      this.shown = text;
+    const shown = `${this.state()} ${this.degrees()}`;
+    if (shown !== this.shown) {
+      this.shown = shown;
       this.repaint();
     }
   }
-
-  private format(now: number): string {
-    if (this.pitch !== null && now - this.lastSampleAt < LIVE_STALE_MS) return `Head now: ${Math.round(this.pitch)}°`;
-    return now - Math.max(this.streamingSince, this.lastSampleAt) < LIVE_STALE_MS ? "Head now: …" : "Head now: no data";
-  }
-}
-
-/**
- * The Head tilt angle picker's footer: the head's current pitch, read while
- * the picker is open and `visible()` holds (enumSettingMenuItem pickerFooter).
- */
-export function liveHeadPitchFooter(visible: () => boolean): { text: () => string; open: (repaint: () => void) => () => void } {
-  let reader: LiveHeadPitch | null = null;
-  return {
-    text: () => reader?.text() ?? "",
-    open: (repaint) => {
-      const opened = new LiveHeadPitch(visible, repaint);
-      reader = opened;
-      return () => {
-        opened.stop();
-        if (reader === opened) reader = null;
-      };
-    },
-  };
 }
 
 // The glasses' own head-up switch and angle from before Faceclaw first changed

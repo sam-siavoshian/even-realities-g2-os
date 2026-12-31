@@ -13,8 +13,11 @@ export type GlanceLayout = {
   id: string;
   width: number;
   height: number;
-  slots: readonly { label: string; rect: GlanceSlotRect }[];
+  slots: readonly GlanceSlot[];
 };
+
+/** `holds`: the one widget the slot is for (it can still be left empty); otherwise any card. */
+export type GlanceSlot = { label: string; rect: GlanceSlotRect; holds?: "clock" | "shortcuts" };
 
 /** The first layout: four equal quadrants, each 288x144. */
 export const QUADRANT_LAYOUT: GlanceLayout = {
@@ -42,6 +45,37 @@ export const SIX_SLOT_LAYOUT: GlanceLayout = {
     { label: "Bottom right", rect: { x: 288, y: 288, width: 288, height: 144 } },
   ],
 };
+
+/** The look-up screen: a big clock over the board's whole width, two cards, and a row of shortcuts. */
+export const HOME_LAYOUT: GlanceLayout = {
+  id: "home",
+  width: GLANCEBOARD_WIDTH,
+  height: 408,
+  slots: [
+    { label: "Clock", rect: { x: 0, y: 0, width: 576, height: 136 }, holds: "clock" },
+    { label: "Left card", rect: { x: 0, y: 148, width: 288, height: 160 } },
+    { label: "Right card", rect: { x: 288, y: 148, width: 288, height: 160 } },
+    { label: "Shortcuts", rect: { x: 0, y: 320, width: 576, height: 88 }, holds: "shortcuts" },
+  ],
+};
+export const DEFAULT_HOME_CHOICES = ["clock", "music", "calendar", "shortcuts"] as const;
+
+export const GLANCE_LAYOUT_DEFAULT = "home";
+const LAYOUTS = { home: HOME_LAYOUT, "2x2": QUADRANT_LAYOUT, "2x3": SIX_SLOT_LAYOUT } as const;
+export type GlanceLayoutChoice = keyof typeof LAYOUTS;
+export const GLANCE_LAYOUT_CHOICES = Object.keys(LAYOUTS) as GlanceLayoutChoice[];
+export function glanceLayoutFor(choice: string): GlanceLayout {
+  return LAYOUTS[choice as GlanceLayoutChoice] ?? LAYOUTS[GLANCE_LAYOUT_DEFAULT];
+}
+
+/** A slot's storage key and default. Both grids share the original keys, so changing the row count keeps the first four choices. */
+export function glanceSlotStorage(layout: GlanceLayout, index: number): { key: string; defaultChoice: string } {
+  const home = layout === HOME_LAYOUT;
+  return {
+    key: `glanceboard.${home ? HOME_LAYOUT.id : QUADRANT_LAYOUT.id}.slot.${index}`,
+    defaultChoice: (home ? DEFAULT_HOME_CHOICES : DEFAULT_QUADRANT_CHOICES)[index] ?? "none",
+  };
+}
 
 /**
  * Whether the board shows, and what is in its first four slots, until the

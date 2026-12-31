@@ -823,6 +823,16 @@ export class FaceclawCommunicatorBridge {
     return () => { this.communicator.removeAmbientLightListenerListener(handle); };
   }
 
+  /** Keep the look-up wake at `degrees` (0: the glasses' own setting); see GlassesSessionCore.setHeadUpTrigger. */
+  setHeadUpTrigger(degrees: number, originalSwitch: number, originalAngle: number): void {
+    this.communicator.setHeadUpTriggerDegreesOriginalSwitchOriginalAngle(degrees, originalSwitch, originalAngle);
+  }
+
+  /** The glasses' look-up settings as last read, as JSON (HeadUpStatus). */
+  getHeadUpStatus(): string {
+    return String(this.communicator.getHeadUpStatus());
+  }
+
   /** Raw field-104 mic_control status records and their temple ("L", "R" or "?"), on the main queue. */
   addMicStatusListener(listener: (body: Uint8Array, arm: string) => void): () => void {
     const proxy = MicStatusListener.new() as MicStatusListener;

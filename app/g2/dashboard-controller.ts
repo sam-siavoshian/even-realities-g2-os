@@ -2539,6 +2539,15 @@ class DashboardController {
         // Sleep-time gestures belong to the Glanceboard: a tap or a hold
         // shows it (the shell would ignore them), and a double-tap while it
         // is up dismisses it and falls through to the normal wake below.
+        const action = this.glance.handleInput(inputEvent);
+        if (action === "handled") return;
+        if (action) {
+          this.glance.dismiss();
+          shell.wake("window");
+          await this.launchApp(action.launch);
+          this.requestShellRender();
+          return;
+        }
         const glanceEvent = this.glanceEventFor(inputEvent, event);
         if (glanceEvent?.type === "dismiss") {
           this.glance.dismiss();

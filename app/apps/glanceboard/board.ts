@@ -1,9 +1,12 @@
 import { GrayImage } from "../../graphics/image";
+import type { GlanceBoardAction } from "../app-definition";
 import { onAnySettingChanged } from "../../ui/dashboard-settings";
 import { glanceLayout, glanceShowLinesSetting, glanceSlotSettings } from "./glanceboard-settings";
-import { resolveGlanceRegions, slotDividers, type GlanceLayout, type GlanceRegion } from "./layout";
+import type { InputEvent } from "../../ui/gestures";
+import { HOME_LAYOUT, resolveGlanceRegions, slotDividers, type GlanceLayout, type GlanceRegion } from "./layout";
 import { type GlanceWidget } from "./widget";
 import { findGlanceWidget, glanceWidgetSpans } from "./widgets";
+import { ShortcutsWidget } from "./widgets/shortcuts-widget";
 
 /** Brightness of the hairlines between regions: the dimmest shade that survives 4bpp quantization. */
 const DIVIDER_VALUE = 20;
@@ -67,9 +70,37 @@ export class GlanceBoard {
     this.regions = [];
   }
 
+  /** Input while the board shows: what it did with it, an app to open, or null when the input isn't for the board. */
+  handleInput(event: InputEvent): GlanceBoardAction | null {
+    const shortcuts = this.shortcuts();
+    if (!shortcuts) return null;
+    switch (event.type) {
+      case "scroll-down":
+      case "swipe-down":
+      case "swipe-right":
+        return shortcuts.move(1) ? "handled" : null;
+      case "scroll-up":
+      case "swipe-up":
+      case "swipe-left":
+        return shortcuts.move(-1) ? "handled" : null;
+      case "click": {
+        const appId = shortcuts.selectedApp();
+        return appId === null ? null : { launch: appId };
+      }
+      default:
+        return null;
+    }
+  }
+
+  private shortcuts(): ShortcutsWidget | null {
+    for (const { widget } of this.regions) if (widget instanceof ShortcutsWidget) return widget;
+    return null;
+  }
+
   setStandby(standby: boolean): void {
     if (!this.started || standby === this.standby) return;
     this.standby = standby;
+    if (standby) this.shortcuts()?.clearSelection();
     for (const live of this.regions) {
       if (!live.onlyWhileShowing) continue;
       if (standby) live.widget?.stop();
@@ -128,7 +159,8 @@ export class GlanceBoard {
       }
       canvas.composeInto(image, rect.x, rect.y);
     }
-    if (glanceShowLinesSetting.get()) {
+    // The look-up screen is set apart by its spacing.
+    if (glanceShowLinesSetting.get() && this.layout !== HOME_LAYOUT) {
       drawDividers(image, this.layout, this.regions.map((live) => live.region));
     }
     return image;

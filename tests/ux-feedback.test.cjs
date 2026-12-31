@@ -255,21 +255,26 @@ test('coming back from a pairing or firmware page reconnects, unless the wearer 
   }
 });
 
-test('a T3 Code approval shows its command wrapped, with the highlight on the first answer', () => {
+test('a T3 Code approval opens on its command: a stray tap answers nothing, and the whole command can be read', async () => {
   const env = shellEnv();
-  const { clampLines, wrapText } = env.load('graphics/textwrap');
+  const { wrapText } = env.load('graphics/textwrap');
   const { getDefaultSmallFont } = env.load('graphics/ui-fonts');
   const { MENU_ROW_INSET, MENU_ROW_TEXT_INSET } = env.load('ui/menu');
   const { WINDOW_MENU_LAYOUT, WindowMenuLayer } = env.load('ui/window-menu');
+  const { LIST_ROW_TEXT_INSET } = env.load('ui/metrics');
+  const command = `git push origin feature --force-with-lease ${'&& echo done '.repeat(20)}&& echo end`;
   const rows = functionFrom('app/apps/t3code/t3code-app.worker.ts', 'menuTextRows', {
-    clampLines, wrapText, font: getDefaultSmallFont, WINDOW_MENU_LAYOUT, MENU_ROW_INSET, MENU_ROW_TEXT_INSET, MENU_TEXT_MAX_ROWS: 4,
-  })('git push origin feature --force-with-lease && echo done');
-  assert.ok(rows.length > 1);
-  assert.equal(rows.map((row) => row.label).join('').replace(/ /g, ''), 'gitpushoriginfeature--force-with-lease&&echodone');
+    ...env.load('graphics/textwrap'), wrapText, font: getDefaultSmallFont, WINDOW_MENU_LAYOUT, MENU_ROW_INSET, MENU_ROW_TEXT_INSET, LIST_ROW_TEXT_INSET,
+    MENU_TEXT_MAX_ROWS: 4, TEXT_ROW_VALUE: 140, SELECTED_TEXT_ROW_VALUE: 255,
+  })(command);
+  assert.ok(rows.length > 4);
+  assert.equal(rows.map((row) => row.label).join('').replace(/ /g, ''), command.replace(/ /g, ''));
   let approved = 0;
   const app = hosted(env, new WindowMenuLayer('Approve command?', [...rows, { label: 'Approve', onSelect: () => { approved++; } }]));
   app.text();
-  return app.send('click').then(() => assert.equal(approved, 1));
+  await app.send('click'); assert.equal(approved, 0);
+  for (const _row of rows) await app.send('scroll-down');
+  await app.send('click'); assert.equal(approved, 1);
 });
 
 test('picking a file the teleprompter cannot read says which ones it can', async () => {
@@ -527,14 +532,14 @@ test('a tap in a terminal session starts talking to it, and only while it is att
 test('the look-up screen is on until switched off, for the app and for its workers alike', () => {
   const env = shellEnv({ bitmapFont: false });
   const { glanceboardEnabledSetting, glanceSlotSettings } = env.load('apps/glanceboard/glanceboard-settings');
-  const { isSystemCardWidgetInUse, isT3CodeWidgetInUse, isTerminalWidgetConfigured } = env.load('apps/glanceboard/configuration');
+  const { isWeatherCardInUse, isT3CodeWidgetInUse, isTerminalWidgetConfigured } = env.load('apps/glanceboard/configuration');
   assert.equal(glanceboardEnabledSetting.get(), true);
-  assert.equal(isSystemCardWidgetInUse(), true, 'the default first slot counts');
+  assert.equal(isWeatherCardInUse(), true, 'the default first slot counts');
   assert.equal(isT3CodeWidgetInUse(), false);
   assert.equal(isTerminalWidgetConfigured(), false);
   glanceSlotSettings()[0].set('none');
-  assert.equal(isSystemCardWidgetInUse(), false);
-  glanceSlotSettings()[0].set('system-card');
+  assert.equal(isWeatherCardInUse(), false);
+  glanceSlotSettings()[0].set('clock');
   glanceboardEnabledSetting.set(false);
-  assert.equal(isSystemCardWidgetInUse(), false);
+  assert.equal(isWeatherCardInUse(), false);
 });

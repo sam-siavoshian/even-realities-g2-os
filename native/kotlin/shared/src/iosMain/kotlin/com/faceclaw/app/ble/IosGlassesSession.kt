@@ -176,6 +176,11 @@ class IosGlassesSession internal constructor(
     fun configureBrightness(auto: Boolean, level: Int, minimum: Int, maximum: Int, curve: String, fadeMs: Int) =
         core.configureBrightness(auto, level, minimum, maximum, curve, fadeMs)
 
+    fun setHeadUpTrigger(degrees: Int, originalSwitch: Int, originalAngle: Int) =
+        core.setHeadUpTrigger(degrees, originalSwitch, originalAngle)
+
+    fun getHeadUpStatus(): String = core.getHeadUpStatus()
+
     fun enableWearDetectionAndRequestState() = core.enableWearDetectionAndRequestState()
 
     fun setSilentMode(silent: Boolean) = core.setSilentMode(silent)

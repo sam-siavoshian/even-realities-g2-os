@@ -1,34 +1,16 @@
+import type { HeadUpStatus } from "./glasses-controls-types";
+
+export type { HeadUpStatus } from "./glasses-controls-types";
+
 declare const com: any;
 
 /**
  * Head-up (look-up wake) trigger on the active glasses session
- * (GlassesSessionCore.setHeadUpTrigger / getHeadUpStatus). Android only for
- * now (headUpControlsAvailable): on iOS, or with no session, the setter does
- * nothing and the getter returns null.
+ * (GlassesSessionCore.setHeadUpTrigger / getHeadUpStatus). With no session the
+ * setter does nothing and the getter returns null. iOS: glasses-controls.ios.ts.
  */
 
-/** Whether this platform can change the glasses' head-up setting at all. */
-export function headUpControlsAvailable(): boolean {
-  return Boolean(global.isAndroid);
-}
-
-/** GlassesSessionCore.getHeadUpStatus. switch -1 = not read on this connection. */
-export type HeadUpStatus = {
-  switch: number;
-  angle: number;
-  calibration: number;
-  /** The trigger Faceclaw is maintaining, or -1 when it leaves the glasses' own setting. */
-  desired: number;
-  readAgeMs: number;
-  /** The glasses' own switch and angle from before Faceclaw changed them (switch -1 = none held). */
-  originalSwitch: number;
-  originalAngle: number;
-  /** Those originals are being written back. */
-  restorePending: boolean;
-};
-
 function activeCommunicator(): any {
-  if (!global.isAndroid) return null;
   try {
     return com.faceclaw.app.FaceclawBleCommunicator.getActive();
   } catch {

@@ -30,6 +30,11 @@ function fixture() {
   let settingsChanged, remoteHost, controller, bridge = null;
   let now = 1000, nextTask = 0, screenOn = true, lastInputAt = now, shellOptions;
   const agentBridge = [];
+  const boardInput = { answer: null };
+  /** The Navigate window with a route being followed, as its worker publishes it. */
+  const trip = { windowId: undefined };
+  // The angle sent to the glasses each time, and how to tell the controller of a new time zone.
+  const lookUp = { applied: [], timeZoneChanged: null };
   const battery = {};
   const logFile = { text: '', writes: 0, appends: 0, failing: false,
     writeTextSync(text) { this.writes++; this.text = text; },
@@ -40,7 +45,7 @@ function fixture() {
     linkLost(release) { this.calls.push(release ? 'lost+release' : 'lost'); }, retryNow() { this.calls.push('retry'); }, handleUnhandledKey() {} };
   const boardStats = { starts: 0, stops: 0, paints: 0, standby: null, requestRender: null };
   const registered = [], inProcessApps = [];
-  const settings = { silent: false, lock: true, enabled: true, tap: true, hold: true, tilt: true, duration: 3000, depth: 0, screenTimeoutMs: null };
+  const settings = { silent: false, lock: true, enabled: true, tap: true, hold: true, tilt: true, duration: 3000, angle: 20, depth: 0, screenTimeoutMs: null };
   const clock = { Date: class extends Date { static now() { return now; } },
     setTimeout: (fn, ms) => { tasks.set(++nextTask, { fn, at: now + ms }); return nextTask; },
     clearTimeout: id => tasks.delete(id), setInterval: (fn, ms) => { tasks.set(++nextTask, { fn, at: now + ms, every: ms }); return nextTask; },
@@ -158,7 +163,7 @@ function fixture() {
     isEnabled: () => settings.enabled, showOnTap: () => settings.tap,
     showOnLongPress: () => settings.hold, showOnHeadTilt: () => settings.tilt,
     tapTimeoutMs: () => settings.duration, tiltTimeoutMs: () => 60_000, depth: () => settings.depth,
-    createBoard: requestRender => ({ stop: () => boardStats.stops++,
+    createBoard: requestRender => ({ handleInput: () => boardInput.answer, stop: () => boardStats.stops++,
       start: (standby = false) => { boardStats.starts++; boardStats.standby = standby; boardStats.requestRender = requestRender; },
       setStandby: standby => { boardStats.standby = standby; },
       paint: () => { boardStats.paints++; return new images.GrayImage(100, 80, 200); } }),
@@ -194,6 +199,14 @@ function fixture() {
     '../native/nightscout-bridge': { nightscoutBridge: { async start() {}, async stop() {} } },
     '../native/weather': { weatherBridge: { setSessionActive() {} } },
     './glance-host': { GlanceHost }, './events': events,
+    './glance-state': require('../.test-build/app/g2/glance-state.js'),
+    './head-angle': { applyGlanceAngle: () => lookUp.applied.push(settings.angle), glassesHeadUpTrigger: () => null, syncGlanceAngleOriginal() {} },
+    '../apps/glanceboard/glanceboard-settings': { glanceAngleTriggerDegrees: () => settings.angle, glanceTapTimeoutMs: () => settings.duration },
+    '../ui/shell/worker-state': { readWorkerState: () => trip.windowId },
+    '../apps/navigate/trip-state': { NAVIGATE_TRIP_STATE: 'navigate' },
+    '../native/time-zone': { followTimeZone: listener => { lookUp.timeZoneChanged = listener; } },
+    '../apps/launcher/removed-apps': { isAppRemoved: () => false },
+    '../ui/notification-groups': { isQuietNotification: () => false },
     './silent-mode': load('app/g2/silent-mode.ts', { '../ui/shell/shell': { shell },
       '../ui/dashboard-settings': { onAnySettingChanged() {}, silentModeSetting: { get: () => settings.silent, set: value => { settings.silent = value; } } } }, clock),
     // Whole-panel mirror: the pixel assertions below index the full 640x480 preview.
@@ -270,7 +283,7 @@ function fixture() {
   }
   async function phone(type, origin = 'ring') { controller.gesture(type, origin); await render(); }
   async function connect() { await controller.connect(); await render(); }
-  return { relay, controller, shell, battery, logFile, errors, remoteHost, keyboard, keyboardChanged: session => shellOptions.onKeyboardInputChanged(session), settings, phoneState, observers,
+  return { trip, lookUp, boardInput, relay, controller, shell, battery, logFile, errors, remoteHost, keyboard, keyboardChanged: session => shellOptions.onKeyboardInputChanged(session), settings, phoneState, observers,
     get shellOptions() { return shellOptions; }, registered, inProcessApps, agentBridge,
     get bridge() { return bridge; }, connect, wear: wearing => bridge.emitWear(wearing), settingsChanged: () => settingsChanged(), sent, previews, received, boardStats, hardware, phone, advance, render,
     now: () => now, pendingTimers: () => [...tasks.values()].map(task => task.at - now) };
@@ -760,4 +773,72 @@ test('the Bluetooth log is appended to, and written whole only when it must be',
   assert.deepEqual(lines().slice(-LOG_LINES), range(2009, 3009));
   await write(3009, 5009);
   assert.deepEqual(lines(), range(4009, 5009));
+});
+
+test('the look-up angle goes to the glasses with each session and when it changes, not with other settings', async () => {
+  const f = fixture();
+  assert.deepEqual(f.lookUp.applied, []);
+  await f.connect();
+  assert.deepEqual(f.lookUp.applied, [20]);
+  f.settingsChanged();
+  assert.deepEqual(f.lookUp.applied, [20]);
+  f.settings.angle = 35;
+  f.settingsChanged();
+  assert.deepEqual(f.lookUp.applied, [20, 35]);
+});
+
+test('with an angle this low the glasses may never report the head back down, so the board closes by itself', async () => {
+  for (const [angle, closes] of [[5, true], [30, false]]) {
+    const f = fixture();
+    f.settings.angle = angle;
+    await f.connect();
+    f.shell.sleep(); await f.render();
+    await f.hardware(12);
+    assert.equal(f.controller.glance.isVisible(), true, `${angle} degrees`);
+    await f.advance(f.settings.duration + 1000);
+    assert.equal(f.controller.glance.isVisible(), !closes, `${angle} degrees`);
+  }
+});
+
+test('a new time zone repaints what is on screen', async () => {
+  const f = fixture();
+  await f.connect();
+  const repainted = [];
+  for (const window of f.shell.getWindows()) window.requestRender = () => repainted.push(window.windowId);
+  f.lookUp.timeZoneChanged();
+  await f.render();
+  assert.ok(repainted.length > 0);
+  assert.deepEqual(repainted, f.shell.getWindows().map((window) => window.windowId));
+  assert.deepEqual(f.errors, []);
+});
+
+test('the board gets the input first while it shows: it can keep it, or open an app and leave', async () => {
+  const f = fixture();
+  await f.connect();
+  f.shell.sleep(); await f.render();
+  await f.phone('click', 'ring');
+  assert.equal(f.controller.glance.isVisible(), true);
+  f.boardInput.answer = 'handled';
+  await f.phone('scroll-down', 'ring');
+  assert.equal(f.controller.glance.isVisible(), true);
+  assert.equal(f.shell.isScreenOn(), false, 'the shell never saw it');
+  f.boardInput.answer = { launch: 'terminal' };
+  const opened = [];
+  f.controller.launchApp = async (appId) => { opened.push([appId, f.shell.isScreenOn()]); };
+  await f.phone('click', 'ring');
+  assert.deepEqual(opened, [['terminal', true]]);
+  assert.equal(f.controller.glance.isVisible(), false);
+});
+
+test('while a route is followed a look or a tap on the dark display brings up the directions, not the board', async () => {
+  const f = fixture(); await f.connect();
+  const woken = []; let canWake = true;
+  f.controller.appHosts.set('navigate', { wakeWindow: (...args) => { woken.push(args); return canWake; }, windowCount: () => 1 });
+  const look = async () => { f.shell.sleep(); await f.render(); await f.hardware(12); };
+  await look(); assert.equal(f.controller.glance.isVisible(), true, 'no route: the board as ever'); assert.equal(woken.length, 0);
+  await f.hardware(15);
+  f.trip.windowId = 'navigate:main';
+  await look(); assert.deepEqual(woken, [['navigate:main', true]]); assert.equal(f.controller.glance.isVisible(), false);
+  await f.phone('click', 'ring'); assert.equal(woken.length, 2);
+  canWake = false; await look(); assert.equal(f.controller.glance.isVisible(), true, 'a window that is gone leaves the board');
 });

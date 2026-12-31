@@ -1,3 +1,4 @@
+import type { InputEvent } from "../ui/gestures";
 import { type GrayImage } from "../graphics/image";
 import { type Plane } from "../graphics/plane";
 import { type IconName } from "../graphics/icons";
@@ -69,6 +70,9 @@ export type GlanceboardProvider = {
   createBoard: (requestRender: () => void) => GlanceBoardInstance;
 };
 
+/** What a board did with an input: used it, or asks for an app to be opened. */
+export type GlanceBoardAction = "handled" | { launch: string };
+
 export type GlanceBoardInstance = {
   /**
    * Start the widgets (subscriptions, hardware). In standby the board is only
@@ -77,6 +81,8 @@ export type GlanceBoardInstance = {
   start: (standby?: boolean) => void;
   /** The started board is about to show (false), or hid and is kept ready (true). */
   setStandby: (standby: boolean) => void;
+  /** Input while the board shows; null leaves it to the shell's usual sleep-time meaning. */
+  handleInput?: (event: InputEvent) => GlanceBoardAction | null;
   /** The board was hidden: stop everything start began. */
   stop: () => void;
   /** Paint the board at its size. */

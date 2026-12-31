@@ -18,7 +18,8 @@ import * as frameTimings from "../native/frame-timings";
 import { type DisplayTarget } from "../native/preview-display";
 import { minWindowTop, type ScreenRect } from "../ui/shell/geometry";
 import { beginRenderPass, endRenderPass } from "../util/render-freshness";
-import { type GlanceBoardInstance, type GlanceboardProvider } from "../apps/app-definition";
+import { type GlanceBoardAction, type GlanceBoardInstance, type GlanceboardProvider } from "../apps/app-definition";
+import type { InputEvent } from "../ui/gestures";
 import { GLANCE_HIDDEN, glanceEventForGesture, reduceGlance, type GlanceEvent, type GlanceState } from "./glance-state";
 
 export const GLANCE_SURFACE_ID = "glance";
@@ -172,6 +173,22 @@ export class GlanceHost {
     this.board?.stop();
     this.board = null;
     this.renderPending = false;
+  }
+
+  /** Input while the board shows (see GlanceBoardInstance.handleInput). Using it keeps a tapped board up. */
+  handleInput(event: InputEvent): GlanceBoardAction | null {
+    if (!this.state.visible) return null;
+    const action = this.board?.handleInput?.(event) ?? null;
+    if (action === "handled") {
+      this.state = reduceGlance(this.state, { type: "press" }, Date.now(), this.options.getProvider()?.tapTimeoutMs());
+      this.armHideTimer();
+    }
+    return action;
+  }
+
+  /** Repaint for something the widgets don't hear of (a new time zone). */
+  refresh(): void {
+    this.requestRender();
   }
 
   /**
