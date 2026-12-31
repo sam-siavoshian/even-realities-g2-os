@@ -79,6 +79,7 @@
     "platforms/**",
     "dist/**",
     "evenhub-extensions/dist/**",
+    "tools/teleprompter-mcp/**",
     "old/**",
     "tmp/**"
   ]

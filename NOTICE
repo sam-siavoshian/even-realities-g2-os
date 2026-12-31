@@ -1,0 +1,21 @@
+SamOS
+Copyright (C) 2026 sam-siavoshian, for the changes made in SamOS
+
+SamOS is a modified version of Faceclaw, https://github.com/jimrandomh/faceclaw,
+which is copyright James Babcock (jimrandomh) and the other Faceclaw contributors
+named in ACKNOWLEDGEMENTS.md and in the git history.
+
+The files were changed from 24 December 2026 on, starting from Faceclaw commit
+34b8853c (after its release 0.9.1). `git log 34b8853c..` lists the changes, and
+`git diff 34b8853c` shows them.
+
+Both the original and the changes are licensed under the GNU General Public
+License, version 3. The full text is in LICENSE. There is no warranty, to the
+extent the law allows.
+
+ACKNOWLEDGEMENTS.md names the third-party work that is included, with its
+licenses. Those notices still apply.
+
+SamOS is not affiliated with or endorsed by Even Realities, Spotify, Apple,
+Anthropic or Tailscale. Their names belong to them and are used here only to say
+what SamOS works with.

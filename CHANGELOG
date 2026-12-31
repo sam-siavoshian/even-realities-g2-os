@@ -1,5 +1,25 @@
 # Changelog
 
+## SamOS, not yet released
+
+SamOS starts from Faceclaw 0.9.1 and the changes made to it up to commit
+34b8853c. The entries further down are Faceclaw's own.
+
+* A new name and icon, and new defaults: larger text, a display that goes off after ten seconds, quick menus
+* Much shorter delays between a gesture and its picture
+* Terminal: a button for Claude Code, hold to talk, answering its questions, named computers, ending sessions
+* Spotify as an app of its own, which can start playing on any of your devices
+* Navigate with Apple Maps, and public transport
+* Transcribe and Translate in 63 languages, both ways
+* Farsi, Arabic, Urdu and Hebrew drawn properly everywhere
+* Teleprompter: the whole display, steady scrolling, closer following, scripts from your computers and from agents
+* Health from Apple Health, and a calculator with a keypad
+* Launcher: move, rename and remove apps, folders, undo
+* Calls with Answer and Decline, message banners, notifications grouped by chat
+* Silent mode and Immersive mode
+* Apple Watch: a direct Bluetooth link, the crown, a watch face button, hand gestures (experimental)
+* Removed: the AI Chat app and all usage statistics
+
 ## 0.9.1 - 2026-11-21
 
 ### Major Features

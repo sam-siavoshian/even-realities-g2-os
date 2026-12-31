@@ -46,6 +46,19 @@ The TerminusV proportional font is by ohnonot, derived from Terminus:
 https://framagit.org/ohnonot/terv-terc. It is also distributed under the SIL
 Open Font License; see app/fonts/terminusv/LICENSE.
 
+Most icons are from Lucide (https://lucide.dev), under the ISC License,
+copyright Lucide Contributors; some of them come from Feather, copyright Cole
+Bemis, under the MIT License. See https://lucide.dev/license.
+
+Public transport trips come from Transitous (https://transitous.org) and the
+sources it lists at https://transitous.org/sources, and use data by
+OpenStreetMap contributors (https://www.openstreetmap.org/copyright).
+
+Farsi and Arabic text is set in Vazirmatn by Saber Rastikerdar and the
+Vazirmatn project authors: https://github.com/rastikerdar/vazirmatn. It is
+distributed under the SIL Open Font License, Version 1.1; see
+app/fonts/farsi/OFL-Vazirmatn.txt.
+
 The CJK font is Source Han Sans SC Light by Adobe:
 https://github.com/adobe-fonts/source-han-sans. It is distributed under the SIL
 Open Font License, Version 1.1; see app/fonts/source-han-sans/LICENSE.txt.

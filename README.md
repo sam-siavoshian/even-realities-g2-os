@@ -1,240 +1,220 @@
-# Faceclaw - An unofficial user interface for the Even Realities G2 smart glasses
+<img src="App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="96" alt="">
 
-This is an unofficial user interface for the Even Realities G2 smart glasses.
-It is entirely unofficial, and comes with no support or warranty from Even
-Realities or from anyone.
+# SamOS
 
-This app runs on Android, and requires installing custom firmware on the
-glasses. The Android app itself can install and uninstall the custom firmware;
-it downloads the stock firmware from Even and applies patches generated from
-https://github.com/jimrandomh/g2flash.
+The best interface and operating system for the Even Realities G2.
 
-User-facing documentation lives at https://faceclaw.org/.
+Your glasses get a real home screen, real apps and a real remote. Talk to Claude Code on your own computers, take a call, follow the next turn, check your heart rate, put on a song, give a talk without looking down. All of it answers fast.
 
+![Home, an incoming call, Spotify and a message banner](docs/pictures/home.png)
 
-## Screenshots
+## Fast, and measured
 
-![App launcher](website/screenshots/launcher.png)
-![Music player](website/screenshots/music-player.png)
-![Customization settings](website/screenshots/settings-customization.png)
-![Assistant settings](website/screenshots/settings-assistant.png)
-![Compass](website/screenshots/compass.png)
-![Blocks](website/screenshots/blocks.png)
+Every swipe goes from your hand to the phone, becomes a picture, travels over Bluetooth and lights up on the glasses. We timed that whole trip on real G2 glasses with an iPhone 17, against the stock app that SamOS started from:
 
-## Installation
-
-Download faceclaw-<version>.apk from the GitHub releases section on the phone
-that will be paired with the glasses and install it. On first run, the app will
-walk you through pairing with the glasses and installing custom firmware.
-
-
-## Compiling
-
-For the NativeScript iOS port, see [iOS development](notes/ios-development.md).
-Use `scripts/pull_config_ios.sh` and `scripts/push_config_ios.sh` to transfer iPhone
-settings. Android and iOS share one JSON config format, so a config pulled from either
-platform can be pushed to the other; see [config transfer](scripts/config-transfer.md).
-The instructions below build the Android app.
-
-If you want to customize faceclaw, the best way to do it is to download the
-source code and using a coding agent such as Codex or Claude Code.
-
-To compile, you will need an Android SDK environment with SDK version 36
-installed and licenses accepted, and the ANDROID_HOME pointing to the install.
-You will need Nativescript installed, and a JDK environment (v21), with the
-JAVA_HOME environment variable pointed at it. You will also need a reasonably
-up to date npm and nodejs installed. You can put environment variables in
-build_paths.sh and they will be used by all build commands.
-
-To install a version that you compiled, you will need developer mode enabled on
-your phone, and `adb` connected. To enable developer mode, go to Settings>About
-phone and tap the "Build number" field seven times. Then plug the phone's USB-C
-port into your computer, authorize access on the phone, and run
-`./build_and_run.sh` to install.
-
-Note that if you have installed a signed release build, you will have to
-uninstall it before installing a customized version. Use scripts/pull_config.sh
-to export a copy of your configuration first, and scripts/push_config.sh to
-import it into the new version (see [config transfer](scripts/config-transfer.md)).
-
-
-## Features
-
-<!-- Generated from website/content/features.md by scripts/sync-site.mjs; edit there. -->
-<!-- BEGIN GENERATED: features -->
- * **A voice assistant** that wakes up when you say "Hey Even", transcribes
-   text with an on-device model, OpenAI Whisper, ElevenLabs, or Soniox API,
-   and responds to queries and commands using an onboard model (Qwen3 4B,
-   slow) or with an Anthropic, OpenAI, or OpenAI-compatible Chat Completions
-   model (including Venice and private Open WebUI servers; model ID and
-   usually an API key required), with optional Venice web search for supported
-   models, or using your own long-running OpenClaw agent.
- * **Multitasking**, with an app-switcher sidebar and app launcher.
- * **Glanceboard**, a dashboard with widgets that you can quickly view with a
- * **Mostly-compatible with EvenHub.** Install and runapps from the Even app
-   store.
- * **A lock screen**; glasses lock automatically when you take them off and
-   unlock when you unlock your phone.
- * **The full display.** Full-screen apps can use the full 640x480 display
-   area, rather than the 576x288 that EvenHub apps can use.
- * **Integration with Android notifications**: shows the same notification
-   icons your phone does, and popups when notifications arrive.
- * **Terminal mirroring.** Mirror terminal apps such as Claude Code or Codex
-   CLI with [g2mirror](https://github.com/jimrandomh/g2mirror), or attach to
-   tmux sessions over SSH (no server-side setup beyond tmux 3.2+), view them
-   on the glasses, and send them inputs with the voice assistant. g2mirror
-   can also be tunnelled over SSH instead of a VPN.
- * **Media player controls** including playlist and media library navigation,
-   compatible with most Android media players.
- * **Turn-by-turn directions** (requires a Mapbox API token).
- * **Nightscout**, an app for viewing blood-glucose data (requires a cloud
-   server and API token).
- * **Power management**: the glasses go to sleep properly when the screen is
-   off, and wake when you double-tap the ring or speak the wakeword, allowing
-   battery life similar to the stock Even app.
- * **A Wear OS watch app** that replaces (and outdoes) the R1 ring: tap,
-   swipe, hold and crown gestures, side buttons, app launching and window
-   switching, voice or keyboard queries to the assistant with the reply on
-   your wrist, typing into apps, and glasses status/lock/display control.
- * **On-phone screen mirroring**: Your phone screen shows the same contents as
-   the glasses, and you can use the phone touchscreen as an input device..
-<!-- END GENERATED: features -->
-
-## OpenAI-compatible assistant providers (Venice / Open WebUI)
-
-The assistant can call an OpenAI-compatible **Chat Completions** endpoint directly
-from the phone. This uses the same conversation history and glasses tool loop as
-the built-in cloud providers; it does not require different glasses firmware.
-
-In **Settings > Assistant**:
-
-1. **Assistant model** — choose **OpenAI-compatible**. Auto never selects it.
-   The settings in steps 2–4 appear only while it is selected.
-2. **Compatible API URL** — the explicit API root.
-3. **Compatible API key** — optional; when set, it is sent only to the configured
-   compatible endpoint as a Bearer token, not to OpenAI's Whisper service.
-4. **Compatible model ID** — the exact model identifier accepted by the server.
-   Or choose **Discover models** and pick one from the server catalog. The
-   picker shows tool capability when advertised and hides offline models by
-   default. Refresh never changes the saved model by itself.
-
-Provider examples:
-
-| Provider | Compatible API URL | Notes |
+| | Faceclaw 0.9.1 | SamOS |
 | --- | --- | --- |
-| Venice | `https://api.venice.ai/api/v1` | Use a current Venice model ID. Choose one with function-calling support if you want glasses tools. |
-| Open WebUI | `https://your-openwebui-host/api` | This produces `/api/chat/completions`. Use the model ID exposed by your server and an Open WebUI API key if required. |
+| Gesture to the first new picture, typical | 259 ms | **105 ms** |
+| Gesture to the first new picture, slowest 10% | 437 ms or more | **178 ms or more** |
+| Last swipe to the final picture, typical | 438 ms | **206 ms** |
+| Last swipe to the final picture, slowest 10% | 1000 ms or more | **459 ms or more** |
 
-You may paste the full `/chat/completions` endpoint instead; Faceclaw removes
-that suffix. It otherwise preserves the path you enter and does not guess `/v1`
-or `/api`. Discovery requests `{API root}/models` only when you choose it; there
-is no background discovery or automatic model selection. Manual model entry
-remains available for servers without a compatible model-list endpoint.
+That is about 2.5 times faster, and the lowest latency we have measured on a G2.
 
-When **OpenAI-compatible** is the assistant model and its URL is the official
-Venice URL, **Settings > Assistant** also shows **Venice web search**. It is off
-by default and hidden otherwise. When enabled, supported Venice models may
-search the web for current information; the search model must support the
-feature. Open WebUI and other compatible servers never receive Venice-specific
-parameters, including after an endpoint switch.
+<details>
+<summary>How we measured</summary>
 
-The same provider can supply Calculator's rewrite fallback and Translate.
-Actual tool calling depends on the selected model and server. Use HTTPS where
-possible; mobile cleartext policies may block plain HTTP. For a private server,
-make it reachable from the phone (for example through your tailnet) without
-exposing it publicly. Exported settings contain API keys and must be treated as
-secrets.
+A log in both apps noted when a gesture arrived and when the glasses confirmed the picture. "Typical" is the median. Both ran on the same phone and glasses in ordinary use, on 24 December 2026. The samples are small: 43 gestures with SamOS for the first row, and 30 swipes with Faceclaw for the final picture. The final-picture times come from an earlier SamOS build. SamOS has changed since then, and today's version has not been timed again.
 
-## Watch remote (Wear OS)
+We only compared SamOS with Faceclaw. We have not timed Even's own app or any other. If you do, please open an issue with your numbers.
 
-The `wear/` directory holds a companion app for Wear OS 3+ watches that turns
-the watch into a remote for the glasses. The whole watch face is a touchpad
-that mirrors the ring (tap, double-tap, hold, swipe, crown scrolling, side
-buttons), and beyond the ring it can launch apps, switch and close windows,
-wake/sleep/lock the display, send spoken or typed queries straight to the
-assistant (using the watch's own microphone) and show the reply on the wrist,
-and type text into apps such as the terminal. Its swipes are a spatial
-control scheme the ring never had, with no mode to enter first: the
-launcher highlights one app and moves it by rows and columns, right goes
-into things (sidebar → window, settings section → items, next track in
-Music), left backs out, tap selects, hold opens the context menu, double-tap
-or a two-finger tap is back everywhere, and two wrist twists go back; up/down
-scroll and right/left select/back everywhere else. The ring's own scheme is
-unchanged — watch input is tagged as a separate source. Faceclaw's Settings > Watch
-section has the phone-side switches. See [wear/README.md](wear/README.md) for
-building and installing it; it is a separate Gradle build, sideloaded over
-adb, and needs no Play Store. The phone side requires Google Play services.
+</details>
 
-The iOS app has the same remote for Apple Watch, with the same pad and screens;
-see [apple-watch/README.md](apple-watch/README.md).
+Where the time went: one Bluetooth stream per picture, input that no longer waits for the last picture to be confirmed, no repaints when nothing changed, fonts that are sent once, and drawing in native code.
 
-## Connecting an external agent (OpenClaw)
+## What it does
 
-Instead of calling an LLM API directly from the phone, the voice assistant
-can route queries to your own long-running agent, which also gets access to
-the glasses' tools (show alerts, read notifications, control media, type
-into apps including terminals) both during conversations and proactively. This
-works through the faceclaw-agent-bridge OpenClaw plugin
-(https://github.com/jimrandomh/faceclaw-agent-bridge): the phone dials out to
-it over a websocket (typically across a tailnet).
+### Claude Code and your computers
 
-Setup lives in the faceclaw-agent-bridge repository's README. It covers
-both the OpenClaw-host side (plugin install and configuration) and the
-phone side, which can be configured either by hand in Settings > Assistant
-on the glasses, or over adb using scripts/pull_config.sh and
-scripts/push_config.sh from this repo; the instructions are written so an
-OpenClaw agent with the phone plugged into its host can perform the whole
-setup itself. Note that a pulled settings file contains your API keys, so
-treat it as a secret (the default output path is gitignored here).
+- **One button starts Claude Code** on any of your computers. Hold to talk, let go, and your words are sent.
+- **Your own machines over SSH**, at home or through [Tailscale](https://tailscale.com). No server of ours in between, and nothing to install on them but tmux 3.2 or newer.
+- **Answer its questions from the glasses.** Scroll to a choice and tap.
+- **Every session in one list**, grouped by computer. Name computers, give them icons, start shells, end sessions.
+- Claude Code asks before it acts, as always. You can turn that off in the settings, behind a page that says what it risks.
 
-On iOS, configure it in Settings > Assistant or with
-scripts/pull_config_ios.sh and scripts/push_config_ios.sh. iOS blocks
-connections without TLS to most addresses, so put the bridge behind a TLS
-proxy (for example `tailscale serve`) and enter its full `wss://` address as
-the Bridge host.
+![A coding agent asks, and you pick the answer on the glasses](docs/pictures/terminal.png)
 
-## EvenHub App Notes
+### Spotify
 
-Faceclaw is mostly compatible with EvenHub apps. If you are developing an
-app or using an open source app, you can package it into an EHPK file, send
-it to your phone, and open it in the file browser to install. Or, you can log
-into EvenHub and download apps there.
+- What is playing, with its cover, and controls that react at once.
+- Your library, playlists, podcasts, search, the queue, Liked Songs, shuffle, repeat and volume.
+- **Play on any device.** SamOS can open Spotify on your computers for you.
 
-Faceclaw runs EvenHub apps through an emulation layer; you may run into bugs
-and differences in behavior. If you run into bugs, please try tunning them in
-the stock Android app before you report them to the app's creator. If you're
-developing your own app and plan to submit it to the Hub, be sure to test it in
-the stock Android app before submitting.
+![The player, and picking a device](docs/pictures/spotify.png)
 
-## Additional Caveats
+### Getting around
 
-Some permissions are used, but may not reliably prompted for. Go to Android
-Settings > Apps > Faceclaw to ensure permissions are available or things may
-not work.
+- Turn-by-turn directions with Apple Maps, walking, cycling or driving. No account and no key.
+- Big arrows and distances that you can read at a glance, and a map when you want one.
+- **Public transport:** which bus, how long until it comes, how many stops, and when to get off.
+- Say or type where to go. Home, work and saved places are one tap away.
 
-Being a background app on a locked Android phone is fraught, and there may be
-issues with manufacturer-psecific battery optimization software that lead to
-it getting paused, throttled to low CPU usage, etc.
+![Directions on foot, by bike and by car](docs/pictures/navigate.png)
 
-## Contributing
+<details>
+<summary>A bus trip, from the first step to the last stop</summary>
 
-Be bold. Modify Faceclaw into the app that you want it to be for yourself,
-without worrying about whether other people will like your version. Then if you
-think your changes might be useful to others, make a pull request at 
-https://github.com/jimrandomh/faceclaw. Consider joining the Discord server
-to talk to other developer: https://discord.gg/XVFDFSwek3
+![Walking to the stop, waiting, riding and getting off](docs/pictures/transit.png)
 
-The Typescript and Java code in this repository runs on your phone, not on the
-glasses themselves, and (with the narrow exception of the firmware-updating
-tool), can't hurt your hardware. For changes to the glasses firmware, refer to
-[g2flash](https://github.com/jimrandomh/g2flash); changes there require more
-caution.
+</details>
 
-Faceclaw is Free Software (GPLv3). Please only contribute code that you wrote
-(or prompted an agent to write), hold the copyright to, and have tested on
-physical hardware under real-world conditions. If you make any changes that
-involve integration with a third party's API or services, modify PRIVACY to
-mention them and link to that provider's privacy policy. For services that
-involve a user-provided API key, we assume that the user agreed to any terms
-associated with that service when they generated the key. For services that
-don't involve API keys, more caution may be required.
+### Transcribe and Translate
+
+- Captions for the people around you, in 63 languages.
+- Translate goes both ways, so you can answer in their language.
+- **Farsi, Arabic, Urdu and Hebrew are drawn properly** everywhere on the glasses, joined and from right to left, also mixed with English.
+- An iPhone does the languages it knows by itself. For the others, add a key for OpenAI, ElevenLabs or Soniox, or run your own Whisper server.
+
+![Translating into English, and between Farsi and English](docs/pictures/translate.png)
+
+### Teleprompter
+
+- It uses the whole display and follows your voice, even when you skip a line or make one up.
+- Or it scrolls at a steady speed that you set.
+- **Your agent can write the script.** A small [MCP server](tools/teleprompter-mcp/README.md) lets Claude and other agents put a script on your glasses. Text files in a folder on your computer work too.
+
+![Reading a script, and the list of scripts](docs/pictures/teleprompter.png)
+
+### Health
+
+Heart rate, steps, sleep, vitals and workouts from Apple Health, for today and the last seven days.
+
+![Heart rate, steps and sleep](docs/pictures/health.png)
+
+### Calculator
+
+A real keypad with the answer as you type and a history beside it. You can also just say the sum.
+
+![The keypad and its live answer](docs/pictures/calculator.png)
+
+### Apple Watch
+
+- **The whole watch face is a touch pad** for the glasses. Turn the crown to scroll, press it to select.
+- A direct Bluetooth link next to Apple's own. Whichever is first wins. In our test the direct one was first for 85% of inputs.
+- Open the remote from your watch face or with a shortcut.
+- **Hand gestures** (experimental): flick your arm to move, pinch to select, with your wrist down.
+
+![The watch pad with hand control off and on](docs/pictures/watch.png)
+
+<details>
+<summary>The hand gestures</summary>
+
+![Roll, sweep, tip, pinch, pinch twice, pinch and lift](docs/pictures/hand-gestures.png)
+
+</details>
+
+### A home screen that is yours
+
+- Move, rename and remove apps, put them in folders, and undo it if you change your mind.
+- **Immersive mode** uses as much of the display as possible, with larger text.
+- **Calls** get their own card with Answer and Decline. New messages can be a banner that leaves your app usable.
+- Notifications in one card per chat. Clear them once and they stay cleared.
+- **Silent mode:** hold both sides of the glasses and they stay dark until you do it again.
+- Glanceboard: look up for the time, your calendar, music, health and more.
+- The display goes off by itself after ten seconds, and stays on while an app needs it.
+
+### And the rest
+
+Voice assistant with your own Anthropic or OpenAI key, or your own agent. Calendar, weather, timers, files, compass, music, Nightscout, T3 Code, Roam. Bluetooth keyboards. Most apps from Even's store. Five games, because why not.
+
+**No statistics.** SamOS sends us nothing about you. Your keys and your data stay on your phone and go only to the services you set up. See [PRIVACY](PRIVACY).
+
+*The pictures are drawn by the app's own code with made-up names, not photographed. Some screens may look slightly different on your glasses.*
+
+## Install
+
+You need Even Realities G2 glasses, an iPhone, and a Mac to build with. There is no App Store version. A free Apple account works, but Apple then lets the app run for seven days before you have to install it again.
+
+> [!WARNING]
+> SamOS needs custom firmware on the glasses. The phone app installs it, and can put Even's own back. It has worked for us, but **flashing is at your own risk**: it can go wrong, it may cost you your warranty, and nobody here can replace your glasses. Charge them first and don't interrupt it.
+
+### 1. iPhone
+
+Install [Xcode](https://developer.apple.com/xcode/), Node.js 22 or newer, JDK 21, Go 1.26 or newer and CocoaPods. Then:
+
+```bash
+npm install -g nativescript
+git clone https://github.com/sam-siavoshian/SamOS.git
+cd SamOS
+npm ci
+cp build_paths.sh.template build_paths.sh
+```
+
+Open `build_paths.sh` and set your team ID (in Xcode under Settings > Accounts) and a bundle ID of your own, such as `com.yourname.samos`. Connect the iPhone, turn on its Developer Mode, and run:
+
+```bash
+npm run run:ios -- --release --no-hmr
+```
+
+### 2. Glasses
+
+Open SamOS on the iPhone and follow its steps. It finds the glasses, downloads Even's firmware from Even, adds the changes and installs it. Close Even's own app first, since only one app can talk to the glasses at a time.
+
+### 3. Apple Watch, if you have one
+
+Set `FACECLAW_EMBED_WATCH=1` in `build_paths.sh`, then follow [apple-watch/README.md](apple-watch/README.md). It needs watchOS 10 or newer.
+
+### 4. The parts you want
+
+<details>
+<summary>Claude Code and your computers</summary>
+
+1. On the computer, turn on SSH (on a Mac: System Settings > General > Sharing > Remote Login) and install tmux and Claude Code.
+2. To reach it from anywhere, install Tailscale on it and on the iPhone.
+3. On the glasses, open **Terminal**, add a connection such as `ssh://you@your-computer`, and check the key it shows.
+
+</details>
+
+<details>
+<summary>Spotify</summary>
+
+SamOS comes with no Spotify app ID, so you make your own. Spotify asks for Premium.
+
+1. Open <https://developer.spotify.com/dashboard> and choose **Create app**.
+2. Add this Redirect URI exactly: `http://127.0.0.1:43823/spotify-callback`
+3. Tick **Web API** and save.
+4. On the glasses, open **Spotify**, tap **set up** and paste the **Client ID** on the phone. It never needs the client secret.
+5. Choose **Sign in** and finish on the phone.
+
+</details>
+
+<details>
+<summary>Scripts from your agent</summary>
+
+See [tools/teleprompter-mcp](tools/teleprompter-mcp/README.md). It needs [Bun](https://bun.sh).
+
+</details>
+
+## What is experimental
+
+- **Hand gestures.** They were tuned on one person's wrist. Walking makes a few stray moves.
+- **Pressing the crown** uses a private Apple call. It is fine for your own build, but the App Store would refuse it.
+- **Android, Wear OS, Even G1 and RayNeo iO.** The code is here and shared parts are tested, but SamOS itself has only been used with an iPhone, an Apple Watch and a G2.
+
+## Contribute
+
+SamOS gets better every time someone wears it and thinks "why doesn't it...". That someone can be you.
+
+You don't need permission, and you don't need to be an expert. Fix a word, add a language, draw a better icon, build the app you always wanted on your face. Without glasses you can still help: the phone shows everything the glasses would.
+
+Good first ones: time your own setup, try the hand gestures on your wrist, add your language's spelling to the teleprompter, or get SamOS running on Android. [CONTRIBUTING.md](CONTRIBUTING.md) has more ideas and shows you how to start.
+
+If you like SamOS, give it a star. That is how others find it.
+
+## License
+
+[GPL-3.0](LICENSE). Use it, change it, share it. If you give others a changed version, give them its source too. [NOTICE](NOTICE) says what was changed and since when, and [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) names the work of others in it.
+
+SamOS is not made or endorsed by Even Realities.
+
+<sub>SamOS is a fork of [Faceclaw](https://github.com/jimrandomh/faceclaw).</sub>
