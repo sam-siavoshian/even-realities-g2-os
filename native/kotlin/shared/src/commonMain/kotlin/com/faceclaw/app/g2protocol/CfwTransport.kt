@@ -25,10 +25,19 @@ class CfwTransport(private val platform: ProtocolPlatform) {
     }
 
     /** Compress only when writing, in exactly the order seen by the receiver. */
-    fun encode(message: ByteArray?, streamId: Int, lenses: Int, mtu: Int): List<ByteArray> =
+    fun encode(message: ByteArray?, streamId: Int, lenses: Int, mtu: Int): List<ByteArray> {
+        requireNotNull(message) { "invalid CFW stream parameters" }
+        return encode(listOf(message), streamId, lenses, mtu)
+    }
+
+    /** Several commands in one stream, each its own record; packets fill across record boundaries. */
+    fun encode(messages: List<ByteArray>, streamId: Int, lenses: Int, mtu: Int): List<ByteArray> =
         lock.withLock {
-            validate(message, streamId, lenses, mtu)
-            g2Packets(encodeRecord(message!!, lenses), streamId, mtu)
+            require(messages.isNotEmpty()) { "invalid CFW stream parameters" }
+            for (message in messages) validate(message, streamId, lenses, mtu)
+            val stream = ByteSink()
+            for (message in messages) stream.write(encodeRecord(message, lenses))
+            g2Packets(stream.toByteArray(), lenses, streamId, mtu)
         }
 
     /**
@@ -78,11 +87,11 @@ class CfwTransport(private val platform: ProtocolPlatform) {
             }
         }
 
-        /** One logical command per stream. Packets are bounded by actual ATT MTU. */
+        /** One uncompressed command in its own stream. Packets are bounded by actual ATT MTU. */
         @JvmStatic
         fun frame(message: ByteArray?, streamId: Int, lenses: Int, mtu: Int): List<ByteArray> {
             validate(message, streamId, lenses, mtu)
-            return g2Packets(record(message!!, crc(message), lenses or RESET_CONTEXT), streamId, mtu)
+            return g2Packets(record(message!!, crc(message), lenses or RESET_CONTEXT), lenses, streamId, mtu)
         }
 
         /** `[flags][wire length u16][decoded CRC u16][body]`, shared by every packet envelope. */
@@ -98,9 +107,8 @@ class CfwTransport(private val platform: ProtocolPlatform) {
             return stream
         }
 
-        /** G2 TPL packets (SID 0xf0) carrying one record: options byte = lenses | RESET | END. */
-        private fun g2Packets(stream: ByteArray, streamId: Int, mtu: Int): List<ByteArray> {
-            val lenses = stream[0].toInt() and BOTH
+        /** G2 TPL packets (SID 0xf0) carrying whole records: options byte = lenses | RESET | END. */
+        private fun g2Packets(stream: ByteArray, lenses: Int, streamId: Int, mtu: Int): List<ByteArray> {
             val capacity = minOf(252, mtu - 14)
             val packets = mutableListOf<ByteArray>()
             for (offset in stream.indices step capacity) {

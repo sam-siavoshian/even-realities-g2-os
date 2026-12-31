@@ -24,6 +24,7 @@ public class FaceclawGestureEventTest {
             {2, BleProtocol.EVENT_CLICK},
             {3, BleProtocol.EVENT_RING_LONG_PRESS},
             {4, BleProtocol.EVENT_RING_LONG_PRESS_RELEASE},
+            {6, BleProtocol.EVENT_SHORT_THEN_LONG_PRESS},
         };
         int[][] sources = {
             {0, BleProtocol.EVENT_SOURCE_GLASSES_L},
@@ -50,7 +51,7 @@ public class FaceclawGestureEventTest {
             assert BleProtocol.parseFaceclawWakeEvent(pb(packet(code, 1))) == -1;
             assert BleProtocol.parseFaceclawWakeEventCode(pb(packet(code, 1))) == -1;
         }
-        for (int code : new int[] {0, 5, 6, 255})
+        for (int code : new int[] {0, 5, 7, 255})
             assert BleProtocol.parseFaceclawGestureEvent(pb(packet(code, 1))) == null;
         // Wrong protocol version, wrong magic letters, truncated payloads, plain settings.
         byte[] bad = packet(2, 1); bad[9] = 2;

@@ -75,6 +75,9 @@ class ConnectionOptions {
     // accepts pipelined image messages (the CFW snapshot/deferred FIFO). At 1 the
     // communicator behaves exactly as before (serial sends + last-packet prewrite).
     @JvmField val WINDOW_SIZE = 3
+    // G2 only: frames that may await their final ack before the next is planned. A frame
+    // submitted meanwhile stays replaceable by a newer one; once planned it must be sent.
+    @JvmField val MAX_FRAMES_IN_FLIGHT = 2
     // Send changed-region (mode 3 bounding box) updates instead of full frames
     // when the previous frame is known to be displayed. Requires firmware with
     // the experimental bbox-incremental mode. Disabled: the firmware-side

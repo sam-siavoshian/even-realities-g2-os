@@ -49,6 +49,28 @@ class DisplayListRenderer(
             return Target(bytes, width, height, offset, shiftX, rect)
         }
 
+        /** The writable part of a [w] x [h] rect at (x, y), as [left, top, right, bottom) in shifted target pixels. */
+        fun writableRect(x: Int, y: Int, w: Int, h: Int): IntArray = intArrayOf(
+            maxOf(x + shiftX, 0, clip?.get(0) ?: 0),
+            maxOf(y, 0, clip?.get(1) ?: 0),
+            minOf(x + shiftX + w, width, clip?.get(2) ?: width),
+            minOf(y + h, height, clip?.get(3) ?: height),
+        )
+
+        /** The levels as gray8, one byte per pixel. */
+        fun toGray8(): ByteArray {
+            val gray = ByteArray(width * height)
+            var out = 0
+            for (y in 0 until height) {
+                val row = offset + y * stride
+                for (x in 0 until width) {
+                    val pair = bytes[row + x / 2].toInt()
+                    gray[out++] = (if (x and 1 == 0) pair and 240 else (pair and 15) shl 4).toByte()
+                }
+            }
+            return gray
+        }
+
         fun writable(x: Int, y: Int): Boolean =
             x in 0 until width && y in 0 until height &&
                 (clip == null || (x >= clip[0] && y >= clip[1] && x < clip[2] && y < clip[3]))
@@ -75,7 +97,10 @@ class DisplayListRenderer(
         var remainingCalls = 4096
     }
 
-    private class Image(val width: Int, val height: Int, val pixels: IntArray)
+    /** Validated, but only decoded if it is drawn: every list is walked once before anything is. */
+    private class Image(val width: Int, val height: Int, decode: () -> IntArray) {
+        val pixels by lazy(LazyThreadSafetyMode.NONE, decode)
+    }
 
     private fun resource(id: Int) = requireNotNull(resources[id]) { "Missing resource $id" }
 
@@ -111,14 +136,19 @@ class DisplayListRenderer(
         val width = if (large) readU16(reader) else readU8(reader)
         val height = if (large) readU16(reader) else readU8(reader)
         require(width in 1..640 && height in 1..480)
-        val pixels = if (flags and CFW_RESOURCE_FLAG_RLE != 0) {
-            decodeRle(reader, width * height, false)
-        } else {
-            val offset = bytes.size - reader.remaining()
-            val target = Target(bytes, width, height, offset)
-            IntArray(width * height) { target.get(it % width, it / width) }
+        if (flags and CFW_RESOURCE_FLAG_RLE != 0) {
+            val pixels = decodeRle(reader, width * height, false)
+            return Image(width, height) { pixels }
         }
-        return Image(width, height, pixels)
+        val packed = Target(bytes, width, height, bytes.size - reader.remaining())
+        return Image(width, height) {
+            val pixels = IntArray(width * height)
+            for (y in 0 until height) {
+                val row = packed.offset + y * packed.stride
+                for (x in 0 until width) pixels[y * width + x] = getPixel(bytes, row, x)
+            }
+            pixels
+        }
     }
 
     private fun target(id: Int): Target {
@@ -135,12 +165,20 @@ class DisplayListRenderer(
 
     private fun draw(image: Image, target: Target, x: Int, y: Int, options: Int, apply: Boolean) {
         if (!apply) return
-        for (i in image.pixels.indices) {
-            val value = image.pixels[i]
-            if (value == 0 && options and CFW_TEXTURE_OPT_TRANSPARENT != 0) continue
+        val transparent = options and CFW_TEXTURE_OPT_TRANSPARENT != 0
+        val levels = IntArray(16) { value ->
             val source = if (options and CFW_TEXTURE_OPT_INVERSE != 0) 15 - value else value
-            val brightness = source * (options and CFW_TEXTURE_OPT_BRIGHTNESS_MASK) / 15
-            target.put(x + i % image.width, y + i / image.width, brightness)
+            source * (options and CFW_TEXTURE_OPT_BRIGHTNESS_MASK) / 15
+        }
+        val pixels = image.pixels
+        val (left, top, right, bottom) = target.writableRect(x, y, image.width, image.height)
+        for (ty in top until bottom) {
+            val source = (ty - y) * image.width - x - target.shiftX
+            val row = target.offset + ty * target.stride
+            for (tx in left until right) {
+                val value = pixels[source + tx]
+                if (value != 0 || !transparent) putPixel(target.bytes, row, tx, levels[value])
+            }
         }
     }
 
@@ -458,13 +496,14 @@ class DisplayListRenderer(
         reader.requireDone()
         require(width > 0 && height > 0 && x + width <= target.width && y + height <= target.height)
         if (!walk.apply) return
-        for (yy in y until y + height) for (xx in x until x + width) {
-            val tx = xx + target.shiftX
-            if (!target.writable(tx, yy)) continue
-            val value = target.get(tx, yy)
-            val shift = if (value % 2 == 0) 4 else 0
-            // The even-parity table comes first; parity is of the shifted target pixel.
-            target.put(xx, yy, (tables[((tx + yy) and 1) * 8 + value / 2].toInt() ushr shift) and 15)
+        // The even-parity table comes first; parity is of the shifted target pixel.
+        val levels = IntArray(32) { getPixel(tables, 0, it) }
+        val (left, top, right, bottom) = target.writableRect(x, y, width, height)
+        for (ty in top until bottom) {
+            val row = target.offset + ty * target.stride
+            for (tx in left until right) {
+                putPixel(target.bytes, row, tx, levels[((tx + ty) and 1) * 16 + getPixel(target.bytes, row, tx)])
+            }
         }
     }
 
@@ -499,10 +538,14 @@ class DisplayListRenderer(
         if (!walk.apply) return
         if (x < -width - target.shiftX || x >= target.width - target.shiftX ||
             y < -height || y >= target.height) return
+        // An interior row only has corners and side borders outside this span, which a zero fill leaves alone.
+        val inset = maxOf(1, minOf(radius, width / 2, height / 2))
         for (yy in 0 until height) for (xx in 0 until width) {
-            val tx = x + xx + target.shiftX
             val ty = y + yy
-            if (tx !in 0 until target.width || ty !in 0 until target.height) continue
+            if (ty !in 0 until target.height) break
+            if (fill == 0 && yy in 1 until height - 1 && xx in inset until width - inset) continue
+            val tx = x + xx + target.shiftX
+            if (tx !in 0 until target.width) continue
             if (!roundedContains(xx, yy, width, height, radius)) {
                 if (outside != DRAW_ROUNDED_RECT_NO_OUTSIDE) target.put(x + xx, ty, outside)
                 continue

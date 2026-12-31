@@ -25,6 +25,7 @@ function harness(refused = new Set()) {
       return true;
     },
     isSurfaceCurrentSurfaceIdFingerprint: (id, fingerprint) => fingerprint === 'same',
+    previewComposite() { calls.push(['preview']); return { pixels: new Uint8Array(6), width: 3, height: 2 }; },
   };
   class NSObject { static new() { return new this(); } }
   const timers = [];
@@ -38,7 +39,7 @@ function harness(refused = new Set()) {
     '@nativescript/core': { File: {}, knownFolders: {}, path: {} },
     '../g2/firmware-compat': { REQUIRED_FACECLAW_FIRMWARE_VERSION: 37 },
     './kotlin-data': { toData: bytes => bytes, fromData: data => data },
-    './ios-graphics': { previewPixels() {} },
+    './ios-graphics': { previewPixels: (pixels, width, height) => ({ pixels, width, height }) },
     './ios-bluetooth': { iosBluetooth: {} },
   });
   const { FaceclawCommunicatorBridge } = load('app/native/faceclaw-communicator.ios.ts');
@@ -92,6 +93,12 @@ test('a surface Kotlin refuses to configure rejects, and its frames never reach 
   assert.deepEqual(h.calls, [['configure', 'window:bad']]);
 });
 
+test('a mirror refresh composes the screen once', () => {
+  const h = harness();
+  assert.deepEqual(h.bridge.getCompositePreview(), { pixels: new Uint8Array(6), width: 3, height: 2 });
+  assert.deepEqual(h.calls, [['preview']]);
+});
+
 test('the preview target drops calls for surfaces it does not hold instead of reaching Kotlin', async () => {
   // Like IosSurfaceCompositor: these throw undeclared Kotlin exceptions, which abort the process.
   const calls = [];
@@ -127,4 +134,17 @@ test('the preview target drops calls for surfaces it does not hold instead of re
   await target.submitSurfaceFrame('window:calc', new Uint8Array(2), rect, 'g');
   await target.setSurfaceVisible('window:calc', false);
   assert.deepEqual(calls, [['configure', 'window:calc'], ['frame', 'window:calc'], ['remove', 'window:calc']]);
+});
+
+test('a repaint is only called current while no queued call can still change its surface', async () => {
+  const h = harness();
+  const configured = h.bridge.configureSurface('window:calc', options);
+  assert.equal(h.bridge.isSurfaceCurrent('window:calc', 'same'), false, 'the queued configure may drop the content');
+  await h.drain(); await configured;
+  assert.equal(h.bridge.isSurfaceCurrent('window:calc', 'same'), true);
+  assert.equal(h.bridge.isSurfaceCurrent('window:calc', 'other'), false);
+  const visible = h.bridge.setSurfaceVisible('window:calc', true);
+  assert.equal(h.bridge.isSurfaceCurrent('window:calc', 'same'), true, 'showing a surface keeps its content');
+  await h.drain(); await visible;
+  assert.deepEqual(h.calls.at(-1), ['visible', 'window:calc']);
 });

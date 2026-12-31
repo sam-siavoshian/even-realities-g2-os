@@ -76,6 +76,75 @@ class DisplayListTest {
             if (mode == 0) assertContentEquals(expectedScreen, screenBytes, "case $case screen")
         }
     }
+    @Test fun imagesRemapsAndRoundedRectsMatchPerPixelReference() {
+        val random = Random(11)
+        repeat(20000) { case ->
+            val width = random.nextInt(1, 24); val height = random.nextInt(1, 16)
+            val offset = random.nextInt(3); val shift = random.nextInt(-4, 5)
+            val clip = if (random.nextBoolean()) null else {
+                val left = random.nextInt(-3, width + 1); val top = random.nextInt(-2, height + 1)
+                intArrayOf(left, top, left + random.nextInt(0, width + 3), top + random.nextInt(0, height + 2))
+            }
+            val bytes = random.nextBytes(offset + (width + 1) / 2 * height + 2); val expected = bytes.copyOf()
+            val reference = DisplayListRenderer.Target(expected, width, height, offset, shift, clip)
+            val w = random.nextInt(1, width + 6); val h = random.nextInt(1, height + 6)
+            val x = random.nextInt(-w - 5, width + 5); val y = random.nextInt(-h - 2, height + 2)
+            val resources = HashMap<Int, ByteArray>()
+            val call = when (random.nextInt(3)) {
+                0 -> {
+                    val options = random.nextInt(16) or
+                        (if (random.nextBoolean()) CFW_TEXTURE_OPT_TRANSPARENT else 0) or (if (random.nextBoolean()) CFW_TEXTURE_OPT_INVERSE else 0)
+                    val image = DrawProtocol.rawImage(w, h, random.nextBytes((w + 1) / 2 * h)); resources[1] = image
+                    val source = DisplayListRenderer.Target(image, w, h, image.size - (w + 1) / 2 * h)
+                    for (yy in 0 until h) for (xx in 0 until w) {
+                        val value = source.get(xx, yy)
+                        if (value == 0 && options and CFW_TEXTURE_OPT_TRANSPARENT != 0) continue
+                        val level = if (options and CFW_TEXTURE_OPT_INVERSE != 0) 15 - value else value
+                        reference.put(x + xx, y + yy, level * (options and CFW_TEXTURE_OPT_BRIGHTNESS_MASK) / 15)
+                    }
+                    DrawProtocol.image(1, x, y, options)
+                }
+                1 -> {
+                    val even = IntArray(16) { random.nextInt(16) }; val odd = IntArray(16) { random.nextInt(16) }
+                    val rx = random.nextInt(width); val ry = random.nextInt(height)
+                    val rw = random.nextInt(1, width - rx + 1); val rh = random.nextInt(1, height - ry + 1)
+                    for (yy in ry until ry + rh) for (xx in rx until rx + rw) {
+                        val tx = xx + shift
+                        if (reference.writable(tx, yy)) reference.put(xx, yy, (if ((tx + yy) and 1 == 0) even else odd)[reference.get(tx, yy)])
+                    }
+                    DrawProtocol.remapColors(rx, ry, rw, rh, even, odd)
+                }
+                else -> {
+                    val fill = if (random.nextBoolean()) 0 else random.nextInt(1, 16); val border = random.nextInt(16)
+                    for (yy in 0 until h) for (xx in 0 until w) {
+                        val tx = x + xx + shift; val ty = y + yy
+                        if (tx !in 0 until width || ty !in 0 until height) continue
+                        val edge = xx == 0 || yy == 0 || xx == w - 1 || yy == h - 1
+                        reference.put(x + xx, ty, if (edge) border else maxOf(reference.get(tx, ty), fill))
+                    }
+                    DrawProtocol.roundedRect(x, y, w, h, radius = 0, fill, border)
+                }
+            }
+            val target = DisplayListRenderer.Target(bytes, width, height, offset, shift, clip)
+            DisplayListRenderer(resources).execute(DrawProtocol.sequence(listOf(call)), target)
+            assertContentEquals(expected, bytes, "case $case")
+            assertContentEquals(ByteArray(width * height) { (reference.get(it % width, it / width) shl 4).toByte() }, target.toGray8(), "case $case gray8")
+        }
+    }
+    /** A zero fill skips the interior, where only the corners' and border's own pixels may change. */
+    @Test fun roundedRectWithoutFillDrawsTheSameCornersAndBorderAsWithOne() {
+        for (width in 1..24) for (height in 1..20) for (radius in 0..13) for (outside in listOf(5, null)) {
+            fun draw(fill: Int): DisplayListRenderer.Target = DisplayListRenderer.Target(ByteArray(13 * 20), 26, 20).also {
+                DisplayListRenderer(emptyMap()).execute(DrawProtocol.sequence(listOf(
+                    DrawProtocol.roundedRect(DrawValue.Integer(1), DrawValue.Integer(0), width, height, radius, fill, border = 9, outside = outside))), it)
+            }
+            val hollow = draw(0); val filled = draw(3)
+            for (y in 0 until 20) for (x in 0 until 26) {
+                val value = filled.get(x, y)
+                assertEquals(if (value == 3) 0 else value, hollow.get(x, y), "${width}x$height r=$radius outside=$outside at $x,$y")
+            }
+        }
+    }
     @Test fun invalidGraphDoesNotCopyScreenIntoComposition() {
         val screen = hex("12345678"); val composition = hex("9abcdef0")
         val resources = mapOf(1 to DrawProtocol.displayList(listOf(byteArrayOf(99,0))))
@@ -269,6 +338,48 @@ class DisplayListTest {
         assertTrue(reconnect.commands.any { it[0].toInt()==29 });glasses.apply(reconnect.commands)
         assertContentEquals(newer,glasses.screen)
     }
+    @Test fun preloadingChangesNothingOnTheGlassesAndLeavesNothingToUpload() {
+        // With room to spare, and with a cache so full that every new picture evicts an old one.
+        for (full in listOf(false, true)) {
+            val cache = ResourceCacheState(); val planner = ScenePlanner(cache); val glasses = Glasses()
+            fun frame(name: String, seed: Int): Pair<ByteArray, Array<SurfaceCompositor.ScreenDraw>?> {
+                val side = 200
+                val noise = kotlin.random.Random(seed)
+                val art = ByteArray(side * side) { (17 * noise.nextInt(1, 16)).toByte() }
+                val c = SurfaceCompositor(); c.configureScreen(640, 480)
+                c.configureSurface("s", 0, 0, 640, 480, 0, SurfaceCompositor.TRANSPARENCY_OPAQUE)
+                val pixels = ByteArray(640 * 480)
+                for (y in 0 until side) art.copyInto(pixels, (60 + y) * 640 + 100, y * side, y * side + side)
+                val id = ImageAtlas.ensure(name, side, side, ArrayByteReader(art))
+                val draw = byteArrayOf(1, id.toByte(), (id ushr 8).toByte(), (id ushr 16).toByte(), (id ushr 24).toByte(), 100, 0, 60, 0)
+                val composite = c.applyAndComposite("s", ArrayByteReader(pixels), 0, 0, 640, 480, name, ArrayByteReader(draw))
+                return BmpUtil.pack4bppFromGray8(composite.screenGray, 640, 480) to composite.draws
+            }
+            val black = ByteArray(640 * 480 / 2)
+            fun show(screen: ByteArray, draws: Array<SurfaceCompositor.ScreenDraw>?): List<ByteArray> =
+                planner.plan(screen, 640, 480, draws, ShellScene.EMPTY, 1).commands.also(glasses::apply)
+            assertEquals(emptyList(), frame("preload-early", 99).let { (screen, draws) ->
+                planner.preload(screen, 640, 480, draws, ShellScene.EMPTY) }, "nothing to build on before the first frame")
+            show(black, null)
+            if (full) for (i in 0 until 20) { val (screen, draws) = frame("preload-fill-$i", i); show(screen, draws) }
+            show(black, null)
+
+            val (board, draws) = frame("preload-board", 1000)
+            val preload = planner.preload(board, 640, 480, draws, ShellScene.EMPTY)
+            assertTrue(preload.any { it[0].toInt() == ResourceCacheState.UPLOAD_MODE })
+            assertEquals(full, preload.any(CfwFrameStreams::isEviction))
+            assertFalse(preload.any { it[0].toInt() == 26 || it[0].toInt() == DrawProtocol.PRESENT }, "draws and shows nothing")
+            glasses.apply(preload)
+            assertContentEquals(black, glasses.screen)
+            glasses.apply(listOf(byteArrayOf(DrawProtocol.PRESENT.toByte())))
+            assertContentEquals(black, glasses.composition, "what was on the screen still draws")
+            assertEquals(emptyList(), planner.preload(board, 640, 480, draws, ShellScene.EMPTY), "all there now")
+
+            val shown = show(board, draws)
+            assertFalse(shown.any { it[0].toInt() == ResourceCacheState.UPLOAD_MODE || CfwFrameStreams.isEviction(it) })
+            assertContentEquals(board, glasses.composition)
+        }
+    }
     @Test fun fullScreenSurfaceDepthShiftsThePresentedScreenPerLens() {
         val c = SurfaceCompositor()
         c.configureScreen(640, 480)
@@ -340,6 +451,35 @@ class DisplayListTest {
         c.configureSurface("glance", 0, 0, 640, 480, 900, 0)
         c.setSurfaceDepth("glance", -16)
         assertEquals(-16, c.composite().shellScene.screenDepth)
+    }
+    /** A menu is a new layer each time it opens; its pixels are still on the glasses from last time. */
+    @Test fun aReopenedLayerTakesOverItsOldSurface() {
+        val cache = ResourceCacheState(); val planner = ScenePlanner(cache); val glasses = Glasses()
+        val app = ByteArray(640 * 480 / 2) { 0x33 }
+        fun menu(key: Int, changed: Boolean = false) = ShellScene.Layer(key, 20, 20, 200, 100, 128,
+            kotlin.random.Random(1).nextBytes(100 * 100).also { if (changed) it[4040] = (it[4040] + 1).toByte() })
+        fun show(vararg layers: ShellScene.Layer): List<ByteArray> {
+            val scene = ShellScene(layers.toList())
+            val commands = planner.plan(app, 640, 480, null, scene, 1).commands
+            glasses.apply(commands)
+            assertContentEquals(scene.composed(app, 640, 480, false), glasses.composition)
+            return commands
+        }
+        fun creates(commands: List<ByteArray>) = commands.any { it[0].toInt() == DrawProtocol.CREATE }
+        assertTrue(creates(show(menu(1))))
+        show()
+        val reopened = show(menu(2, changed = true))
+        assertFalse(creates(reopened))
+        assertTrue(reopened.sumOf { it.size } < 400, "only what changed is drawn: ${reopened.sumOf { it.size }}")
+        // Both at once need a surface each, and neither may draw on the other's.
+        assertTrue(creates(show(menu(2, changed = true), menu(3))))
+        show(); show(menu(4), menu(5, changed = true))
+        // Evicted while hidden: filling the cache takes the surface away, so it is drawn in full again.
+        show()
+        repeat(6) { cache.prepare(listOf(CachedResource(ByteArray(60_000) { _ -> it.toByte() }))); glasses.apply(cache.drainCommands(3600)) }
+        assertTrue(creates(show(menu(6))))
+        cache.reset()
+        assertTrue(creates(show(menu(7))), "nothing survives a reconnect")
     }
     /** #42: stacked modal-sized layers overflow the cache, so the frame bakes the bottom ones instead of throwing. */
     @Test fun shellOverTheResourceBudgetBakesBottomLayersAndRecovers() {

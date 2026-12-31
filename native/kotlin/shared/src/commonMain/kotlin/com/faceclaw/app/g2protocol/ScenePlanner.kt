@@ -9,7 +9,8 @@ import kotlin.jvm.JvmOverloads
 class ScenePlanner(private val cache: ResourceCacheState) {
     /** [bakedLayers] and [bakedSelections] say what a frame over the resource budget baked into its pixels. */
     class Plan(val commands: List<ByteArray>, val nextFid: Int, val bakedLayers: Int = 0, val bakedSelections: Boolean = false)
-    private val owned = HashMap<String, CachedResource>()
+    // Every shell surface still on the glasses, shown or not; the last one shown comes last.
+    private val owned = LinkedHashMap<String, CachedResource>()
     private val pixels = HashMap<String, ByteArray>()
     private var previous: ByteArray? = null
     private var screenWidth = 0
@@ -55,9 +56,17 @@ class ScenePlanner(private val cache: ResourceCacheState) {
      */
     private fun planScene(screen: ByteArray, width: Int, height: Int, draws: Array<SurfaceCompositor.ScreenDraw>?, scene: ShellScene, firstId: Int, textures: Boolean, incremental: Boolean, multiRect: Boolean, maxRects: Int, baked: (() -> ByteArray)? = null): Plan? {
         val commands = ArrayList<ByteArray>()
-        val keys = scene.layers.map { "shell:${it.key}:${it.width}x${it.height}" }
+        fun size(layer: ShellScene.Layer) = ":${layer.width}x${layer.height}"
+        val keys = scene.layers.map { "shell:${it.key}${size(it)}" }
+        val spare = owned.keys.filterTo(ArrayList()) { it !in keys && cache.resourceId(owned.getValue(it)) >= 0 }
+        // Where each layer's surface comes from. A layer that is new, such as a menu opened again,
+        // takes over one of its size that is no longer shown: most of its pixels are there already.
+        val sources = scene.layers.mapIndexed { i, layer ->
+            if (keys[i] in owned) keys[i]
+            else spare.lastOrNull { it.endsWith(size(layer)) }?.also { spare.remove(it) } ?: keys[i]
+        }
         val surfaces = scene.layers.mapIndexed { i, layer ->
-            owned[keys[i]] ?: CachedResource(DrawProtocol.rawImage(layer.width, layer.height), keys[i])
+            owned[sources[i]] ?: CachedResource(DrawProtocol.rawImage(layer.width, layer.height), keys[i])
         }
         val selectedResources = scene.retainedResources
         cache.pin(surfaces + selectedResources)
@@ -70,7 +79,7 @@ class ScenePlanner(private val cache: ResourceCacheState) {
         commands.addAll(cache.drainCommands(3600))
         val rootCalls = scene.calls(width, height, ids, selectedIds)
         for ((i, layer) in scene.layers.withIndex()) {
-            val old = if (absent[i]) null else pixels[keys[i]]
+            val old = if (absent[i]) null else pixels[sources[i]]
             commands.addAll(DrawProtocol.messages(pixelCalls(old, layer.packed, layer.width, layer.height, ids[i])))
         }
         val base = if (incremental) previous else null
@@ -88,11 +97,40 @@ class ScenePlanner(private val cache: ResourceCacheState) {
         if (evicted) commands.add(0, DrawProtocol.root(DrawProtocol.SCREEN))
         if (root != rootId || evicted) commands.add(DrawProtocol.root(rootId))
         commands.add(byteArrayOf(DrawProtocol.PRESENT.toByte()))
-        owned.keys.retainAll(keys.toSet()); pixels.keys.retainAll(keys.toSet())
+        for (key in sources) { owned.remove(key); pixels.remove(key) }
         for ((i, key) in keys.withIndex()) { owned[key] = surfaces[i]; pixels[key] = scene.layers[i].packed }
+        owned.values.removeAll { cache.resourceId(it) < 0 }; pixels.keys.retainAll(owned.keys)
         root = rootId; previous = frame.copyOf()
         return Plan(commands, texture?.nextFid ?: firstId)
     }
+
+    /**
+     * The uploads [plan] would need to show this frame next, without drawing any of it: what is on
+     * the screen, and what the next [plan] starts from, stay as they are. Empty when the glasses
+     * already hold everything, before the first frame, and for a scene with shell content.
+     */
+    fun preload(screen: ByteArray, width: Int, height: Int, draws: Array<SurfaceCompositor.ScreenDraw>?, scene: ShellScene, maxRects: Int = 6): List<ByteArray> {
+        if (epoch != cache.generation || root < 0 || width != screenWidth || height != screenHeight) return emptyList()
+        if (scene.layers.isNotEmpty() || scene.selections.isNotEmpty()) return emptyList()
+        val rollback = cache.checkpoint()
+        try {
+            val commands = ArrayList<ByteArray>()
+            TexturePlanner.plan(previous, screen, width, height, draws, cache, 1, true, maxRects)
+                ?.let { commands.addAll(it.resourceCommands) }
+            cache.prepare(listOf(CachedResource(DrawProtocol.displayList(scene.calls(width, height, IntArray(0), IntArray(0))))))
+            commands.addAll(cache.drainCommands(3600))
+            // The current root is pinned, so it survives, but every eviction needs it detached.
+            if (commands.any { CfwFrameStreams.isEviction(it) }) {
+                commands.add(0, CfwFrameStreams.DETACH_ROOT)
+                commands.add(DrawProtocol.root(root))
+            }
+            return commands
+        } catch (t: Throwable) {
+            rollback()
+            throw t
+        }
+    }
+
     private fun pixelCalls(old: ByteArray?, next: ByteArray, width: Int, height: Int, target: Int?): List<ByteArray> {
         val stride = (width + 1) / 2
         if (old != null && old.contentEquals(next)) return emptyList()

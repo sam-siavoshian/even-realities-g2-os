@@ -11,6 +11,8 @@ import kotlin.test.assertTrue
 private const val RIGHT = "AA:00:00:00:00:01"
 private const val LEFT = "AA:00:00:00:00:02"
 private const val STOCK_VERSION = "2.3.0.24"
+/** FACECLAW_EVENT_WAKE in g2flash patches/settings_ext.c (private in BleProtocol): a deferred double tap. */
+private const val WAKE_EVENT_DOUBLE_TAP = 1
 
 /** The test platform with a clock the tests can jump forward (the real waits keep real time). */
 private class ClockPlatform(private val base: ProtocolPlatform) : ProtocolPlatform by base {
@@ -48,6 +50,8 @@ private class Write(
     val label: String?,
     val magic: Int,
     val message: ByteArray?,
+    /** Every CFW command in the stream, [message] first. */
+    val commands: List<ByteArray>,
 )
 
 /**
@@ -70,6 +74,8 @@ private class FakeLink(private val platform: ProtocolPlatform) : SessionLink {
      * arms ("" is stock firmware, which omits the field), or null for an ack without firmware info.
      */
     @Volatile var firmwareExtension: String? = null
+    /** Silent mode as a settings read gives it. */
+    @Volatile var silent: Int? = null
     /** The GlassesCaseInfo body case-info queries are answered with; null answers without one. */
     @Volatile var caseInfo: ByteArray? = null
     /** Settings READ acks report the glasses charging in their case (80%). */
@@ -84,6 +90,30 @@ private class FakeLink(private val platform: ProtocolPlatform) : SessionLink {
     class Release(val address: String, val characteristicUuid: String, val request: ByteArray, val cleanupsWritten: Int, val disconnects: Int)
 
     override fun keepsLinkAfterDisconnect(): Boolean = keepsLink
+
+    /** Behave like CoreBluetooth: a requested connection stays pending with the OS. */
+    @Volatile var holdsPending = false
+    private val requested = ArrayList<String>()
+    val requestedConnects: List<String>
+        get() = lock.withLock { requested.toList() }
+
+    override fun holdsPendingConnects(): Boolean = holdsPending
+
+    override fun requestConnect(address: String) {
+        lock.withLock { requested.add(address) }
+    }
+
+    /** The far end went away: the platform reports the arm's link down. */
+    fun drop(address: String) {
+        lock.withLock { connected.remove(address) }
+        core.onConnectionStateChange(address, false)
+    }
+
+    /** A pending connection found its arm. */
+    fun land(address: String) {
+        lock.withLock { connected.add(address) }
+        core.onConnectionStateChange(address, true)
+    }
 
     override fun releaseFromPeer(address: String, characteristicUuid: String, request: ByteArray, timeoutMs: Int): Boolean {
         lock.withLock {
@@ -127,11 +157,12 @@ private class FakeLink(private val platform: ProtocolPlatform) : SessionLink {
             val joined = frames.flatMap { frame -> frame.slice(8 until 8 + (frame[3].toInt() and 255)) }.toByteArray()
             joined.copyOf(maxOf(0, joined.size - 2))
         }
-        val write = Write(address, sid, frames, pb, inFlight?.kind, inFlight?.label, magic, inFlight?.message?.copyOf())
+        val write = Write(address, sid, frames, pb, inFlight?.kind, inFlight?.label, magic, inFlight?.message?.copyOf(), inFlight?.commands.orEmpty())
         lock.withLock { writesList.add(write) }
         if (inFlight != null && inFlight.kind !in muted) {
             if (sid == CfwTransport.SID) {
-                for (lens in 1..2) core.onNotification(address, BleProtocol.NOTIFY_CHAR_UUID, cfwAck(magic, lens, inFlight.message.size, inFlight.cfwChecksum))
+                for ((ordinal, command) in inFlight.commands.withIndex()) for (lens in 1..2)
+                    core.onNotification(address, BleProtocol.NOTIFY_CHAR_UUID, cfwAck(magic, lens, command.size, CfwTransport.crc(command), ordinal))
             } else {
                 core.onNotification(address, BleProtocol.NOTIFY_CHAR_UUID, ackFrame(sid, magic, inFlight.kind))
             }
@@ -149,7 +180,8 @@ private class FakeLink(private val platform: ProtocolPlatform) : SessionLink {
                     (if (extension == null) ByteArray(0) else
                         BleProtocol.encodeBytesField(5, STOCK_VERSION.encodeToByteArray()) +
                             BleProtocol.encodeBytesField(6, STOCK_VERSION.encodeToByteArray())) +
-                        (if (headsetCharging) BleProtocol.encodeVarintField(12, 80) + BleProtocol.encodeVarintField(13, 1) else ByteArray(0))) +
+                        (if (headsetCharging) BleProtocol.encodeVarintField(12, 80) + BleProtocol.encodeVarintField(13, 1) else ByteArray(0)) +
+                        (silent?.let { BleProtocol.encodeVarintField(12, 80) + BleProtocol.encodeVarintField(14, it) } ?: ByteArray(0))) +
                 (if (extension.isNullOrEmpty()) ByteArray(0) else BleProtocol.encodeBytesField(100, extension.encodeToByteArray()))
         else if (kind == "case-info")
             casePackage(magic, caseInfo)
@@ -189,7 +221,7 @@ private fun caseInfoBody(soc: Int, charge: Int = 0, lid: Int = 0, inCase: Int = 
         .filter { it.value != 0 }
         .fold(ByteArray(0)) { acc, field -> acc + BleProtocol.encodeVarintField(field.index + 1, field.value) }
 
-private fun cfwAck(streamId: Int, lens: Int, size: Int, checksum: Int): ByteArray {
+private fun cfwAck(streamId: Int, lens: Int, size: Int, checksum: Int, ordinal: Int = 0): ByteArray {
     val packet = ByteArray(19)
     packet[0] = 0xaa.toByte()
     packet[1] = 0x12
@@ -199,6 +231,7 @@ private fun cfwAck(streamId: Int, lens: Int, size: Int, checksum: Int): ByteArra
     packet[6] = CfwTransport.SID.toByte()
     packet[8] = 1
     packet[9] = streamId.toByte()
+    packet[10] = ordinal.toByte()
     packet[12] = lens.toByte()
     packet[13] = size.toByte()
     packet[14] = (size ushr 8).toByte()
@@ -345,12 +378,13 @@ class GlassesSessionCoreTest {
             fun outputs() = s.link.writes.filter { it.address == LEFT && it.kind == "brightness-output" }
             assertTrue(waitUntil(5000) { outputs().isNotEmpty() })
             val first = outputs().first().message!!
-            assertContentEquals(byteArrayOf(30, 1, 70, 1, 24, 1), first)
+            assertContentEquals(byteArrayOf(30, 1, 70, 1, 80, 0), first, "turning on is quick whatever the fade")
             val writes = s.link.writes.filter { it.address == LEFT }
             assertTrue(writes.indexOfFirst { it.kind == "als-control" } < writes.indexOfFirst { it.kind == "brightness-output" })
-            assertTrue(writes.indexOfFirst { it.kind == "brightness-output" } < writes.indexOfFirst { it.message?.firstOrNull() == 28.toByte() })
+            assertTrue(writes.indexOfFirst { it.kind == "brightness-output" } < writes.indexOfFirst { write -> write.commands.any { it.first() == CFW_MSG_PRESENT.toByte() } })
             s.core.setScreenBlanked(true)
             assertTrue(waitUntil(5000) { s.displayedMatchesDesired() && outputs().last().message!![3] == 0.toByte() })
+            assertContentEquals(byteArrayOf(30, 1, 70, 0, 24, 1), outputs().last().message!!)
             s.core.setScreenBlanked(false)
             assertTrue(waitUntil(5000) { s.displayedMatchesDesired() && outputs().last().message!![3] == 1.toByte() })
             // The ordered CFW window may replay accepted commands; those must
@@ -365,6 +399,56 @@ class GlassesSessionCoreTest {
             s.core.interruptibleSleep.interrupt()
             assertTrue(waitUntil(5000) { s.link.writes.count { it.address == LEFT && it.kind == "als-control" } >= 2 })
             assertTrue(s.link.writes.filter { it.kind == "als-control" }.all { it.message!![1] == 1.toByte() })
+        } finally { s.core.close() }
+    }
+
+    @Test fun aStandbySurfaceIsUploadedInTheDarkSoShowingItUploadsNothing() {
+        val s = Session()
+        s.core.configureCompositorScreen(640, 480)
+        s.core.configureSurface("s", 0, 0, 64, 32, 0, SurfaceCompositor.TRANSPARENCY_OPAQUE)
+        s.core.configureSurface("glance", 0, 0, 640, 480, 900, SurfaceCompositor.TRANSPARENCY_OPAQUE)
+        s.core.setSurfaceVisible("glance", false)
+        s.startAndAwaitLayout()
+        s.core.monitor.withLock { s.core.customFirmwareDetected = true }
+        try {
+            s.submitFrame(1, 0x70, 1)
+            assertTrue(waitUntil(5000) { s.displayedMatchesDesired() })
+            // A picture that doesn't compress to nothing, drawn at (100, 60).
+            val art = ByteArray(64 * 64) { (17 * (1 + (it * 7919 ushr 3) % 15)).toByte() }
+            val pixels = ByteArray(640 * 480)
+            for (y in 0 until 64) art.copyInto(pixels, (60 + y) * 640 + 100, y * 64, y * 64 + 64)
+            val id = ImageAtlas.ensure("standby-art", 64, 64, ArrayByteReader(art))
+            val draw = byteArrayOf(1, id.toByte(), (id ushr 8).toByte(), (id ushr 16).toByte(), (id ushr 24).toByte(), 100, 0, 60, 0)
+            s.core.submitSurfaceFrame(ArrayByteReader(pixels), "glance", 0, 0, 640, 480, "board", 0, 2, ArrayByteReader(draw))
+            s.core.setStandbySurface("glance")
+            sleepMs(200)
+            fun preloads() = s.link.writes.filter { it.address == LEFT && it.kind == "resources" }
+            fun isUpload(command: ByteArray) = command[0].toInt() == ResourceCacheState.UPLOAD_MODE
+            assertEquals(0, preloads().size, "nothing goes ahead of what is on a lit screen")
+
+            s.core.setScreenBlanked(true)
+            assertTrue(waitUntil(5000) { preloads().isNotEmpty() }, s.host.logs().takeLast(20).toString())
+            sleepMs(200)
+            val dark = preloads().flatMap { it.commands }
+            assertTrue(dark.any(::isUpload))
+            assertTrue(dark.all { it[0].toInt() == ResourceCacheState.UPLOAD_MODE }, "uploads only, so nothing can appear")
+            assertEquals(1, preloads().size, "once, not on every pass")
+
+            val before = s.link.writes.size
+            s.core.monitor.withLock { s.core.compositor.setBlanked(true) }
+            s.core.setSurfaceVisible("glance", true)
+            s.core.setScreenBlanked(false)
+            assertTrue(waitUntil(5000) { s.displayedMatchesDesired() })
+            val shown = s.link.writes.drop(before).filter { it.kind == "image" }.flatMap { it.commands }
+            assertTrue(shown.any { it[0].toInt() == CFW_MSG_PRESENT })
+            assertFalse(shown.any(::isUpload), "the glasses already hold the picture")
+
+            // Dark again with nothing new: nothing to send. New content is sent once.
+            s.core.setSurfaceVisible("glance", false)
+            s.core.setScreenBlanked(true)
+            assertTrue(waitUntil(5000) { s.displayedMatchesDesired() })
+            sleepMs(300)
+            assertEquals(1, preloads().size)
         } finally { s.core.close() }
     }
 
@@ -430,7 +514,7 @@ class GlassesSessionCoreTest {
         s.core.interruptibleSleep.interrupt()
         assertTrue(waitUntil(3_000) { s.link.writes.count { it.kind == "heartbeat" } == 2 }, s.host.logs().takeLast(10).toString())
         val leaseWritesBefore = s.link.writes.count { it.sid == BleProtocol.SID_UI_SETTING && it.pb.containsSequence(byteArrayOf(70, 67, 1, BleProtocol.FACECLAW_FB_OP_ACQUIRE.toByte())) }
-        s.platform.offsetMs += GlassesSessionCore.FACECLAW_WAKE_LEASE_RENEW_MS + 100L
+        s.platform.offsetMs += GlassesSessionCore.FACECLAW_LEASE_RENEW_MS + 100L
         s.core.interruptibleSleep.interrupt()
         assertTrue(waitUntil(3_000) {
             s.link.writes.count { it.sid == BleProtocol.SID_UI_SETTING && it.pb.containsSequence(byteArrayOf(70, 67, 1, BleProtocol.FACECLAW_FB_OP_ACQUIRE.toByte())) } == leaseWritesBefore + 2
@@ -691,6 +775,31 @@ class GlassesSessionCoreTest {
         } finally {
             s.core.close()
         }
+    }
+
+    @Test
+    fun faceclawFirmwareKeepsTheSessionAliveWithPrivateNoOps() {
+        val s = Session()
+        s.core.setRequiredFirmwareRevision(40)
+        s.link.firmwareExtension = "Faceclaw/40"
+        s.startAndAwaitLayout()
+        try {
+            fun keepalives() = s.link.writes.filter { it.kind == "keepalive" }
+            // Entering EvenHub was a private message, and its ACK reset the stock keepalive:
+            // no heartbeat follows the layout.
+            sleepMs(300)
+            assertEquals(0, keepalives().size)
+            s.platform.offsetMs += ConnectionOptions.HEARTBEAT_READY_MS + 100L
+            s.core.interruptibleSleep.interrupt()
+            assertTrue(waitUntil(3_000) { keepalives().size == 1 }, s.host.logs().takeLast(10).toString())
+            val keepalive = keepalives().single()
+            assertEquals(CfwTransport.SID, keepalive.sid)
+            assertContentEquals(byteArrayOf(CFW_MSG_DIAGNOSTICS.toByte(), CFW_DIAGNOSTICS_NOOP.toByte()), keepalive.message)
+            assertTrue(waitUntil(3_000) { s.host.hasLog("Got ACK for keepalive") })
+            sleepMs(300)
+            assertEquals(1, keepalives().size, "its ACK restarts the clock")
+            assertEquals(0, s.link.writes.count { it.kind == "heartbeat" }, "the stock heartbeat is never sent")
+        } finally { s.core.close() }
     }
 
     @Test
@@ -989,5 +1098,341 @@ class GlassesSessionCoreTest {
         } finally {
             s.core.close()
         }
+    }
+
+    // ----- keeping Even's own screens away ---------------------------------------------------
+
+    /** A settings push from the right arm: G2SettingPackage{commandId=3, magic=0, [field]=[body]}. */
+    private fun settingsPush(s: Session, field: Int, body: ByteArray) {
+        val pb = BleProtocol.encodeVarintField(1, 3) + BleProtocol.encodeVarintField(2, 0) + BleProtocol.encodeBytesField(field, body)
+        s.core.onNotification(RIGHT, BleProtocol.NOTIFY_CHAR_UUID, BleProtocol.framePb(pb, BleProtocol.SID_UI_SETTING, BleProtocol.FLAG_NOTIFY, 9)[0])
+    }
+
+    private fun idleEvent(s: Session, code: Int, value: Int) =
+        settingsPush(s, BleProtocol.FACECLAW_WAKE_EVENT_FIELD, byteArrayOf(70, 67, 1, code.toByte(), (value and 0xff).toByte(), (value ushr 8).toByte()))
+
+    private fun wakeControls(s: Session, op: Int, nonce: Int = 0): List<Write> {
+        val body = byteArrayOf(70, 67, 1, op.toByte(), (nonce and 0xff).toByte(), (nonce ushr 8).toByte())
+        return s.link.writes.filter { it.sid == BleProtocol.SID_UI_SETTING && it.pb.containsSequence(body) }
+    }
+
+    private fun pageEntries(s: Session) = s.link.writes.count { it.kind == "enter-evenhub" }
+
+    /** A session on the custom firmware with a frame up, past the page's settling time. */
+    private fun sessionWithPage(): Session {
+        val s = Session()
+        s.link.firmwareExtension = "Faceclaw/41"
+        s.core.setFaceclawWakeLeaseEnabled(true)
+        s.startAndAwaitLayout()
+        s.core.configureCompositorScreen(64, 32)
+        s.core.configureSurface("s", 0, 0, 64, 32, 0, SurfaceCompositor.TRANSPARENCY_OPAQUE)
+        s.submitFrame(7, 0x40, 1)
+        assertTrue(waitUntil(5_000) { s.displayedMatchesDesired() }, s.host.logs().takeLast(10).toString())
+        s.platform.offsetMs += GlassesSessionCore.PAGE_ENTER_SETTLE_MS + 100L
+        return s
+    }
+
+    @Test
+    fun aWakeLeaseAskedForBeforeStartIsTakenOnBothArmsBeforeThePage() {
+        val s = sessionWithPage()
+        try {
+            val acquires = wakeControls(s, BleProtocol.FACECLAW_WAKE_OP_ACQUIRE)
+            assertEquals(listOf(RIGHT, LEFT), acquires.map { it.address })
+            val writes = s.link.writes
+            assertTrue(writes.indexOf(acquires[1]) < writes.indexOfFirst { it.kind == "enter-evenhub" })
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun aDeferredWakeWithThePageLostReopensItAndAnswersReadyByItself() {
+        val s = sessionWithPage()
+        try {
+            assertEquals(1, pageEntries(s))
+            val nonce = 0x0203
+            idleEvent(s, WAKE_EVENT_DOUBLE_TAP, nonce)
+            assertTrue(s.listener.events.contains("display-wake:${BleProtocol.EVENT_DOUBLE_CLICK}"), s.listener.events.toString())
+            assertTrue(waitUntil(5_000) { wakeControls(s, BleProtocol.FACECLAW_WAKE_OP_READY, nonce).size == 2 }, s.host.logs().takeLast(20).toString())
+            assertEquals(2, pageEntries(s))
+            val writes = s.link.writes
+            val claim = writes.indexOf(wakeControls(s, BleProtocol.FACECLAW_WAKE_OP_CLAIM, nonce)[0])
+            val entry = writes.indexOfLast { it.kind == "enter-evenhub" }
+            val frame = writes.indexOfLast { it.kind == "image" }
+            val ready = writes.indexOf(wakeControls(s, BleProtocol.FACECLAW_WAKE_OP_READY, nonce)[0])
+            assertTrue(claim < entry && entry < frame && frame < ready, "claim=$claim entry=$entry frame=$frame ready=$ready")
+            assertTrue(s.displayedMatchesDesired())
+            // Answered once: the next pass must not send it again.
+            sleepMs(300)
+            assertEquals(2, wakeControls(s, BleProtocol.FACECLAW_WAKE_OP_READY, nonce).size)
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun aWakeWhileThePageIsStillComingUpIsClaimedWithoutOpeningItTwice() {
+        val s = Session()
+        s.link.firmwareExtension = "Faceclaw/41"
+        s.link.muted.add("enter-evenhub")
+        s.core.setFaceclawWakeLeaseEnabled(true)
+        try {
+            assertTrue(s.core.start())
+            assertTrue(waitUntil(5_000) { pageEntries(s) == 1 })
+            idleEvent(s, BleProtocol.FACECLAW_WAKE_EVENT_HEAD_UP, 5)
+            assertTrue(waitUntil(3_000) { wakeControls(s, BleProtocol.FACECLAW_WAKE_OP_CLAIM, 5).size == 2 }, s.host.logs().takeLast(10).toString())
+            assertTrue(s.listener.events.contains("display-wake:${BleProtocol.EVENT_HEAD_UP}"))
+            assertEquals(1, pageEntries(s))
+            assertEquals(0, wakeControls(s, BleProtocol.FACECLAW_WAKE_OP_READY, 5).size, "no READY before there is a frame")
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun anIdleGestureWithThePageLostReopensItButNotRightAfterItOpened() {
+        val s = sessionWithPage()
+        try {
+            idleEvent(s, BleProtocol.FACECLAW_GESTURE_EVENT_TAP, 0)
+            assertTrue(s.listener.events.contains("sys-event:${BleProtocol.EVENT_CLICK}"), s.listener.events.toString())
+            assertTrue(waitUntil(5_000) { pageEntries(s) == 2 && s.layoutCreated() && s.displayedMatchesDesired() }, s.host.logs().takeLast(20).toString())
+            // The glasses acknowledge before the page is up, so a tap now says nothing about it.
+            idleEvent(s, BleProtocol.FACECLAW_GESTURE_EVENT_TAP, 0)
+            assertEquals(2, s.listener.events.count { it == "sys-event:${BleProtocol.EVENT_CLICK}" })
+            assertTrue(s.layoutCreated())
+            sleepMs(300)
+            assertEquals(2, pageEntries(s))
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun tapThenLongPressWithThePageLostReachesTheAppAndReopensThePage() {
+        val s = sessionWithPage()
+        try {
+            idleEvent(s, BleProtocol.FACECLAW_GESTURE_EVENT_TAP_LONG, 0)
+            assertTrue(s.listener.events.contains("sys-event:${BleProtocol.EVENT_SHORT_THEN_LONG_PRESS}"), s.listener.events.toString())
+            assertTrue(waitUntil(5_000) { pageEntries(s) == 2 && s.layoutCreated() && s.displayedMatchesDesired() }, s.host.logs().takeLast(20).toString())
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun leavingSilentModeOpensThePageAgain() {
+        val s = sessionWithPage()
+        try {
+            settingsPush(s, 5, BleProtocol.encodeVarintField(2, 0))
+            sleepMs(300)
+            assertEquals(1, pageEntries(s), "silent mode was not on")
+            settingsPush(s, 5, BleProtocol.encodeVarintField(2, 1))
+            sleepMs(300)
+            assertEquals(1, pageEntries(s), "silent mode refuses launches")
+            settingsPush(s, 5, BleProtocol.encodeVarintField(2, 0))
+            assertTrue(waitUntil(5_000) { pageEntries(s) == 2 && s.displayedMatchesDesired() }, s.host.logs().takeLast(20).toString())
+        } finally {
+            s.core.close()
+        }
+    }
+
+    /** The stock firmware turns the panel to its own level after silent mode, some time after our page is back, without a word. */
+    @Test
+    fun leavingSilentModeMakesTheGlassesWriteTheirBrightnessAgain() {
+        val s = sessionWithPage()
+        try {
+            fun levels() = s.link.writes.filter { it.address == LEFT && it.kind == "brightness-output" }.map { it.message!![2].toInt() }
+            fun logs() = s.host.logs().takeLast(20).toString()
+            fun step() {
+                s.platform.offsetMs += SILENT_MODE_SETTLE_STEP_MS
+                s.core.interruptibleSleep.interrupt()
+            }
+            s.core.configureBrightness(false, 70, 2, 100, "0:0,1000:100", 280)
+            assertTrue(waitUntil(5_000) { levels().lastOrNull() == 70 }, logs())
+            silentPush(s, 1)
+            silentPush(s, 1)
+            assertTrue(waitUntil(3_000) { s.core.silentMode == 1 }, logs())
+            silentPush(s, 0)
+            assertTrue(waitUntil(5_000) { s.core.silentMode == 0 && pageEntries(s) == 2 && s.displayedMatchesDesired() }, logs())
+            // The firmware ignores a level it already has, so every step has to change it.
+            val before = levels().size
+            val after = listOf(69, 70, 69, 70)
+            for (sent in 1..after.size) {
+                s.core.monitor.withLock { s.core.silentModeEndedAtMs = s.core.now() - sent * SILENT_MODE_SETTLE_STEP_MS }
+                s.core.interruptibleSleep.interrupt()
+                assertTrue(waitUntil(3_000) { levels().drop(before).distinctRuns() == after.take(sent) }, "step $sent sent ${levels().drop(before)}")
+            }
+            step()
+            sleepMs(300)
+            assertEquals(after.last(), levels().last(), "then left alone")
+        } finally {
+            s.core.close()
+        }
+    }
+
+    /** Without repeats of the one before. */
+    private fun List<Int>.distinctRuns() = filterIndexed { i, level -> i == 0 || this[i - 1] != level }
+
+    private fun silentPush(s: Session, silent: Int) = settingsPush(s, 5, BleProtocol.encodeVarintField(2, silent))
+
+    private fun readSettings(s: Session) {
+        val reads = s.link.writes.count { it.kind == "battery" }
+        s.core.monitor.withLock {
+            s.core.lastBatteryRefreshAtMs = 0L
+            s.core.lastConnectionOrInputAtMs = 0L // reads wait for a pause in the input
+        }
+        s.core.interruptibleSleep.interrupt()
+        assertTrue(waitUntil(3_000) { s.link.writes.count { it.kind == "battery" } > reads })
+        sleepMs(200)
+    }
+
+    @Test
+    fun silentModeCommandCarriesTheSwitch() {
+        for ((silent, switch) in listOf(true to 1, false to 0)) {
+            val body = BleProtocol.readFieldBytes(BleProtocol.buildSetSilentMode(7, silent), 3)!!
+            assertEquals(switch, BleProtocol.readVarintFieldValue(BleProtocol.readFieldBytes(body, 6)!!, 1, -1))
+        }
+        val s = sessionWithPage()
+        try {
+            s.core.setSilentMode(false)
+            assertTrue(waitUntil(3_000) { s.link.writes.any { it.kind == "silent-mode-control" && it.sid == BleProtocol.SID_UI_SETTING } })
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun silentModeCommandWaitsForNoSession() {
+        val s = Session()
+        try {
+            s.core.setSilentMode(false)
+            assertTrue(s.host.logs().any { it.contains("skip silent mode") })
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun aSettingsReadWhileTheGlassesEnterSilentModeDoesNotEndIt() {
+        val s = sessionWithPage()
+        try {
+            s.link.silent = 0
+            silentPush(s, 1)
+            readSettings(s)
+            assertEquals(1, s.core.silentMode, "their page about it is still up")
+            // They are in it now: from here on a read says what is so.
+            silentPush(s, 1)
+            readSettings(s)
+            assertEquals(0, s.core.silentMode)
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun aReadEndsSilentModeWhenItsEndWasNotReported() {
+        val s = sessionWithPage()
+        try {
+            silentPush(s, 1)
+            silentPush(s, 1)
+            s.link.silent = 0
+            s.core.setSilentMode(false)
+            sleepMs(300)
+            assertEquals(1, s.core.silentMode, "they get the time to say so themselves")
+            s.platform.offsetMs += GlassesSessionCore.SILENT_LEAVE_MS + 100L
+            s.core.setSilentMode(false)
+            assertTrue(waitUntil(5_000) { s.core.silentMode == 0 && pageEntries(s) == 2 }, s.host.logs().takeLast(20).toString())
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun leasesAreRenewedLessOftenWhileThePageIsSuspended() {
+        val s = sessionWithPage()
+        try {
+            fun acquires() = wakeControls(s, BleProtocol.FACECLAW_WAKE_OP_ACQUIRE).size
+            s.platform.offsetMs += GlassesSessionCore.FACECLAW_LEASE_RENEW_MS + 100L
+            s.core.interruptibleSleep.interrupt()
+            assertTrue(waitUntil(3_000) { acquires() == 4 }, "renewed on both arms")
+            assertTrue(s.core.suspendEvenHubSession())
+            s.platform.offsetMs += GlassesSessionCore.FACECLAW_LEASE_RENEW_MS + 100L
+            s.core.interruptibleSleep.interrupt()
+            sleepMs(300)
+            assertEquals(4, acquires())
+            s.platform.offsetMs += GlassesSessionCore.FACECLAW_LEASE_RENEW_SUSPENDED_MS - GlassesSessionCore.FACECLAW_LEASE_RENEW_MS
+            s.core.interruptibleSleep.interrupt()
+            assertTrue(waitUntil(3_000) { acquires() == 6 }, "renewed on both arms while suspended")
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun aDroppedArmStaysDialedAndLandingStartsTheNextSessionAtOnce() {
+        val s = Session()
+        s.link.holdsPending = true
+        s.link.firmwareExtension = "Faceclaw/41"
+        s.core.setFaceclawWakeLeaseEnabled(true)
+        try {
+            s.startAndAwaitLayout()
+            s.platform.offsetMs += ConnectionOptions.STABLE_SESSION_MS + 1_000L
+            s.link.unreachable = LEFT
+            s.link.drop(LEFT)
+            assertEquals(setOf(RIGHT, LEFT), s.link.requestedConnects.toSet())
+            // The attempt fails while the arm is away; the pending connections are asked for again.
+            s.platform.offsetMs += ConnectionOptions.RECONNECT_BACKOFF_MS[0].toLong()
+            assertTrue(waitUntil(5_000) { s.host.hasLog("Transport failure: left arm not found") }, s.host.logs().takeLast(10).toString())
+            assertEquals(4, s.link.requestedConnects.size)
+            assertTrue(s.core.monitor.withLock { s.core.reconnectAfterMs } > s.platform.elapsedRealtimeMs() + 1_000)
+            s.link.unreachable = null
+            s.link.land(LEFT)
+            assertTrue(s.core.monitor.withLock { s.core.reconnectAfterMs } > s.platform.elapsedRealtimeMs() + 1_000, "one arm is not enough")
+            s.link.land(RIGHT)
+            assertTrue(waitUntil(5_000) { s.layoutCreated() }, s.host.logs().takeLast(10).toString())
+            assertEquals(4, wakeControls(s, BleProtocol.FACECLAW_WAKE_OP_ACQUIRE).size, "the new session took the wake lease on its own")
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun aFailureConnectedGlassesWouldRepeatKeepsItsBackoff() {
+        val s = Session()
+        s.link.holdsPending = true
+        s.link.firmwareExtension = "Faceclaw/41"
+        try {
+            s.startAndAwaitLayout()
+            val connects = s.link.connects
+            s.core.handleTransportFailure("test drop")
+            assertEquals(listOf(RIGHT, LEFT), s.link.requestedConnects)
+            s.link.land(RIGHT)
+            s.link.land(LEFT)
+            sleepMs(400)
+            assertEquals(connects, s.link.connects)
+        } finally {
+            s.core.close()
+        }
+    }
+
+    @Test
+    fun nothingIsLeftDialedWhenTheSessionIsOver() {
+        val halted = Session()
+        halted.link.holdsPending = true
+        halted.core.setRequiredFirmwareRevision(36)
+        halted.link.firmwareExtension = ""
+        try {
+            assertTrue(halted.core.start())
+            assertTrue(waitUntil(5_000) { halted.listener.phases.contains("incompatible-firmware") })
+            assertEquals(emptyList(), halted.link.requestedConnects)
+        } finally {
+            halted.core.close()
+        }
+        val ended = Session()
+        ended.link.holdsPending = true
+        ended.link.firmwareExtension = "Faceclaw/41"
+        ended.startAndAwaitLayout()
+        ended.core.disconnect()
+        assertEquals(emptyList(), ended.link.requestedConnects)
     }
 }

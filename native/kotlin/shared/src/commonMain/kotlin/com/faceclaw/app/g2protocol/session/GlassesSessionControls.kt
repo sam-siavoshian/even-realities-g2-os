@@ -1,5 +1,6 @@
 package com.faceclaw.app
 
+import com.faceclaw.app.APP_NAME
 import com.faceclaw.app.GlassesSessionCore.Companion.DASHBOARD_TILE
 import com.faceclaw.app.GlassesSessionCore.Companion.FACECLAW_WAKE_CONTROL_WAIT_MS
 import com.faceclaw.app.GlassesSessionCore.Companion.TAG
@@ -85,7 +86,7 @@ internal fun GlassesSessionCore.enqueueBenchmarkMessageLocked() {
     val payload = ByteArray(benchmarkMessageSize)
     kotlin.random.Random.nextBytes(payload)
     payload[0] = CFW_MSG_DIAGNOSTICS.toByte()             // CFW diagnostic-control mode...
-    payload[1] = 0x7f.toByte()   // ...with an unused sub-op: acked, no effect
+    payload[1] = CFW_DIAGNOSTICS_NOOP.toByte()   // ...with an unused sub-op: acked, no effect
     // A G1's arms are two links and every frame goes down both, so the run alternates between them.
     val leftArm = if (isG1) benchmarkMessageCounter++ % 2 == 0 else connectionOptions.sendImagesToLeft
     val message = messageBuilder.imagePayload(
@@ -400,7 +401,7 @@ internal fun GlassesSessionCore.handleIncompatibleFirmware() {
     if (!userDisconnectRequested) {
         setStateDisplay(
             "incompatible-firmware",
-            "The glasses firmware is not compatible with this version of Faceclaw."
+            "The glasses firmware is not compatible with this version of $APP_NAME."
                 + " Install the custom firmware, then connect."
         )
     }
@@ -432,9 +433,14 @@ internal fun GlassesSessionCore.haltReconnectLocked(reason: String) {
 
 /**
  * Tear the session down and schedule a reconnect. [displayStatus], when given, replaces the
- * generic "Reconnecting after <reason>" status line.
+ * generic "Reconnecting after <reason>" status line. [waitForArms] marks a failure to reach the
+ * glasses: the next attempt then starts early if a pending connection finds both arms.
  */
-internal fun GlassesSessionCore.handleTransportFailure(reason: String?, displayStatus: String? = null) {
+internal fun GlassesSessionCore.handleTransportFailure(
+    reason: String?,
+    displayStatus: String? = null,
+    waitForArms: Boolean = false,
+) {
     logError("Transport failure: $reason")
     ConnectionCounters.increment("g2.failure." + ConnectionCounters.slug(reason ?: "unknown"))
     val retryDelayMs: Long
@@ -457,6 +463,7 @@ internal fun GlassesSessionCore.handleTransportFailure(reason: String?, displayS
         retryDelayMs = scheduleReconnectLocked(sessionWasReady)
         link.disconnect(rightAddress)
         link.disconnect(leftAddress)
+        keepArmsDialedLocked(cutBackoff = waitForArms)
     }
     logLine("reconnect attempt in " + retryDelayMs + "ms")
     if (!userDisconnectRequested) {
@@ -503,7 +510,22 @@ internal fun GlassesSessionCore.scheduleReconnectLocked(sessionWasReady: Boolean
     return delayMs
 }
 
+/**
+ * Between attempts, leave both arms' connections pending with the OS where it can hold them
+ * ([SessionLink.holdsPendingConnects]), so glasses that come back while iOS has the app suspended
+ * wake it. [cutBackoff] also starts the next attempt as soon as both have landed; not for a
+ * failure that connected glasses would only repeat.
+ */
+internal fun GlassesSessionCore.keepArmsDialedLocked(cutBackoff: Boolean) {
+    if (!isG2 || !running || userDisconnectRequested || !link.holdsPendingConnects()) return
+    reconnectOnceArmsUp = cutBackoff
+    link.requestConnect(rightAddress)
+    link.requestConnect(leftAddress)
+}
+
 internal fun GlassesSessionCore.resetSessionStateLocked() {
+    reconnectOnceArmsUp = false
+    pageEnteredAtMs = 0
     ringBattery = -1
     ringCharging = -1
     headUpSwitch = -1
@@ -624,8 +646,11 @@ internal fun GlassesSessionCore.emitRingEvent(event: G2Event, frameId: Int) {
         frameTimings.finishFrame(frameId, "discarded: no listener attached")
         return
     }
-    val containerNameSnapshot = event.containerName
+    val arrivedAtMs = inputArrivedAtMs
     host.postToMain {
+        // The name carries when the input arrived and when it got here, in this clock; split in
+        // app/native/faceclaw-communicator.ios.ts, which tells late input by it.
+        val containerNameSnapshot = "${event.containerName}|$arrivedAtMs|${now()}"
         frameTimings.log(frameId, "dispatching input event on main thread")
         try {
             current.onRingEvent(event.kind, containerNameSnapshot, event.eventType, event.eventSource, event.systemExitReasonCode, frameId,
@@ -834,7 +859,7 @@ internal fun GlassesSessionCore.maybeEmitEvenAppConflictLocked(reason: String?) 
     }
     lastEvenAppConflictAtMs = now
     ConnectionCounters.increment("g2.even-app-conflict")
-    emitEvenAppConflict("The Even Realities app still appears to be running. It can hold the glasses BLE link and cause Faceclaw write failures. Open its app settings and force stop it, then reconnect Faceclaw.")
+    emitEvenAppConflict("The Even Realities app still appears to be running. It can hold the glasses BLE link and cause $APP_NAME write failures. Open its app settings and force stop it, then reconnect Faceclaw.")
 }
 
 internal fun GlassesSessionCore.emitEvenAppConflict(message: String?) {

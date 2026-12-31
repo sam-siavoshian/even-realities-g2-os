@@ -40,23 +40,24 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
 
         private val NO_DRAWS: Array<ScreenDraw> = emptyArray<ScreenDraw>()
 
+        private val NO_BYTES = ByteArray(0)
+
         private fun dimValue(value: Int, dim: Int): Int {
             return maxOf(1, (((value * dim) + 128) shr 8))
         }
 
         /**
-         * The rest of [reader] as a heap-array reader. Parsing reads field by field, and through a
-         * platform buffer (Android's direct ByteBuffer) each byte was its own native peek; one bulk
-         * copy first is far cheaper.
+         * The rest of [reader] as a heap array. Parsing reads field by field, and through a platform
+         * buffer (Android's direct ByteBuffer) each byte was its own native peek; one bulk copy first
+         * is far cheaper, and can be compared with the last one.
          */
-        private fun heapReader(reader: ByteReader): ByteReader =
-            if (reader is ArrayByteReader) reader else ArrayByteReader(ByteArray(reader.remaining()).also { reader.get(it) })
+        private fun heapBytes(reader: ByteReader): ByteArray = ByteArray(reader.remaining()).also { reader.get(it) }
 
-        private fun parseDraws(draws: ByteReader?): Array<ScreenDraw> {
-            if (((draws == null) || (draws.remaining() < 1))) {
+        private fun parseDraws(draws: ByteArray): Array<ScreenDraw> {
+            if (draws.isEmpty()) {
                 return NO_DRAWS
             }
-            val cursor: ByteReader = heapReader(draws)
+            val cursor: ByteReader = ArrayByteReader(draws)
             var out: MutableList<ScreenDraw> = ArrayList()
             while ((cursor.remaining() >= 1)) {
                 var kind: Int = (cursor.get() and 0xff)
@@ -261,11 +262,16 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
     }
 
     private var shellScene: ShellScene? = null
+    /** What [shellScene] was decoded from: the shell often repaints to the very same scene. */
+    private var shellSceneBytes: ByteArray? = null
     fun setShellScene(reader: ByteReader) {
-        val scene = ShellScene.decode(heapReader(reader))
+        val bytes = heapBytes(reader)
+        if (lock.withLock { bytes.contentEquals(shellSceneBytes) }) return
+        val scene = ShellScene.decode(ArrayByteReader(bytes))
         lock.withLock {
             shellScene = scene
-            changedSinceComposite = true
+            shellSceneBytes = bytes
+            changedLocked()
         }
     }
 
@@ -295,6 +301,9 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
 
         /** Surface-local deferred draws of the retained content (already baked into pixels). */
         @JvmField var draws: Array<ScreenDraw> = NO_DRAWS
+
+        /** The records [draws] was parsed from. */
+        @JvmField var drawBytes: ByteArray = NO_BYTES
 
         /**
          * [draws]' retained selections in screen coordinates, as built for [placedFor] at
@@ -369,6 +378,14 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
      */
     private var changedSinceComposite: Boolean = false
 
+    /** The screen as composited since the last change, without a preview; null once something changes. */
+    private var current: Composite? = null
+
+    private fun changedLocked() {
+        changedSinceComposite = true
+        current = null
+    }
+
     /** Set the output frame size. Must be called before any surface work. */
     fun configureScreen(width: Int, height: Int): Unit {
         if (((width <= 0) || (height <= 0))) {
@@ -377,6 +394,7 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
         lock.withLock {
             this.screenWidth = width
             this.screenHeight = height
+            changedLocked()
         }
     }
 
@@ -417,6 +435,7 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
                 surface.pixels = ByteArray((width * height))
                 surface.fingerprint = ""
                 surface.draws = NO_DRAWS
+                surface.drawBytes = NO_BYTES
             }
             surface.x = x
             surface.y = y
@@ -424,14 +443,14 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
             surface.height = height
             surface.zOrder = zOrder
             surface.transparency = transparency
-            changedSinceComposite = true
+            changedLocked()
         }
     }
 
     fun removeSurface(id: String): Unit {
         lock.withLock {
             surfaces.remove(id)
-            changedSinceComposite = true
+            changedLocked()
         }
     }
 
@@ -461,7 +480,7 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
         lock.withLock {
             underlayDimBelowZOrder = belowZOrder
             underlayDim = maxOf(0, minOf(256, factor256))
-            changedSinceComposite = true
+            changedLocked()
         }
     }
 
@@ -482,6 +501,7 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
             if ((surface == null)) {
                 throw IllegalArgumentException(("unknown surface " + id))
             }
+            if (surface.visible != visible) current = null
             surface.visible = visible
             changedSinceComposite = true
         }
@@ -497,7 +517,7 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
         lock.withLock {
             val surface = surfaces.get(id) ?: throw IllegalArgumentException(("unknown surface " + id))
             surface.depth = depth
-            changedSinceComposite = true
+            changedLocked()
         }
     }
 
@@ -519,6 +539,7 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
      */
     fun setBlanked(blanked: Boolean): Unit {
         lock.withLock {
+            if (this.blanked != blanked) current = null
             this.blanked = blanked
             changedSinceComposite = true
         }
@@ -627,7 +648,8 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
         glyphs: ByteReader?,
         composeAfter: Boolean,
     ): Composite? {
-        var parsed: Array<ScreenDraw> = parseDraws(glyphs)
+        val drawBytes = if (glyphs == null) NO_BYTES else heapBytes(glyphs)
+        var parsed: Array<ScreenDraw> = parseDraws(drawBytes)
         lock.withLock {
             requireScreenConfiguredLocked()
             var surface: Surface? = surfaces.get(surfaceId)
@@ -653,7 +675,14 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
                         expectedBytes)
                 )
             }
-            if (rectX == 0 && rectWidth == surface.width) {
+            if (rectWidth == surface.width && rectHeight == surface.height && surface.fingerprint.isNotEmpty() &&
+                drawBytes.contentEquals(surface.drawBytes)) {
+                // Some submitters (worker windows) can't tell that a repaint came out the same, and
+                // give it a new fingerprint. Keeping the old one makes the frame a duplicate.
+                val incoming = heapBytes(pixels)
+                if (incoming.contentEquals(surface.pixels)) return if (composeAfter) compositeLocked() else null
+                surface.pixels = incoming
+            } else if (rectX == 0 && rectWidth == surface.width) {
                 // Full-width rect (every current submitter): one bulk read. Per-row reads from a
                 // direct ByteBuffer each cross into native code, which showed up in profiles.
                 pixels.get(surface.pixels, rectY * surface.width, expectedBytes)
@@ -667,7 +696,8 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
             }
             surface.fingerprint = (if ((contentFingerprint == null)) "" else contentFingerprint)
             surface.draws = parsed
-            if (!composeAfter) changedSinceComposite = true
+            surface.drawBytes = drawBytes
+            changedLocked()
             return if (composeAfter) compositeLocked() else null
         }
     }
@@ -698,6 +728,28 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
         }
     }
 
+    /**
+     * What unblanking with [surfaceId] showing would composite, or null while the screen is on or
+     * the surface has no content yet. Changes nothing: the screen stays blanked and the surface as
+     * visible as it was, and no sequence number is consumed.
+     */
+    fun standbyComposite(surfaceId: String): Composite? {
+        lock.withLock {
+            val surface = surfaces[surfaceId]
+            if (!blanked || surface == null || surface.fingerprint.isEmpty()) return null
+            val visible = surface.visible
+            blanked = false
+            surface.visible = true
+            try {
+                // Not compositeLocked: that would hand out, or keep, the blanked screen as current.
+                return composeLocked()
+            } finally {
+                blanked = true
+                surface.visible = visible
+            }
+        }
+    }
+
     private fun buildGrayLocked(): ByteArray {
         var gray: ByteArray = ByteArray((screenWidth * screenHeight))
         if (blanked) {
@@ -715,17 +767,29 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
 
     private fun compositeLocked(includePreview: Boolean = includePreviewInFrames): Composite {
         changedSinceComposite = false
-        var gray: ByteArray = ByteArray((screenWidth * screenHeight))
-        if (blanked) {
+        val screen = current ?: composeLocked().also { current = it }
+        val scene = screen.shellScene
+        val animated = includePreview && !blanked && (shellScene != null || scene.selections.isNotEmpty())
+        if (!animated && (includePreview || blanked)) {
             animatedPreview?.player?.stop()
             animatedPreview = null
             previewKey = null
+        }
+        val preview = if (animated) previewScene(scene, screen.screenGray, screen.fingerprint) else screen.screenGray
+        return Composite(preview, screenWidth, screenHeight, screen.fingerprint, nextCompositeSeq++, screen.draws)
+            .also { it.screenGray = screen.screenGray; it.shellScene = scene }
+    }
+
+    /** Blend the retained state into a new [current] (its seq is unused: every hand-out takes its own). */
+    private fun composeLocked(): Composite {
+        var gray: ByteArray = ByteArray((screenWidth * screenHeight))
+        if (blanked) {
             return Composite(
                 gray,
                 screenWidth,
                 screenHeight,
                 ((("blanked:" + screenWidth) + "x") + screenHeight),
-                nextCompositeSeq++,
+                0,
                 NO_DRAWS,
             )
         }
@@ -796,18 +860,7 @@ class SurfaceCompositor @JvmOverloads constructor(private val includePreviewInFr
             else ShellScene(sceneLayers, sceneSelections, screenDepth)
         lastScene = scene
         val sceneKey = fingerprint.append("|shell:").append(scene.fingerprint).toString()
-        val preview = if (includePreview && (shellScene != null || selections.isNotEmpty())) {
-            previewScene(scene, gray, sceneKey)
-        } else {
-            if (includePreview) {
-                animatedPreview?.player?.stop()
-                animatedPreview = null
-                previewKey = null
-            }
-            gray
-        }
-        return Composite(preview, screenWidth, screenHeight, sceneKey,
-            nextCompositeSeq++, draws.toTypedArray()).also { it.screenGray = gray; it.shellScene = scene }
+        return Composite(gray, screenWidth, screenHeight, sceneKey, 0, draws.toTypedArray()).also { it.shellScene = scene }
     }
 
     private fun placedSelectionsLocked(surface: Surface): List<RetainedDrawing> {

@@ -11,6 +11,8 @@ class BrightnessPolicy {
         private set
     var fadeMs = 280
         private set
+    /** Turning on is kept short whatever the fade: the wearer is waiting for the picture. */
+    val wakeFadeMs: Int get() = minOf(fadeMs, WAKE_FADE_MAX_MS)
     var target = 40
         private set
     private var manual = 50
@@ -81,6 +83,7 @@ class BrightnessPolicy {
 
     companion object {
         private const val AUTO_CHANGE_THRESHOLD = 5
+        const val WAKE_FADE_MAX_MS = 80
         const val DEFAULT_CURVE = "0:0,0.2:7,1.5:33,5:100"
         /** Lux:percent-of-configured-range knots; interpolate in log(1+lux). */
         fun parseCurve(text: String): List<Pair<Double, Double>> {

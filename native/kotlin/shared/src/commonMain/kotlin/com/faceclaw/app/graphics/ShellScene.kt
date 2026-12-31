@@ -14,6 +14,7 @@ class ShellScene(val layers: List<Layer>, val selections: List<RetainedDrawing> 
         }
     }
     val allSelections = selections + layers.flatMap { it.selections }
+    private val animations: Set<String> by lazy { allSelections.filter { it.animated }.mapTo(HashSet()) { it.fingerprint } }
     val retainedResources = allSelections.flatMap { it.resources }
     init { require(retainedResources.size + layers.size < 511 && screenDepth in -128..127) }
     val fingerprint: String = layers.joinToString(";") { it.fingerprint } + selections.joinToString { it.fingerprint } + "|depth:$screenDepth"
@@ -47,8 +48,7 @@ class ShellScene(val layers: List<Layer>, val selections: List<RetainedDrawing> 
         val screen = BmpUtil.pack4bppFromGray8(screenGray, width, height)
         val output = ByteArray(screen.size)
         DisplayListRenderer(rendererResources(width, height), rightLens = rightLens).render(511, DisplayListRenderer.Target(screen, width, height), DisplayListRenderer.Target(output, width, height))
-        val target = DisplayListRenderer.Target(output, width, height)
-        return ByteArray(width * height) { (target.get(it % width, it / width) * 16).toByte() }
+        return DisplayListRenderer.Target(output, width, height).toGray8()
     }
 
     /**
@@ -79,6 +79,17 @@ class ShellScene(val layers: List<Layer>, val selections: List<RetainedDrawing> 
         return output
     }
 
+    /**
+     * Whether glasses showing this scene over [screen] come to show [next] by themselves, because
+     * all that [next] changes is to replace animations with the picture they end on.
+     */
+    fun settlesInto(next: ShellScene, screen: ByteArray, width: Int, height: Int): Boolean =
+        animations.isNotEmpty() && animations.containsAll(next.animations) &&
+            layers.size == next.layers.size && layers.zip(next.layers).all { (a, b) -> a.packed.contentEquals(b.packed) } &&
+            listOf(false, true).all { rightLens ->
+                composed(screen, width, height, rightLens).contentEquals(next.composed(screen, width, height, rightLens))
+            }
+
     /** Layer surfaces, then retained resources, by index, and the root list at 511. */
     private fun rendererResources(width: Int, height: Int): HashMap<Int, ByteArray> {
         val resources = HashMap<Int, ByteArray>()
@@ -102,7 +113,7 @@ class ShellScene(val layers: List<Layer>, val selections: List<RetainedDrawing> 
         val player = DisplayListPlayer(DisplayListRenderer(rendererResources(width, height)),
             DisplayListRenderer.Target(screen, width, height), target,
             clock = { drawAnimationTimeMs() }, schedule = schedule,
-            displayed = { preview.pixels = ByteArray(width * height) { (target.get(it % width, it / width) * 16).toByte() } })
+            displayed = { preview.pixels = target.toGray8() })
         preview = AnimatedPreview(player, screenGray)
         player.present(511)
         return preview

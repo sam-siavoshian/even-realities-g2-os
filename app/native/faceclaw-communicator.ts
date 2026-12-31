@@ -63,7 +63,7 @@ export type SurfaceOptions = {
   transparency: "opaque" | "color-key";
 };
 
-export type RawInputEvent = { ringInput?: RingInput } & (
+export type RawInputEvent = { ringInput?: RingInput; /** When the phone's radio had it, epoch ms (iOS). */ arrivedAtMs?: number } & (
   | {
       kind: "list-click";
       containerName: string;
@@ -522,6 +522,11 @@ export class FaceclawCommunicatorBridge {
 
   async enableWearDetectionAndRequestState(): Promise<void> {
     await this.enqueueJavaCall(() => this.communicator.enableWearDetectionAndRequestState());
+  }
+
+  /** Ask the glasses to enter or leave their own silent mode; onSilentMode tells when they have. */
+  async setSilentMode(silent: boolean): Promise<void> {
+    await this.enqueueJavaCall(() => this.communicator.setSilentMode(Boolean(silent)));
   }
 
   /** Whether the transport prelude has finished (each arm reports "connected" before it). */

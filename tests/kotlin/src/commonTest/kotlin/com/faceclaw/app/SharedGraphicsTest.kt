@@ -138,6 +138,47 @@ class SharedGraphicsTest {
     }
 
     @Test
+    fun repaintsThatChangeNothingReuseTheComposite() {
+        val c = SurfaceCompositor()
+        c.configureScreen(3, 2)
+        c.configureSurface("app", 0, 0, 3, 2, 0, 0)
+        val pixels = ByteArray(6) { 200.toByte() }; val glyph = byteArrayOf(0, 1, 0, 65, 0, 0, 0, 1, 0, 0, 0, 90)
+        fun submit(fingerprint: String, gray: ByteArray = pixels, draws: ByteArray? = glyph) =
+            c.applyAndComposite("app", ArrayByteReader(gray), 0, 0, 3, 2, fingerprint, draws?.let(::ArrayByteReader))
+        val first = submit("a")
+        // A worker window numbers its frames: the same picture is still the same frame.
+        val again = submit("b")
+        assertEquals(first.fingerprint, again.fingerprint)
+        assertSame(first.screenGray, again.screenGray)
+        assertTrue(again.seq > first.seq, "each hand-out is newer than the last")
+        assertSame(first.screenGray, c.composite().screenGray)
+        assertSame(first.screenGray, c.previewComposite()!!.screenGray)
+        // Other draws under the same pixels, or other pixels, are a new frame.
+        val moved = submit("c", draws = glyph.copyOf().also { it[7] = 2 })
+        assertTrue(moved.fingerprint != first.fingerprint); assertEquals(2, moved.draws!!.single().x)
+        val changed = submit("d", gray = ByteArray(6) { 50 })
+        assertTrue(changed.fingerprint != moved.fingerprint)
+        assertContentEquals(ByteArray(6) { 50 }, changed.screenGray)
+        assertContentEquals(pixels, first.screenGray, "a frame handed out earlier keeps its pixels")
+        // An empty shell scene, then the same bytes again.
+        val empty = byteArrayOf(0, 0, 0, 0)
+        c.setShellScene(ArrayByteReader(empty)); val scene = c.composite()
+        c.setShellScene(ArrayByteReader(empty.copyOf()))
+        assertSame(scene.screenGray, c.composite().screenGray)
+        c.setShellScene(ArrayByteReader(byteArrayOf(0, 0, 4, 0)))
+        assertNotSame(scene.screenGray, c.composite().screenGray)
+        // Hiding and blanking still take effect, and come back.
+        c.setSurfaceVisible("app", false); assertContentEquals(ByteArray(6), c.composite().screenGray)
+        c.setSurfaceVisible("app", true); assertContentEquals(ByteArray(6) { 50 }, c.composite().screenGray)
+        c.setBlanked(true); assertContentEquals(ByteArray(6), c.composite().screenGray)
+        c.setBlanked(false); assertContentEquals(ByteArray(6) { 50 }, c.composite().screenGray)
+        // A resize drops the content, so the same frame is new again.
+        c.configureSurface("app", 0, 0, 3, 2, 0, 0); c.configureSurface("app", 0, 0, 2, 2, 0, 0); c.configureSurface("app", 0, 0, 3, 2, 0, 0)
+        assertContentEquals(ByteArray(6), c.composite().screenGray)
+        assertContentEquals(pixels, submit("a").screenGray)
+    }
+
+    @Test
     fun pngChunksAndPixels() {
         val png = SharedScreenshots.encode4BitGrayPng(byteArrayOf(0, 16, -1, 32, 48, 64), 3, 2)
         assertContentEquals(hex("89504e470d0a1a0a"), png.copyOf(8))

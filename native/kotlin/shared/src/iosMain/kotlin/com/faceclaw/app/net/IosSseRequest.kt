@@ -1,5 +1,6 @@
 package com.faceclaw.app
 
+import com.faceclaw.app.APP_NAME
 import kotlin.concurrent.Volatile
 
 import platform.Foundation.NSRecursiveLock
@@ -93,7 +94,7 @@ class IosSseRequest internal constructor(
         try {
             if (cancelled || stream.isFinished || backgroundTask != UIBackgroundTaskInvalid) return
             backgroundTask = UIApplication.sharedApplication.beginBackgroundTaskWithName("Assistant response") {
-                stream.onFailure("iOS background time expired. Open Faceclaw and retry.")
+                stream.onFailure("iOS background time expired. Open $APP_NAME and retry.")
                 drain()
                 endBackgroundTask()
             }

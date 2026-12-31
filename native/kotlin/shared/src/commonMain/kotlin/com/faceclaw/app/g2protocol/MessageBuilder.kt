@@ -101,8 +101,10 @@ class MessageBuilder {
         label: String,
         tileIndex: Int,
         leftArm: Boolean,
+        followingCommands: List<ByteArray> = emptyList(),
     ): OutboundMessage {
-        if (((payload == null) || (payload.size > CfwTransport.MAX_MESSAGE))) {
+        if (payload == null || payload.size > CfwTransport.MAX_MESSAGE ||
+            followingCommands.any { it.size > CfwTransport.MAX_MESSAGE }) {
             throw IllegalArgumentException("CFW message exceeds uint16 length")
         }
         var streamId: Int = magicPool.allocate()
@@ -116,6 +118,7 @@ class MessageBuilder {
             CfwMessageWindow.ACK_STALL_MS,
             tileIndex,
             leftArm,
+            followingCommands,
         )
     }
 
@@ -182,6 +185,21 @@ class MessageBuilder {
             BleProtocol.FLAG_REQUEST,
             magic,
             BleProtocol.buildSetWearDetection(magic, enabled),
+            ACK_TIMEOUT_MS,
+            -1,
+            false,
+        )
+    }
+
+    fun setSilentMode(silent: Boolean): OutboundMessage {
+        val magic = magicPool.allocate()
+        return OutboundMessage(
+            "silent-mode-control",
+            "silent mode " + (if (silent) "on" else "off"),
+            BleProtocol.SID_UI_SETTING,
+            BleProtocol.FLAG_REQUEST,
+            magic,
+            BleProtocol.buildSetSilentMode(magic, silent),
             ACK_TIMEOUT_MS,
             -1,
             false,

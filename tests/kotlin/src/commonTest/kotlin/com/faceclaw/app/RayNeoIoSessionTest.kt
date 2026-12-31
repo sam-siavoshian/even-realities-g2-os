@@ -375,8 +375,8 @@ class RayNeoIoSessionTest {
             s.submitFrame(0x7f, 1)
             assertTrue(awaitTrue(5_000) { s.displayedMatchesDesired() }, "frame never displayed:\n" + s.tail())
 
-            // visible at 70%, fading over the configured 280 ms, ahead of the frame it fades in
-            val wake = byteArrayOf(30, 1, 70, 1, 0x18, 0x01)
+            // visible at 70%, fading in over the wake cap, ahead of the frame it fades in
+            val wake = byteArrayOf(30, 1, 70, 1, BrightnessPolicy.WAKE_FADE_MAX_MS.toByte(), 0)
             assertTrue(awaitTrue(3_000) { ofType(CFW_MSG_BRIGHTNESS).isNotEmpty() }, s.tail())
             assertTrue(ofType(CFW_MSG_BRIGHTNESS).first().contentEquals(wake))
             val order = s.glasses.messages.map { it[0].toInt() and 255 }

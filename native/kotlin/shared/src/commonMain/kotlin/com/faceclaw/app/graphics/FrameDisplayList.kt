@@ -4,6 +4,8 @@ package com.faceclaw.app
 interface RetainedDrawing {
     val resources: List<CachedResource>
     val fingerprint: String
+    /** Whether it draws differently as time passes after PRESENT. */
+    val animated: Boolean get() = false
     fun translated(dx: Int, dy: Int): RetainedDrawing
     fun calls(ids: IntArray, nowMs: Long): List<ByteArray>
 }
@@ -28,6 +30,7 @@ class FrameDisplayList private constructor(
     internal val startedAt: Long, private val identity: String,
 ) : RetainedDrawing {
     override val fingerprint: String get() = "$x,$y,$depth,$identity"
+    override val animated: Boolean get() = commands.any { c -> listOf(c.x, c.y, c.dx, c.dy).any { it is DrawValue.Expression } }
     override fun translated(dx: Int, dy: Int) = FrameDisplayList(x + dx, y + dy, depth, resources, commands, startedAt, identity)
 
     /** Image/text [values] are resource, x offset, y offset, options; the offsets add to [x]/[y]. */

@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm'), ts = require('typescript');
+const version = require('../.test-build/app/version.js');
 
 function load(file, modules = {}, globals = {}) {
   const context = { exports: {}, require: name => {
@@ -29,6 +30,7 @@ function fixture({ remembered = {}, systemConnected = [], applicationState = ACT
     startScan() { this.scans++; }, stopScan() { this.stops++; },
     systemConnectedArms: () => ({ count: systemConnected.length, objectAtIndex: i => ({ identifier: systemConnected[i] }) }) };
   const { IosBluetooth } = load('app/native/ios-bluetooth.ts', {
+    '../version': version,
     '@nativescript/core': { ApplicationSettings: {
       getString: (key, fallback) => settings.get(key) ?? fallback, setString: (key, value) => settings.set(key, value),
       remove: key => settings.delete(key), getAllKeys: () => [...settings.keys()] } },

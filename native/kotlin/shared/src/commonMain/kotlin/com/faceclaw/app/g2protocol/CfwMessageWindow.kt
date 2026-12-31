@@ -22,12 +22,27 @@ class CfwMessageWindow private constructor() {
         fun ackDeadline(sentAtMs: Long, lastArmWriteAtMs: Long, lastArmAckAtMs: Long): Long =
             maxOf(lastArmWriteAtMs + DATA_STALL_MS, maxOf(sentAtMs, lastArmAckAtMs) + ACK_STALL_MS)
 
-        /** ID reuse must not invalidate an earlier command still eligible for replay. */
+        /**
+         * ID reuse must not invalidate an earlier command still eligible for replay, so an
+         * eviction waits for those that name a resource, but not for the ones that name none.
+         */
         @JvmStatic
         fun canSend(messages: Iterable<OutboundMessage>, candidate: OutboundMessage): Boolean =
             candidate.sid != CfwTransport.SID ||
-                candidate.message.firstOrNull()?.toInt() != ResourceCacheState.EVICT_MODE ||
-                messages.none { it.sid == CfwTransport.SID }
+                candidate.commands.none { CfwFrameStreams.isEviction(it) } ||
+                messages.all { it.sid != CfwTransport.SID || it.commands.all(::replaysSafelyAfterEviction) }
+
+        /** Whether [command] names no resource ID, so running it again after an eviction is harmless. */
+        internal fun replaysSafelyAfterEviction(command: ByteArray): Boolean {
+            if (command.isEmpty()) return false
+            return when (command[0].toInt() and CFW_MSG_TYPE_MASK) {
+                CFW_MSG_SET_ROOT_DISPLAY_LIST -> command.contentEquals(CfwFrameStreams.DETACH_ROOT)
+                CFW_MSG_PRESENT, CFW_MSG_BRIGHTNESS, CFW_MSG_AMBIENT_LIGHT, CFW_MSG_DIAGNOSTICS,
+                CFW_MSG_ENTER_EVENHUB, CFW_MSG_COMPASS, CFW_MSG_RING_BATTERY, CFW_MSG_BUZZER -> true
+                // Uploads, evictions, surfaces, draws, anything unknown.
+                else -> false
+            }
+        }
 
         @JvmStatic
         fun acknowledgedHead(messages: Iterable<OutboundMessage>): OutboundMessage? {

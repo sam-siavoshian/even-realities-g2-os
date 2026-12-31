@@ -30,6 +30,14 @@ class BrightnessPolicyTest {
         p.resetSamples(); p.sample(report(10000), 3000); assertEquals(90, p.target)
     }
 
+    @Test fun turningOnNeverTakesLongerThanTheCapAndKeepsShorterFades() {
+        val p = BrightnessPolicy()
+        for ((fade, wake) in listOf(0 to 0, 60 to 60, 280 to 80, 1500 to 80)) {
+            p.configure(true, 50, 10, 90, BrightnessPolicy.DEFAULT_CURVE, fade)
+            assertEquals(fade to wake, p.fadeMs to p.wakeFadeMs)
+        }
+    }
+
     @Test fun onlySuccessfulPassivePollsDriveAuto() {
         val p = BrightnessPolicy()
         val initial = p.target

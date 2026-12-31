@@ -11,11 +11,11 @@ internal fun GlassesSessionCore.enqueueBrightnessLocked(frameVisible: Boolean? =
     }
     if (!customFirmwareDetected || !sessionReady || !fixedLayoutCreated || shutdownRequested) return
     val visible = frameVisible ?: brightnessSentVisible ?: return
-    val target = brightnessPolicy.target
+    val target = silentModeSettleLevelLocked(brightnessPolicy.target)
     if (brightnessSentLevel == target && brightnessSentVisible == visible) return
     if (frameVisible == null && hasPendingImageLocked()) return
     if (frameVisible == null && hasPendingOrInflightKindLocked("brightness-output")) return
-    val duration = if (brightnessSentVisible != visible) brightnessPolicy.fadeMs
+    val duration = if (brightnessSentVisible != visible) (if (visible) brightnessPolicy.wakeFadeMs else brightnessPolicy.fadeMs)
         else if (brightnessPolicy.automatic) 1200 else 120
     val payload = byteArrayOf(CFW_MSG_BRIGHTNESS.toByte(), 1, target.toByte(),
         (if (visible) 1 else 0).toByte(), duration.toByte(), (duration shr 8).toByte())
@@ -38,6 +38,20 @@ internal fun GlassesSessionCore.enqueueBrightnessLocked(frameVisible: Boolean? =
     if (isIo) io.lastBrightnessAtMs = now()
 }
 
+/**
+ * On leaving silent mode the stock firmware sets the panel to its own brightness, some time after
+ * our page is back, and doesn't report it. The patches (brightness_service in g2flash
+ * patches/brightness.c) write the panel only when the level they last wrote changes, so sending
+ * the same level again does nothing. Step to the next level and back a few times instead: each
+ * step is a write, and one level is too small a difference to see.
+ */
+private fun GlassesSessionCore.silentModeSettleLevelLocked(target: Int): Int {
+    if (!isG2 || silentModeEndedAtMs == 0L) return target
+    val step = (now() - silentModeEndedAtMs) / SILENT_MODE_SETTLE_STEP_MS
+    if (step >= SILENT_MODE_SETTLE_STEPS || step % 2 == 0L) return target
+    return if (target > G2_SLEEP_LEVEL) target - 1 else target + 1
+}
+
 internal fun GlassesSessionCore.maintainBrightnessLocked(now: Long) {
     if (!customFirmwareDetected || !sessionReady || !fixedLayoutCreated || shutdownRequested) return
     // Passive polling owns stock ALS even in manual mode. Slower manual polling
@@ -54,3 +68,10 @@ internal fun GlassesSessionCore.maintainBrightnessLocked(now: Long) {
     }
     enqueueBrightnessLocked()
 }
+
+/** The G2's sleep endpoint, from g2flash/patches/brightness.c. */
+private const val G2_SLEEP_LEVEL = 2
+
+/** How long each brightness level is held after silent mode, and for how many steps; an even count ends on the wanted level. */
+internal const val SILENT_MODE_SETTLE_STEP_MS = 2_500L
+internal const val SILENT_MODE_SETTLE_STEPS = 4

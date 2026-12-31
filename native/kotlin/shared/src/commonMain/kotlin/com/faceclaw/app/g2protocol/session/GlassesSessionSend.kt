@@ -3,7 +3,8 @@ package com.faceclaw.app
 import com.faceclaw.app.GlassesSessionCore.Companion.DASHBOARD_TILE
 import com.faceclaw.app.GlassesSessionCore.Companion.COMPASS_MIN_CHANGE_DEGREES
 import com.faceclaw.app.GlassesSessionCore.Companion.COMPASS_REPORT_INTERVAL_MS
-import com.faceclaw.app.GlassesSessionCore.Companion.FACECLAW_WAKE_LEASE_RENEW_MS
+import com.faceclaw.app.GlassesSessionCore.Companion.FACECLAW_LEASE_RENEW_MS
+import com.faceclaw.app.GlassesSessionCore.Companion.FACECLAW_LEASE_RENEW_SUSPENDED_MS
 import com.faceclaw.app.GlassesSessionCore.Companion.safeMessage
 import com.faceclaw.app.GlassesSessionCore.Companion.timestamp
 
@@ -76,8 +77,9 @@ internal fun GlassesSessionCore.driveSession(): Long {
                 clearPendingMessagesLocked("after CFW cleanup")
                 return 250
             }
+            val leaseRenewMs = if (shutdownRequested) FACECLAW_LEASE_RENEW_SUSPENDED_MS else FACECLAW_LEASE_RENEW_MS
             if (sessionReady && isG2
-                    && now - lastFaceclawFramebufferLeaseQueuedAtMs >= FACECLAW_WAKE_LEASE_RENEW_MS
+                    && now - lastFaceclawFramebufferLeaseQueuedAtMs >= leaseRenewMs
                     && !hasPendingOrInflightKindLocked("framebuffer-lease-control")) {
                 enqueueFaceclawFramebufferControlLocked(
                     BleProtocol.FACECLAW_FB_OP_ACQUIRE,
@@ -86,13 +88,24 @@ internal fun GlassesSessionCore.driveSession(): Long {
             }
             if (faceclawWakeLeaseEnabled
                     && sessionReady && isG2
-                    && now - lastFaceclawWakeLeaseQueuedAtMs >= FACECLAW_WAKE_LEASE_RENEW_MS
+                    && now - lastFaceclawWakeLeaseQueuedAtMs >= leaseRenewMs
                     && !hasPendingOrInflightKindLocked("wake-lease-control")) {
                 enqueueFaceclawWakeControlLocked(
                     BleProtocol.FACECLAW_WAKE_OP_ACQUIRE,
                     0,
                     false
                 )
+            }
+            if (faceclawWakeAutoReady && faceclawWakePendingNonce >= 0
+                    && !shutdownRequested && fixedLayoutCreated && desiredFrameDisplayedLocked()) {
+                // The page a deferred wake found missing is back with our frame on it.
+                enqueueFaceclawWakeControlLocked(
+                    BleProtocol.FACECLAW_WAKE_OP_READY,
+                    faceclawWakePendingNonce,
+                    true
+                )
+                faceclawWakePendingNonce = -1
+                faceclawWakeAutoReady = false
             }
             if (!inFlightMessages.isEmpty()) {
                 refreshCfwAckDeadlinesLocked()
@@ -244,6 +257,7 @@ internal fun GlassesSessionCore.driveSession(): Long {
                 } else if (messageToPrewrite == null && !shutdownRequested && !benchmarkActive
                         && fixedLayoutCreated
                         && windowHasRoom && !hasPendingImageLocked()
+                        && framesInFlightHaveRoomLocked()
                         && now >= imageRetryAfterMs
                         && desiredFingerprintSnapshot() != lastEnqueuedFingerprint) {
                     // Enqueue the next frame's delta against lastEnqueuedPacked
@@ -251,6 +265,9 @@ internal fun GlassesSessionCore.driveSession(): Long {
                     // image still awaiting its ack.
                     logLine("Enqueued image update")
                     enqueueDesiredImageLocked()
+                    return 0
+                } else if (messageToPrewrite == null && standbyPreloadDueLocked()) {
+                    enqueueStandbyPreloadLocked()
                     return 0
                 } else if (messageToPrewrite == null && shouldPollBatteryLocked(now)) {
                     logLine("Writing battery query")
@@ -343,6 +360,10 @@ internal enum class HeartbeatStep {
 
 internal fun GlassesSessionCore.heartbeatStepLocked(imageWaiting: Boolean): HeartbeatStep {
     if (!isG2) return HeartbeatStep.NONE
+    if (customFirmwareDetected) {
+        maintainCfwKeepaliveLocked(imageWaiting)
+        return HeartbeatStep.NONE
+    }
     val now = now()
     val heartbeatEligible = !shutdownRequested && fixedLayoutCreated
     val heartbeatPending = heartbeatEligible && hasPendingOrInflightKindLocked("heartbeat")
@@ -370,6 +391,28 @@ internal fun GlassesSessionCore.heartbeatStepLocked(imageWaiting: Boolean): Hear
 
     return HeartbeatStep.NONE
 }
+
+/**
+ * On Faceclaw firmware every private message resets the stock EvenHub keepalive on both lenses,
+ * and its ACK counts as a heartbeat ACK (resolveAckLocked). So rather than the stock heartbeat,
+ * whose ACK takes ~170 ms and which holds back all other traffic while it is out, a session with
+ * no private traffic for HEARTBEAT_READY_MS queues a no-op private message. It goes through the
+ * ordinary window, behind anything already queued, and its ACK deadline doubles as the liveness
+ * check. A frame waiting to go out would reset the keepalive itself, so the no-op waits for it,
+ * up to HEARTBEAT_URGENT_MS.
+ */
+internal fun GlassesSessionCore.maintainCfwKeepaliveLocked(imageWaiting: Boolean) {
+    if (shutdownRequested || !fixedLayoutCreated || hasPendingOrInflightKindLocked(CFW_KEEPALIVE_KIND)) return
+    val elapsedMs = now() - lastHeartbeatAckedAtMs
+    if (elapsedMs < ConnectionOptions.HEARTBEAT_READY_MS) return
+    if (imageWaiting && elapsedMs < ConnectionOptions.HEARTBEAT_URGENT_MS) return
+    pendingMessages.addLast(messageBuilder.customMessage(CFW_KEEPALIVE_KIND,
+        byteArrayOf(CFW_MSG_DIAGNOSTICS.toByte(), CFW_DIAGNOSTICS_NOOP.toByte()), CFW_KEEPALIVE_KIND, -1,
+        connectionOptions.sendImagesToLeft))
+    logLine("queue keepalive")
+}
+
+private const val CFW_KEEPALIVE_KIND = "keepalive"
 
 internal fun GlassesSessionCore.createHeartbeatMessage(): OutboundMessage {
     val message = messageBuilder.heartbeat()
@@ -444,7 +487,7 @@ internal fun GlassesSessionCore.writeMessage(message: OutboundMessage): Boolean 
     } else if (message.sid == CfwTransport.SID) {
         if (message.cfwRetries > 0) cfwTransports[if (message.isLeftArmMessage) 0 else 1].reset()
         frames = cfwTransports[if (message.isLeftArmMessage) 0 else 1].encode(
-                message.message, message.magic, CfwTransport.BOTH,
+                message.commands, message.magic, CfwTransport.BOTH,
                 link.negotiatedMtu(writeAddress))
     } else {
         frames = BleProtocol.framePb(
@@ -581,6 +624,8 @@ internal fun GlassesSessionCore.removePreparedMessageLocked(message: OutboundMes
         if (iterator.next() === message) {
             iterator.remove()
             magicPool.release(message.sid, message.magic, message.label, "write failed")
+            // No longer in any queue, so the clear that follows would not finish its frame.
+            discardImageUpdateStatsLocked(message.imageUpdateId, "write failed")
             return true
         }
     }
@@ -612,6 +657,9 @@ internal fun GlassesSessionCore.resolveAckLocked(sid: Int, magic: Int, pb: ByteA
 
 internal fun GlassesSessionCore.resolveAckLocked(message: OutboundMessage, pb: ByteArray?) {
     logLine("Got ACK for " + message.label + "(sid=" + message.sid + ", id=" + message.magic + ")")
+    // Every private message resets the stock EvenHub keepalive on each lens that runs it (g2flash
+    // zlib_glue.c image_worker_locked), so its ACK serves as a heartbeat ACK.
+    if (message.sid == CfwTransport.SID && customFirmwareDetected) lastHeartbeatAckedAtMs = now()
     inFlightMessages.remove(message)
     message.ackPayload = pb?.copyOf() ?: ByteArray(0)
     magicPool.release(message.sid, message.magic, message.label, "ack")
@@ -715,6 +763,25 @@ internal fun GlassesSessionCore.enqueueCreateLayoutLocked() {
     logLine("queue create layout")
 }
 
+/** Whether the glasses acknowledged the frame that is wanted now. */
+internal fun GlassesSessionCore.desiredFrameDisplayedLocked(): Boolean =
+    desiredTilesLock.locked { desiredFingerprint.isNotEmpty() && desiredFingerprint == displayedFingerprint }
+
+/**
+ * The glasses showed that no EvenHub page is up although this session believes one is: forget it,
+ * so the send loop opens it again. Needs the custom firmware's open request, which is harmless
+ * when the page is there after all; stock firmware never answers a second create.
+ */
+internal fun GlassesSessionCore.notePageGoneLocked(why: String) {
+    if (shutdownRequested || chargingMode || !fixedLayoutCreated || !customFirmwareDetected) return
+    if (now() - pageEnteredAtMs < GlassesSessionCore.PAGE_ENTER_SETTLE_MS) return
+    logLine("EvenHub page is gone ($why); opening it again")
+    ConnectionCounters.increment("g2.page-gone")
+    fixedLayoutCreated = false
+    displayedFingerprint = ""
+    clearAllMessagesPreservingWakeLeaseLocked("page gone: $why")
+}
+
 /**
  * The custom-firmware replacement for the stock create layout (CFW mode 31).
  * A reconnect can find the page from the previous session still up, and stock
@@ -728,6 +795,7 @@ private fun GlassesSessionCore.enqueueEnterEvenHubLocked() {
     val message = messageBuilder.enterEvenHub(connectionOptions.sendImagesToLeft)
     message.onAck = MessageCallback {
         fixedLayoutCreated = true
+        pageEnteredAtMs = now()
         displayedFingerprint = ""
     }
     pendingMessages.addLast(message)
@@ -867,6 +935,17 @@ internal fun GlassesSessionCore.enqueueDesiredImageLocked() {
     }
     if (customFirmwareDetected && packedFrame.size > 0) {
         val rendered = try {
+            if (lastEnqueuedFingerprint.isNotEmpty() && width == lastEnqueuedWidth && height == lastEnqueuedHeight
+                    && packedFrame.contentEquals(lastEnqueuedPacked)
+                    && lastEnqueuedScene.settlesInto(scene, packedFrame, width, height)) {
+                // The glasses finish the animation they already have. Sending the still picture
+                // would change nothing, and the next input could have to wait for its ACK.
+                desiredTilesLock.locked {
+                    if (desiredFingerprint == fingerprint) desiredFingerprint = lastEnqueuedFingerprint
+                }
+                finishFrame(frameId, "discarded: the last frame's animation ends on this picture")
+                return
+            }
             scenePlanner.plan(packedFrame, width, height, draws, scene, nextImageFrameId,
                 connectionOptions.TEXTURE_CACHE_FRAMES, connectionOptions.INCREMENTAL_FRAMES,
                 connectionOptions.MULTI_RECT_FRAMES, ConnectionOptions.MULTI_RECT_MAX_RECTS)
@@ -886,11 +965,17 @@ internal fun GlassesSessionCore.enqueueDesiredImageLocked() {
             logLine("$baked fingerprint=$fingerprint")
         }
         nextImageFrameId = rendered.nextFid
+        lastEnqueuedScene = scene
         val commands = rendered.commands
-        for (i in 0 until commands.size - 1) enqueueResourceCommandLocked(commands[i])
         val plan = BleImageOptimizer.TileImagePlan(
             0, DASHBOARD_TILE, packedFrame, width, height, nextMapSessionId(), commands[commands.size - 1])
-        finishEnqueueDesiredImageLocked(plan, fingerprint, paintMs, frameId)
+        if (isG2) {
+            finishEnqueueDesiredImageLocked(plan, fingerprint, paintMs, frameId, CfwFrameStreams.split(commands))
+        } else {
+            // The iO's own packet envelope carries one command per message.
+            for (i in 0 until commands.size - 1) enqueueResourceCommandLocked(commands[i])
+            finishEnqueueDesiredImageLocked(plan, fingerprint, paintMs, frameId)
+        }
         return
     }
 
@@ -945,26 +1030,66 @@ internal fun GlassesSessionCore.enqueueDesiredImageLocked() {
     finishEnqueueDesiredImageLocked(plan, fingerprint, paintMs, frameId)
 }
 
-/** Queue complete private commands, advance the delta base, and retain frame/ACK bookkeeping. */
+/** Whether the screen is dark, the link idle, and the standby surface not yet known to be on the glasses. */
+internal fun GlassesSessionCore.standbyPreloadDueLocked(): Boolean =
+    standbySurfaceId != null && (standbyDue || standbyGeneration != resourceCache.generation) &&
+        isG2 && customFirmwareDetected && sessionReady && fixedLayoutCreated && !shutdownRequested && !benchmarkActive &&
+        connectionOptions.TEXTURE_CACHE_FRAMES && connectionOptions.INCREMENTAL_FRAMES &&
+        brightnessSentVisible == false && lastEnqueuedFingerprint.startsWith("blanked:") &&
+        pendingMessages.isEmpty() && inFlightMessages.isEmpty()
+
+/** Upload what the standby surface needs (see setStandbySurface). Draws nothing. */
+internal fun GlassesSessionCore.enqueueStandbyPreloadLocked() {
+    standbyDue = false
+    standbyGeneration = resourceCache.generation
+    val composite = standbySurfaceId?.let { compositor.standbyComposite(it) } ?: return
+    val commands = try {
+        scenePlanner.preload(BmpUtil.pack4bppFromGray8(composite.screenGray, composite.width, composite.height),
+            composite.width, composite.height, composite.draws, composite.shellScene, ConnectionOptions.MULTI_RECT_MAX_RECTS)
+    } catch (e: Exception) {
+        // Showing the surface plans the same frame, and reports it.
+        logLine("standby preload plan failed: " + safeMessage(e))
+        return
+    }
+    if (commands.isEmpty()) return
+    for (stream in CfwFrameStreams.split(commands)) {
+        val message = messageBuilder.customMessage("resources", stream.first(),
+            "standby preload " + stream.sumOf { it.size } + "B", -1, connectionOptions.sendImagesToLeft, stream.drop(1))
+        message.onTimeout = MessageCallback {
+            resourceCache.reset()
+            logLine("standby preload ack timeout; resource cache state reset")
+        }
+        pendingMessages.addLast(message)
+        logLine("queue " + message.label)
+    }
+}
+
+/**
+ * Queue complete private commands, advance the delta base, and retain frame/ACK bookkeeping.
+ * [frameStreams] is the whole frame, one message per entry; without it the plan's payload is.
+ */
 internal fun GlassesSessionCore.finishEnqueueDesiredImageLocked(
-        plan: BleImageOptimizer.TileImagePlan, fingerprint: String, paintMs: Int, frameId: Int) {
+        plan: BleImageOptimizer.TileImagePlan, fingerprint: String, paintMs: Int, frameId: Int,
+        frameStreams: List<List<ByteArray>>? = null) {
     val updateId = nextImageUpdateId++
-    val commands: MutableList<ByteArray> = ArrayList()
-    if (plan.payload.size <= CfwTransport.MAX_MESSAGE) {
-        commands.add(plan.payload)
+    val streams: List<List<ByteArray>>
+    if (frameStreams != null) {
+        streams = frameStreams
+    } else if (plan.payload.size <= CfwTransport.MAX_MESSAGE) {
+        streams = listOf(listOf(plan.payload))
     } else {
         // A noisy full frame can exceed the stream record limit. Repaint it
         // with independently decodable RLE bands below the decoded-message limit.
-        commands.addAll(BleImageOptimizer.encodeFullFrameBands(
-                plan.packed!!, plan.width, plan.height, nextImageFrameId))
-        for (i in 0 until commands.size) {
+        streams = BleImageOptimizer.encodeFullFrameBands(
+                plan.packed!!, plan.width, plan.height, nextImageFrameId).map { listOf(it) }
+        for (i in streams.indices) {
             nextImageFrameId = if (nextImageFrameId >= 0xfffe) 1 else nextImageFrameId + 1
         }
     }
-    val messageCount = commands.size
+    val messageCount = streams.size
     imageUpdateStats[updateId] = BleImageOptimizer.ImageUpdateStats(paintMs, 1, frameId)
-    for (i in 0 until commands.size) {
-        enqueueCustomImageLocked(plan, commands[i], fingerprint, updateId, i + 1, messageCount)
+    for ((i, commands) in streams.withIndex()) {
+        enqueueCustomImageLocked(plan, commands, fingerprint, updateId, i + 1, messageCount)
     }
     // This frame is now the base for the next delta (it will be the firmware
     // shadow once applied), even though it hasn't been acked yet — that is what
@@ -976,7 +1101,8 @@ internal fun GlassesSessionCore.finishEnqueueDesiredImageLocked(
     lastEnqueuedFingerprint = fingerprint
 
     frameTimings.log(frameId, "queued image update#" + updateId
-            + " messages=" + messageCount + " payload=" + plan.payload.size + "B")
+            + " messages=" + messageCount + " commands=" + streams.sumOf { it.size }
+            + " payload=" + streams.sumOf { stream -> stream.sumOf { it.size } } + "B")
     logLine("queue image update#" + updateId + " fingerprint=" + fingerprint
             + " messages=" + messageCount)
 }
@@ -1006,7 +1132,7 @@ internal fun GlassesSessionCore.enqueueResourceCommandLocked(payload: ByteArray)
 
 internal fun GlassesSessionCore.enqueueCustomImageLocked(
     plan: BleImageOptimizer.TileImagePlan,
-    payload: ByteArray,
+    commands: List<ByteArray>,
     fingerprint: String,
     updateId: Int,
     messageNumber: Int,
@@ -1014,8 +1140,8 @@ internal fun GlassesSessionCore.enqueueCustomImageLocked(
     leftArm: Boolean = connectionOptions.sendImagesToLeft,
     requiredLenses: Int = CfwTransport.BOTH,
 ) {
-    val message = messageBuilder.customMessage("image", payload,
-            "image " + plan.tile.name + "#" + messageNumber, plan.tileIndex, leftArm)
+    val message = messageBuilder.customMessage("image", commands.first(),
+            "image " + plan.tile.name + "#" + messageNumber, plan.tileIndex, leftArm, commands.drop(1))
     message.cfwRequiredLenses = requiredLenses
     message.setImageUpdatePosition(updateId, messageNumber, messageCount)
     message.onAck = MessageCallback {
@@ -1175,7 +1301,9 @@ internal fun GlassesSessionCore.createBatteryQueryMessageLocked(): OutboundMessa
                 // Backstop for the push in onNotification: the firmware is
                 // confirmed to push silent-mode-on, but the off transition is
                 // not, so re-read the authoritative value on every poll.
+                val wasSilent = silentMode == 1
                 updateSilentModeLocked(snapshot.silentMode > 0)
+                if (wasSilent && silentMode == 0) notePageGoneLocked("silent mode ended")
             }
             updateChargingModeLocked(snapshot.charging > 0, snapshot.battery)
         }
@@ -1205,12 +1333,17 @@ internal fun GlassesSessionCore.createBatteryQueryMessageLocked(): OutboundMessa
  * app launches and powers the display down, so the glasses look dead even
  * though the BLE session is healthy; the phone UI says so explicitly.
  */
-internal fun GlassesSessionCore.updateSilentModeLocked(silent: Boolean) {
+internal fun GlassesSessionCore.updateSilentModeLocked(silent: Boolean, pushed: Boolean = false) {
     val next = if (silent) 1 else 0
     if (silentMode == next) {
+        if (pushed) silentEnteringAtMs = 0L
         return
     }
+    if (!silent && !pushed && silentEnteringAtMs != 0L && now() - silentEnteringAtMs < GlassesSessionCore.SILENT_ENTRY_MS) return
+    if (silentMode == 1) silentModeEndedAtMs = now()
     silentMode = next
+    silentSinceMs = now()
+    silentEnteringAtMs = if (silent && pushed) silentSinceMs else 0L
     logLine(if (silent) "glasses entered silent mode" else "glasses left silent mode")
     emitSilentMode(silent)
 }
@@ -1318,6 +1451,9 @@ internal fun GlassesSessionCore.describeEnqueueBlockerLocked(now: Long, windowHa
     if (!windowHasRoom) {
         return "BLE window full (" + inFlightMessages.size + " message(s) in flight)"
     }
+    if (!framesInFlightHaveRoomLocked()) {
+        return "earlier frames await their acks"
+    }
     if (hasPendingOrInflightKindLocked("heartbeat")) {
         return "heartbeat in flight"
     }
@@ -1344,7 +1480,7 @@ internal fun GlassesSessionCore.describeWriteBlockerLocked(now: Long, windowHasR
     // round trip. Reported explicitly because it is otherwise invisible --
     // heartbeats belong to no frame.
     val heartbeatElapsedMs = now - lastHeartbeatAckedAtMs
-    if (fixedLayoutCreated && !shutdownRequested
+    if (fixedLayoutCreated && !shutdownRequested && !customFirmwareDetected
             && heartbeatElapsedMs >= ConnectionOptions.HEARTBEAT_READY_MS) {
         return "heartbeat due (" + heartbeatElapsedMs + "ms since the last one acked)"
     }
@@ -1459,6 +1595,9 @@ internal fun GlassesSessionCore.clearMessagesOfKindLocked(kind: String) {
         lastEnqueuedPacked = ByteArray(0)
         lastEnqueuedFingerprint = ""
         g1ForgetFramesLocked()
+        // A G2 frame's uploads and draws travel in its image messages, so what the
+        // glasses hold is unknown now: re-upload it lazily and redraw in full.
+        if (isG2) resourceCache.reset()
     }
 }
 
@@ -1514,6 +1653,11 @@ internal fun GlassesSessionCore.clearAllMessagesPreservingWakeLeaseLocked(reason
     lastEnqueuedFingerprint = ""
     resourceCache.reset()
 }
+
+/** Whether another frame may be planned behind those still awaiting their final ack. */
+internal fun GlassesSessionCore.framesInFlightHaveRoomLocked(): Boolean =
+    !isG2 || inFlightMessages.filter { it.imageUpdateId > 0 }.distinctBy { it.imageUpdateId }.size <
+        connectionOptions.MAX_FRAMES_IN_FLIGHT
 
 /** Any image update whose fragments are still queued (not yet sent). */
 internal fun GlassesSessionCore.hasPendingImageLocked(): Boolean {

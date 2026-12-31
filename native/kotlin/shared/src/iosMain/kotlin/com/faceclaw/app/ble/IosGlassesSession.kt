@@ -56,7 +56,7 @@ class IosGlassesSession internal constructor(
 ) {
     /** Production constructor: CoreBluetooth link + main-queue host. Addresses are peripheral identifiers. */
     constructor(rightAddress: String, leftAddress: String, ringAddress: String) : this(
-        IosBleCentral(),
+        IosBleCentral(IosProtocolPlatform, restores = true),
         rightAddress,
         leftAddress,
         ringAddress,
@@ -178,6 +178,8 @@ class IosGlassesSession internal constructor(
 
     fun enableWearDetectionAndRequestState() = core.enableWearDetectionAndRequestState()
 
+    fun setSilentMode(silent: Boolean) = core.setSilentMode(silent)
+
     fun startBandwidthBenchmark(messageSize: Int, windowSize: Int, durationMs: Int): Boolean =
         core.startBandwidthBenchmark(messageSize, windowSize, durationMs)
 
@@ -298,11 +300,15 @@ class IosGlassesSession internal constructor(
     }
 
     fun setScreenBlanked(blanked: Boolean) = core.setScreenBlanked(blanked)
+    fun setStandbySurface(id: String) = core.setStandbySurface(id)
 
     fun configureSurface(id: String, x: Int, y: Int, width: Int, height: Int, zOrder: Int, transparency: Int): Boolean =
         surfaceCall("configureSurface $id") { core.configureSurface(id, x, y, width, height, zOrder, transparency) }
 
     fun removeSurface(id: String) = core.removeSurface(id)
+
+    /** See SurfaceCompositor.isSurfaceCurrent. */
+    fun isSurfaceCurrent(surfaceId: String, fingerprint: String): Boolean = core.isSurfaceCurrent(surfaceId, fingerprint)
 
     fun submitShellScene(bytes: NSData, paintMs: Int, frameId: Int) = core.submitShellScene(IosByteReader(bytes), paintMs, frameId)
 
@@ -347,10 +353,6 @@ class IosGlassesSession internal constructor(
 
     /** Called on the main queue after each step of an animation the preview is replaying (see SurfaceCompositor). */
     fun setPreviewAnimationListener(listener: (() -> Unit)?) = core.setPreviewAnimationListener(listener)
-
-    fun compositeWidth(): Int = core.previewComposite()?.width ?: 0
-
-    fun compositeHeight(): Int = core.previewComposite()?.height ?: 0
 
     /** The current composite as a 4-bit grayscale PNG, or null. */
     fun screenshotPng(): NSData? {

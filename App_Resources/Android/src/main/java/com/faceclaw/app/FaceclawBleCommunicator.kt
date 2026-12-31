@@ -274,6 +274,8 @@ class FaceclawBleCommunicator(context: Context, rightAddress: String?, leftAddre
 
     fun enableWearDetectionAndRequestState() = core.enableWearDetectionAndRequestState()
 
+    fun setSilentMode(silent: Boolean) = core.setSilentMode(silent)
+
     fun startBandwidthBenchmark(messageSize: Int, windowSize: Int, durationMs: Int): Boolean =
         core.startBandwidthBenchmark(messageSize, windowSize, durationMs)
 
@@ -286,6 +288,12 @@ class FaceclawBleCommunicator(context: Context, rightAddress: String?, leftAddre
 
     /** Status/results of the current or most recent benchmark run, as JSON. */
     fun getBandwidthBenchmarkStatus(): String = core.getBandwidthBenchmarkStatus()
+
+    /** See [GlassesSessionCore.setSendToBothArms]. */
+    fun setSendToBothArms(enabled: Boolean) = core.setSendToBothArms(enabled)
+
+    /** See [GlassesSessionCore.takeFrameDeliveries]. */
+    fun takeFrameDeliveries(): String = core.takeFrameDeliveries()
 
     /** See [GlassesSessionCore.getRingStatus]. */
     fun getRingStatus(): String = core.getRingStatus()

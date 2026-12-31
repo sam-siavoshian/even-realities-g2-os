@@ -41,7 +41,26 @@ class GlassesSessionCore(
         internal val DASHBOARD_TILE: BleProtocol.ImageTileOptions =
             BleProtocol.ImageTileOptions("img00", 10, 0, 0, 576, 288)
 
-        internal const val FACECLAW_WAKE_LEASE_RENEW_MS = 45_000L
+        /**
+         * How often the wake and framebuffer leases are renewed. They last 90 s on the glasses
+         * (FACECLAW_LEASE_MS in g2flash patches/settings_ext.c), and once they lapse Even's own
+         * screens are back, so this decides how long a dropped link or a suspended phone app
+         * goes unnoticed: 90 s minus the age of the last renewal.
+         */
+        internal const val FACECLAW_LEASE_RENEW_MS = 20_000L
+        /** The same while the page is suspended to save power: nothing else keeps the link busy then. */
+        internal const val FACECLAW_LEASE_RENEW_SUSPENDED_MS = 45_000L
+        /**
+         * The glasses acknowledge [enqueueCreateLayoutLocked]'s request before the page is up, and
+         * report input as idle until it is. Idle input this soon after the acknowledgement does
+         * not mean the page is gone.
+         */
+        internal const val PAGE_ENTER_SETTLE_MS = 2_000L
+        // The glasses report silent mode as the wearer asks for it, show a page about it for some
+        // 3 s, and only then switch and report it again. A settings read in between still says off.
+        internal const val SILENT_ENTRY_MS = 5_000L
+        // Entering and leaving silent mode, a page each. Not reported off by then: read it instead.
+        internal const val SILENT_LEAVE_MS = 8_000L
         internal const val FACECLAW_WAKE_CONTROL_WAIT_MS = 1_500L
         internal const val CFW_CLEANUP_WAIT_MS = 4_000L
         /** How long an arm gets to hang up after a release request; it normally takes a few connection intervals. */
@@ -301,6 +320,11 @@ class GlassesSessionCore(
     internal var faceclawFramebufferControlGeneration = 0
     internal var faceclawFramebufferControlSentCount = 0
     internal var faceclawWakePendingNonce = -1
+    // The pending wake was claimed for a page this session is putting back by itself, so the
+    // send loop answers READY; a wake from a suspended page leaves that to awaitEvenHubSessionReady.
+    internal var faceclawWakeAutoReady = false
+    // When the glasses last acknowledged opening the EvenHub page.
+    internal var pageEnteredAtMs = 0L
     /**
      * The last firmware-info read said the glasses run Faceclaw's custom
      * firmware. Gates the private modes (cleanup, resource cache, ...) so stock
@@ -320,6 +344,9 @@ class GlassesSessionCore(
     internal var brightnessSentVisible: Boolean? = null
     internal var brightnessSentLevel = -1
     internal var brightnessAlsStartedAt = -2000L
+    /** Until then the glasses may still set a brightness of their own; see [reassertBrightnessLocked]. */
+    /** When the glasses last left silent mode, 0 if they haven't; see silentModeSettleLevelLocked. */
+    internal var silentModeEndedAtMs = 0L
     internal var brightnessDemoPolling = false
     internal var cfwCleanupDelivered = false
     internal var lastCfwCleanupAckMagic = 0
@@ -327,6 +354,8 @@ class GlassesSessionCore(
     internal var reconnectAfterMs = 0L
     // Failed connects/sessions since the last stable session; indexes RECONNECT_BACKOFF_MS.
     internal var consecutiveReconnects = 0
+    // The scheduled attempt only waits for the arms to show up: start it as soon as both are connected.
+    internal var reconnectOnceArmsUp = false
     internal var ringReconnectAfterMs = 0L
     internal var lastAckAtMs = 0L
     internal var lastIncomingAtMs = 0L
@@ -438,6 +467,9 @@ class GlassesSessionCore(
     internal var dockedBatteryCheckAtMs = 0L
     // Silent mode: 1 = on, 0 = off, -1 = not yet known. See updateSilentModeLocked.
     internal var silentMode = -1
+    // When the glasses said they were entering it, until they say they have (0 = settled). See SILENT_ENTRY_MS.
+    internal var silentEnteringAtMs = 0L
+    internal var silentSinceMs = 0L
     internal var wearState = -1
     internal var phoneLockState = -1
     internal var lastPhoneLockCheckAtMs = 0L
@@ -485,6 +517,8 @@ class GlassesSessionCore(
     internal var lastEnqueuedWidth = 0
     internal var lastEnqueuedHeight = 0
     internal var lastEnqueuedFingerprint = ""
+    // The shell scene over lastEnqueuedPacked; only meaningful while that holds a frame.
+    internal var lastEnqueuedScene: ShellScene = ShellScene.EMPTY
     internal val imageUpdateStats: MutableMap<Int, BleImageOptimizer.ImageUpdateStats> = HashMap()
 
     internal val desiredTilesLock: ProtocolLock = platform.createLock()
@@ -521,6 +555,12 @@ class GlassesSessionCore(
     // firmware frees the cache with the fb lease, and after any resync the
     // cheap safe assumption is an empty cache (glyphs re-upload lazily).
     internal val resourceCache = ResourceCacheState()
+    /** See setStandbySurface. */
+    @Volatile internal var standbySurfaceId: String? = null
+    /** The standby surface may need something the glasses don't hold. */
+    @Volatile internal var standbyDue = false
+    /** The resource cache generation the standby surface was last uploaded into. */
+    internal var standbyGeneration = -1
     internal val scenePlanner = ScenePlanner(resourceCache)
     internal var desiredShellScene: ShellScene = ShellScene.EMPTY
 
@@ -694,6 +734,7 @@ class GlassesSessionCore(
             clearAllMessagesLocked("disconnect")
             // Unknown until the next connection's first push or settings poll.
             silentMode = -1
+            silentEnteringAtMs = 0L
         }
         if (!armLinksReleased) {
             armLinksReleased = true
@@ -973,12 +1014,7 @@ class GlassesSessionCore(
         var readyGeneration = 0
         monitor.withLock {
             while (running && sessionReady) {
-                var frameReady = false
-                desiredTilesLock.locked {
-                    frameReady = desiredFingerprint.isNotEmpty()
-                        && desiredFingerprint == displayedFingerprint
-                }
-                if (!shutdownRequested && fixedLayoutCreated && frameReady) {
+                if (!shutdownRequested && fixedLayoutCreated && desiredFrameDisplayedLocked()) {
                     if (faceclawWakePendingNonce >= 0) {
                         readyGeneration = enqueueFaceclawWakeControlLocked(
                             BleProtocol.FACECLAW_WAKE_OP_READY,
@@ -1103,6 +1139,21 @@ class GlassesSessionCore(
             pendingMessages.addFirst(queryRight)
             pendingMessages.addFirst(enable)
             logLine("queue wear detection enable + current-state query")
+        }
+        interruptibleSleep.interrupt()
+    }
+
+    /** Ask the glasses to enter or leave their own silent mode; onSilentMode tells when they have. */
+    fun setSilentMode(silent: Boolean) {
+        monitor.withLock {
+            if (!running || !sessionReady) {
+                logLine("skip silent mode; session not ready")
+                return
+            }
+            clearMessagesOfKindLocked("silent-mode-control")
+            pendingMessages.addFirst(messageBuilder.setSilentMode(silent))
+            if (!silent && silentMode == 1 && now() - silentSinceMs > SILENT_LEAVE_MS) lastBatteryRefreshAtMs = 0L
+            logLine("queue silent mode " + (if (silent) "on" else "off"))
         }
         interruptibleSleep.interrupt()
     }
@@ -1658,6 +1709,18 @@ class GlassesSessionCore(
     }
 
     /**
+     * The surface most likely to be shown next while the screen is blanked. Whatever it needs that
+     * the glasses don't hold is uploaded ahead, so that showing it takes one small message.
+     */
+    fun setStandbySurface(id: String) {
+        monitor.withLock {
+            standbySurfaceId = id
+            standbyDue = true
+        }
+        interruptibleSleep.interrupt()
+    }
+
+    /**
      * Blank (screen off) or unblank the composited output, immediately
      * submitting the resulting frame. Retained surface state is untouched, so
      * unblanking restores the previous screen content without repaints.
@@ -1666,6 +1729,7 @@ class GlassesSessionCore(
         val frameId = frameTimings.startFrame(
                 "compositor:" + (if (blanked) "blank" else "unblank"))
         compositor.setBlanked(blanked)
+        if (blanked) standbyDue = true
         storeDesiredComposite(compositor.composite(), 0, frameId)
     }
 
@@ -2032,7 +2096,9 @@ class GlassesSessionCore(
         logLine("communicator stop")
     }
 
+    internal var inputArrivedAtMs = 0L
     override fun onNotification(address: String?, characteristicUuid: String?, data: ByteArray?) {
+        inputArrivedAtMs = now()
         if (address == null || characteristicUuid == null || data == null) {
             return
         }
@@ -2110,12 +2176,17 @@ class GlassesSessionCore(
                 recordGlassesRingReportLocked(frame, address)
             }
             var faceclawWakeNotification = false
-            if (shutdownRequested
+            if ((shutdownRequested || !chargingMode)
                     && frame.ok
                     && frame.sid == BleProtocol.SID_UI_SETTING
                     && address.equals(rightAddress, ignoreCase = true)) {
                 val wakeNonce = BleProtocol.parseFaceclawWakeEvent(frame.pb)
                 if (wakeNonce >= 0) {
+                    // The glasses only defer a wake while no page is up. When the session did
+                    // not suspend the page itself, put it back: unanswered, the glasses open
+                    // Even's dashboard instead.
+                    notePageGoneLocked("deferred wake")
+                    faceclawWakeAutoReady = !shutdownRequested
                     faceclawWakePendingNonce = wakeNonce
                     enqueueFaceclawWakeControlLocked(
                         BleProtocol.FACECLAW_WAKE_OP_CLAIM,
@@ -2141,7 +2212,7 @@ class GlassesSessionCore(
                 }
             }
             if (!faceclawWakeNotification
-                    && shutdownRequested
+                    && (shutdownRequested || !chargingMode)
                     && frame.ok
                     && frame.sid == BleProtocol.SID_UI_SETTING
                     && address.equals(rightAddress, ignoreCase = true)) {
@@ -2154,6 +2225,7 @@ class GlassesSessionCore(
                 // (the Glanceboard).
                 val gesture = BleProtocol.parseFaceclawGestureEvent(frame.pb)
                 if (gesture != null) {
+                    notePageGoneLocked("idle gesture")
                     lastConnectionOrInputAtMs = lastIncomingAtMs
                     event = G2Event("sys-event", "", gesture.eventType, gesture.eventSource, 0)
                     logLine("idle gesture forwarded by CFW: type=" + gesture.eventType
@@ -2219,7 +2291,11 @@ class GlassesSessionCore(
                 // match nothing, and be logged as an unexpected ack.
                 val pushedSilentMode = BleProtocol.parseSilentModePush(frame.pb)
                 if (pushedSilentMode >= 0) {
-                    updateSilentModeLocked(pushedSilentMode > 0)
+                    val silentModeEnded = silentMode == 1 && pushedSilentMode == 0
+                    updateSilentModeLocked(pushedSilentMode > 0, pushed = true)
+                    // Silent mode refuses app launches, yet the glasses acknowledge a request
+                    // to open the page all the same, so it may not be there.
+                    if (silentModeEnded) notePageGoneLocked("silent mode ended")
                     return
                 }
             }
@@ -2413,7 +2489,7 @@ class GlassesSessionCore(
                             + " ordinal=" + ack.messageId + " lens=" + ack.lens + " txseq=" + txSeq
                             + " redundant=" + (ack !== acks[0])
                             + " size=" + ack.size + " crc=" + ack.checksum
-                            + " expected=" + message.message.size + "/" + message.cfwChecksum
+                            + " commands=" + message.commands.size
                             + " ackedLenses=" + message.cfwAckLenses
                             + " ageMs=" + (lastIncomingAtMs - message.sentAtMs))
                     message.ackPayload = payload.copyOf()
@@ -2490,7 +2566,14 @@ class GlassesSessionCore(
                 displayedFingerprint = ""
                 if (lostSession && !reconnectHalted) {
                     scheduleReconnectLocked(true)
+                    // A link that keeps dropping right after connecting still backs off.
+                    keepArmsDialedLocked(cutBackoff = now() - lastSessionReadyAtMs >= ConnectionOptions.STABLE_SESSION_MS)
                 }
+            } else if (isG2 && !sessionReady && reconnectOnceArmsUp
+                    && link.isConnected(rightAddress) && link.isConnected(leftAddress)) {
+                // The pending connections landed: that was all the backoff was waiting for.
+                reconnectOnceArmsUp = false
+                reconnectAfterMs = now()
             }
         }
         interruptibleSleep.interrupt()
@@ -2505,6 +2588,7 @@ class GlassesSessionCore(
 
     internal fun connectLoopOnce() {
         monitor.withLock {
+            reconnectOnceArmsUp = false
             // TS treats a wear snapshot as per-transport and forgets it on a
             // reconnect; forget ours too, or the new session's first report
             // (the CFW query reply) is deduped away and TS never relearns it.
@@ -2603,10 +2687,15 @@ class GlassesSessionCore(
                     handleTransportFailure(
                         t.side + " arm not found",
                         "Can't reach the " + t.side + " arm of the glasses. It may be connected to"
-                            + " another device, or be off or out of range."
+                            + " another device, or be off or out of range.",
+                        waitForArms = true
                     )
                 } else {
-                    handleTransportFailure("glasses not found", "Can't find the glasses. They may be off or out of range.")
+                    handleTransportFailure(
+                        "glasses not found",
+                        "Can't find the glasses. They may be off or out of range.",
+                        waitForArms = true
+                    )
                 }
             } else {
                 handleTransportFailure("connect failed")

@@ -395,7 +395,7 @@ internal fun GlassesSessionCore.g1EnqueueFrameLocked(
         payloadBytes += payload.size
         number++
         val plan = BleImageOptimizer.TileImagePlan(arm, DASHBOARD_TILE, composed[arm], width, height, nextMapSessionId(), payload)
-        enqueueCustomImageLocked(plan, payload, fingerprint, updateId, number, messageCount, arm == 0, g1Lens(arm))
+        enqueueCustomImageLocked(plan, listOf(payload), fingerprint, updateId, number, messageCount, arm == 0, g1Lens(arm))
         arm = other
     }
     frameTimings.log(frameId, "queued image update#$updateId messages=$messageCount payload=${payloadBytes}B")

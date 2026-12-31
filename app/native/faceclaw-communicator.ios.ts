@@ -64,7 +64,7 @@ export type SurfaceOptions = {
   transparency: "opaque" | "color-key";
 };
 
-export type RawInputEvent = { ringInput?: RingInput } & (
+export type RawInputEvent = { ringInput?: RingInput; /** When the phone's radio had it, epoch ms. */ arrivedAtMs?: number } & (
   | { kind: "list-click"; containerName: string; eventType: number; eventSource: number; systemExitReasonCode: number; frameId: number }
   | { kind: "text-click"; containerName: string; eventType: number; eventSource: number; systemExitReasonCode: number; frameId: number }
   | { kind: "sys-event"; containerName: string; eventType: number; eventSource: number; systemExitReasonCode: number; frameId: number }
@@ -223,6 +223,8 @@ export class FaceclawCommunicatorBridge {
   private ancsProxy: AncsListener | null = null;
   private nativeCallQueue: Promise<void> = Promise.resolve();
   private queuedNativeCalls = 0;
+  /** Queued calls that may change what a surface holds; see isSurfaceCurrent. */
+  private queuedSurfaceChanges = 0;
   // Surfaces Kotlin holds, as of the queued call now running (see hasNativeSurface).
   private readonly nativeSurfaces = new Set<string>();
   private readonly frameMetricWaiters = new Set<(metrics: FrameMetrics) => void>();
@@ -293,7 +295,11 @@ export class FaceclawCommunicatorBridge {
   /** @internal */
   handleRingEvent(kind: string, containerName: string, eventType: number, eventSource: number, systemExitReasonCode: number,
     frameId: number, ringTick: number, ringType: number, ringAux: number, ringSpeed: number): void {
+    const [name, arrived, onMain] = containerName.split("|");
+    const bridgeAt = Date.now();
+    containerName = name;
     const event = {
+      arrivedAtMs: bridgeAt - (Number(onMain) - Number(arrived)),
       kind: kind as RawInputEvent["kind"], containerName, eventType, eventSource, systemExitReasonCode, frameId,
       ringInput: ringTick >= 0 ? { tick: ringTick, type: ringType, aux: ringAux, speed: ringSpeed } : undefined,
     } as RawInputEvent;
@@ -362,8 +368,8 @@ export class FaceclawCommunicatorBridge {
     }, 0);
   }
 
-  /** Same FIFO as the Android bridge: native calls stay ordered; the fast path skips a task hop when idle. */
-  private enqueueNativeCall<T>(operation: () => T, inlineWhenIdle = false): Promise<T> {
+  /** Same FIFO as the Android bridge (see enqueueJavaCall for preservesSurfaces): native calls stay ordered; the fast path skips a task hop when idle. */
+  private enqueueNativeCall<T>(operation: () => T, inlineWhenIdle = false, preservesSurfaces = false): Promise<T> {
     if (inlineWhenIdle && this.queuedNativeCalls === 0) {
       try {
         return Promise.resolve(operation());
@@ -372,10 +378,12 @@ export class FaceclawCommunicatorBridge {
       }
     }
     this.queuedNativeCalls++;
+    if (!preservesSurfaces) this.queuedSurfaceChanges++;
     const run = () =>
       new Promise<T>((resolve, reject) => {
         setTimeout(() => {
           this.queuedNativeCalls--;
+          if (!preservesSurfaces) this.queuedSurfaceChanges--;
           try {
             resolve(operation());
           } catch (error) {
@@ -555,6 +563,11 @@ export class FaceclawCommunicatorBridge {
     await this.enqueueNativeCall(() => this.communicator.enableWearDetectionAndRequestState());
   }
 
+  /** Ask the glasses to enter or leave their own silent mode; onSilentMode tells when they have. */
+  async setSilentMode(silent: boolean): Promise<void> {
+    await this.enqueueNativeCall(() => this.communicator.setSilentModeSilent(Boolean(silent)));
+  }
+
   isSessionReady(): boolean {
     return Boolean(this.communicator.isSessionReady());
   }
@@ -584,7 +597,7 @@ export class FaceclawCommunicatorBridge {
   getCompositePreview(green = false, crop: { x: number; y: number; width: number; height: number } | null = null): ImageSource | null {
     const frame = this.communicator.previewComposite();
     if (!frame) return null;
-    const width = Number(this.communicator.compositeWidth()), height = Number(this.communicator.compositeHeight());
+    const width = Number(frame.width), height = Number(frame.height);
     if (width <= 0 || height <= 0) return null;
     return previewPixels(fromData(frame.pixels), width, height, green, crop);
   }
@@ -651,7 +664,7 @@ export class FaceclawCommunicatorBridge {
   async setSurfaceVisible(id: string, visible: boolean): Promise<void> {
     await this.enqueueNativeCall(() => {
       if (this.hasNativeSurface(id, "setSurfaceVisible")) this.communicator.setSurfaceVisibleIdVisible(id, Boolean(visible));
-    });
+    }, false, true);
   }
 
   async setSurfaceDepth(id: string, depth: number): Promise<void> {
@@ -664,12 +677,16 @@ export class FaceclawCommunicatorBridge {
     await this.enqueueNativeCall(() => { this.communicator.setScreenBlankedBlanked(Boolean(blanked)); });
   }
 
-  /**
-   * See the Android bridge. Not wired to the shared compositor's check on iOS
-   * yet, so every repaint is submitted as before.
-   */
-  isSurfaceCurrent(_surfaceId: string, _fingerprint: string): boolean {
-    return false;
+  /** Have the glasses hold what the surface needs before it shows (GlassesSessionCore.setStandbySurface). */
+  async preloadSurface(id: string): Promise<void> {
+    await this.enqueueNativeCall(() => {
+      if (this.hasNativeSurface(id, "preloadSurface")) this.communicator.setStandbySurfaceId(id);
+    });
+  }
+
+  /** See the Android bridge. */
+  isSurfaceCurrent(surfaceId: string, fingerprint: string): boolean {
+    return this.queuedSurfaceChanges === 0 && Boolean(this.communicator.isSurfaceCurrentSurfaceIdFingerprint(surfaceId, fingerprint));
   }
 
   async submitSurfaceFrame(

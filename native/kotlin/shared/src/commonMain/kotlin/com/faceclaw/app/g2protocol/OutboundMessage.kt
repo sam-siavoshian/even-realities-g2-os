@@ -13,11 +13,19 @@ class OutboundMessage(
     @JvmField val ackTimeoutMs: Int,
     @JvmField val tileIndex: Int,
     @JvmField val isLeftArmMessage: Boolean,
+    /** CFW only: further commands sent in the same stream after [message] (see [CfwFrameStreams]). */
+    followingCommands: List<ByteArray> = emptyList(),
 ) {
     @JvmField val message: ByteArray = message?.copyOf() ?: ByteArray(0)
-    @JvmField
-    val cfwChecksum: Int = if (sid == CfwTransport.SID) CfwTransport.crc(this.message) else 0
-    @JvmField var cfwAckLenses = 0
+    /** [message] and what follows it. Each is one record, ACKed by its index here. */
+    @JvmField val commands: List<ByteArray> = listOf(this.message) + followingCommands.map { it.copyOf() }
+    private val checksums = IntArray(commands.size) { if (sid == CfwTransport.SID) CfwTransport.crc(commands[it]) else 0 }
+    private val ackLenses = IntArray(commands.size)
+    val cfwChecksum: Int get() = checksums[0]
+    /** The lenses that have ACKed every command. */
+    var cfwAckLenses: Int
+        get() = ackLenses.fold(CfwTransport.BOTH) { lenses, acked -> lenses and acked }
+        set(value) = ackLenses.fill(value)
     /** The lenses that must ACK this attempt: both on a G2, whichever the message went to on a G1. */
     @JvmField var cfwRequiredLenses = CfwTransport.BOTH
     @JvmField var cfwRetries = 0
@@ -33,13 +41,17 @@ class OutboundMessage(
     @JvmField var onAck: MessageCallback? = null
     @JvmField var onTimeout: MessageCallback? = null
 
+    init {
+        require(followingCommands.isEmpty() || sid == CfwTransport.SID) { "only CFW streams carry several commands" }
+    }
+
     /** NACK names this attempt's sequence, even without a decoded size. */
     fun acceptCfwAck(ack: CfwTransport.Ack?): Boolean {
         if (
             ack == null ||
                 sid != CfwTransport.SID ||
                 magic != ack.streamId ||
-                ack.messageId != 0 ||
+                ack.messageId !in commands.indices ||
                 (ack.lens != 1 && ack.lens != 2)
         )
             return false
@@ -47,8 +59,8 @@ class OutboundMessage(
             cfwRetryPending = true
             return false
         }
-        if (message.size != ack.size || cfwChecksum != ack.checksum) return false
-        cfwAckLenses = cfwAckLenses or ack.lens
+        if (commands[ack.messageId].size != ack.size || checksums[ack.messageId] != ack.checksum) return false
+        ackLenses[ack.messageId] = ackLenses[ack.messageId] or ack.lens
         return !cfwRetryPending && isCfwAcked
     }
 
