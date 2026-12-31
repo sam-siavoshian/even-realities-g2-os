@@ -355,7 +355,7 @@ function openGlanceSettings(ctx: LayerContext): void {
       uiFontOverridePickerMenuItem(glanceFont, {
         title: "Glanceboard font",
         description:
-          "Typeface for the Glanceboard's widgets. Same as UI font follows the Font setting in Settings > Customization.",
+          "Typeface for the Glanceboard's widgets. Same as UI font follows the Font and size setting in Settings > Display.",
       }),
       enumSettingMenuItem(glanceDepthSetting),
 

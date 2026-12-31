@@ -12,6 +12,7 @@ function settingsFixture(store = new Map()) {
     };
     if (id.includes('brightness-curve')) return require('../.test-build/app/g2/brightness-curve.js');
     if (id.includes('animation-speed')) return require('../.test-build/app/ui/animation-speed.js');
+    if (id.includes('ui-scale')) return { DISPLAY_LAYOUT_KEY: 'display.layout' };
     return { Layer: class {}, ASSISTANT_MODEL_CHOICES: [] };
   }};
   vm.runInNewContext(ts.transpileModule(fs.readFileSync('app/ui/dashboard-settings.ts', 'utf8'), {
@@ -89,7 +90,44 @@ test('Full Screen is offered only with a bottom or popup app switcher', () => {
     assert.equal(api.displayLayoutSetting.isDisabled('tall'), false);
   }
   assert.deepEqual(Array.from(api.DISPLAY_LAYOUT_VALUES, (value) => api.displayLayoutLabel(value)),
-    ['Band · Top', 'Band · High', 'Band · Middle', 'Band · Low', 'Band · Bottom', 'Tall', 'Full Screen']);
+    ['Band · Top', 'Band · High', 'Band · Middle', 'Band · Low', 'Band · Bottom', 'Tall', 'Full Screen', 'Immersive']);
+});
+
+test('Immersive goes with any app switcher and turns the brightness up until it is left', () => {
+  const store = new Map([['display.appSwitcherPosition', 'left'], ['display.layout', 'tall'], ['display.brightness', 'auto']]);
+  const { displayLayoutSetting, brightnessSetting, navigateDisplayLayoutSetting } = settingsFixture(store);
+  assert.equal(displayLayoutSetting.isDisabled('immersive'), false);
+  assert.equal(navigateDisplayLayoutSetting.isDisabled('immersive'), false);
+  displayLayoutSetting.set('immersive');
+  assert.equal(brightnessSetting.get(), '100');
+  // Choosing it again doesn't forget the brightness to go back to.
+  displayLayoutSetting.set('immersive');
+  displayLayoutSetting.set('tall');
+  assert.equal(brightnessSetting.get(), 'auto');
+  // A brightness chosen meanwhile stays.
+  displayLayoutSetting.set('immersive');
+  brightnessSetting.set('40');
+  displayLayoutSetting.set('band-top');
+  assert.equal(brightnessSetting.get(), '40');
+  // Changes between other modes leave it alone.
+  brightnessSetting.set('100');
+  displayLayoutSetting.set('tall');
+  assert.equal(brightnessSetting.get(), '100');
+});
+
+test('Depth starts at 0 where it takes width from windows, and a chosen one holds everywhere', () => {
+  const store = new Map();
+  const api = settingsFixture(store);
+  const layouts = [['bottom', 'tall', '48'], ['popup', 'band-top', '48'], ['left', 'tall', '0'],
+    ['bottom', 'fullscreen', '0'], ['bottom', 'immersive', '0'], ['left', 'immersive', '0']];
+  for (const chosen of [undefined, '-32']) {
+    if (chosen) api.uiDepthSetting.set(chosen);
+    for (const [position, layout, unset] of layouts) {
+      api.appSwitcherPositionSetting.set(position);
+      api.displayLayoutSetting.set(layout);
+      assert.equal(api.uiDepthSetting.get(), chosen ?? unset, `${position} ${layout}`);
+    }
+  }
 });
 
 test('a RayNeo iO defaults the app switcher to the left, and keeps a chosen position and the band', () => {

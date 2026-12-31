@@ -1,5 +1,12 @@
 import { ConfigSettingBoolean, ConfigSettingEnum, glassesHaveCompass } from "../../ui/dashboard-settings";
-import { QUADRANT_LAYOUT, SIX_SLOT_LAYOUT, slotsVerticallyAdjacent, type GlanceLayout } from "./layout";
+import {
+  DEFAULT_QUADRANT_CHOICES,
+  GLANCEBOARD_ENABLED_DEFAULT,
+  QUADRANT_LAYOUT,
+  SIX_SLOT_LAYOUT,
+  slotsVerticallyAdjacent,
+  type GlanceLayout,
+} from "./layout";
 import { type GlanceWidgetId } from "./widget";
 import { glanceWidgetSpans } from "./widgets";
 
@@ -28,12 +35,6 @@ function slotChoiceAvailable(choice: GlanceSlotChoice): boolean {
   return choice !== "compass" || glassesHaveCompass();
 }
 
-/**
- * Slot order follows QUADRANT_LAYOUT: top left, top right, bottom left, bottom
- * right. Calendar in both right slots merges into one double-height region.
- */
-const DEFAULT_QUADRANT_CHOICES: readonly GlanceSlotChoice[] = ["system-card", "calendar", "music", "calendar"];
-
 export const glanceLayoutSetting = new ConfigSettingEnum<"2x2" | "2x3">({
   id: "glanceboard-layout",
   label: "Layout",
@@ -57,7 +58,7 @@ export const glanceboardEnabledSetting = new ConfigSettingBoolean({
   id: "glanceboard-enabled",
   label: "Enable Glanceboard",
   storageKey: "glanceboard.enabled",
-  defaultValue: false,
+  defaultValue: GLANCEBOARD_ENABLED_DEFAULT,
   description:
     "While the display is asleep, a tap, a long-press or a head-tilt shows the Glanceboard instead of the regular UI. Double-tap still wakes the regular UI.",
 });

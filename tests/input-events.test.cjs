@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 const { bordered, unbordered } = require('./helpers/viewport.cjs');
 const read = (file) => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const js = (source) => ts.transpileModule(source, {
@@ -25,7 +26,7 @@ function shellDeclarations() {
   const declarations = source.statements.filter((s) => ts.isFunctionDeclaration(s) && names.has(s.name?.text));
   assert.equal(declarations.length, names.size);
   const shell = source.statements.find((s) => ts.isClassDeclaration(s) && s.name?.text === 'Shell');
-  const methods = shell.members.filter((s) => ['receiveInput', 'routeInput'].includes(s.name?.getText(source)));
+  const methods = shell.members.filter((s) => ['receiveInput', 'routeInput', 'takeSilentInput'].includes(s.name?.getText(source)));
   const context = { exports: {}, acceptInput: monitor.acceptInput,
     makeInputEvent: (payload) => ({ ...payload, timestampMs: 12345678 }),
     ...load('app/g2/events.ts') };
@@ -70,6 +71,62 @@ test('press is observed before routing and does not wake, operate shell menus or
   }
 });
 
+test('double taps on the glasses go back; taps that keep coming turn them dark whatever is open, unless set not to', async () => {
+  const context = shellDeclarations(), { exports: { Shell } } = context;
+  const gestures = load('app/ui/gestures.ts');
+  // Types with the time since the one before, and whether that ends in the dark.
+  const runs = [
+    [[['double-click', 0]], false],
+    [[['double-click', 0], ['double-click', 900]], false], // out of Settings, then out of the sidebar
+    [[['double-click', 0], ['click', 600]], true], // three taps
+    [[['double-click', 0], ['click', 1100]], false], // back, then into something else
+    [[['click', 0], ['click', 200], ['click', 200], ['click', 200]], false],
+    [[['double-click', 0], ['double-click', 900], ['double-click', 1400]], true],
+    [[['double-click', 0], ['double-click', 900], ['double-click', 1600]], false],
+    [[['double-click', 0], ['scroll-down', 200], ['click', 200]], false],
+    [[['double-click', 0], ['double-click', 600], ['scroll-up', 300], ['double-click', 600]], false],
+  ];
+  for (const enabled of [true, false]) for (const source of ['left-arm', 'right-arm', 'ring', 'watch']) for (const atBase of [true, false]) for (const [run, dark] of runs) {
+    const s = new Shell(), delivered = [];
+    let slept = 0, at = 1000;
+    Object.assign(context, { isArmInput: gestures.isArmInput, isWatchInput: gestures.isWatchInput,
+      isDirectionalInput: () => false, armTapsSleepSetting: { get: () => enabled } });
+    Object.assign(s, { screenOn: true, focus: 'window', armTaps: new gestures.ArmTaps(), cancelEscapeMenuTimer() {}, syncInputFocus() {}, notices: { takeInput: () => false }, sleep: () => slept++,
+      stack: { isAtBase: () => atBase, handleInput: (e) => delivered.push(e) },
+      foregroundWindow: () => ({ handleInput: (e) => delivered.push(e), requestRender() {} }) });
+    for (const [type, after] of run) await s.receiveInput({ ...event(type, at += after), source });
+    const sleeps = dark && enabled && source.endsWith('-arm');
+    const label = `${source} ${enabled} ${JSON.stringify(run)}`;
+    assert.equal(slept, Number(sleeps), label);
+    assert.equal(delivered.length, run.length - Number(sleeps), `${label}: nothing on screen acts on the last one as well`);
+  }
+});
+
+test('of the taps that pile up in a stall only the newest counts', async () => {
+  const source = ts.createSourceFile('c.ts', read('app/g2/ios-preview-controller.ts'), ts.ScriptTarget.Latest, true);
+  const parts = source.statements.filter((s) => (ts.isFunctionDeclaration(s) && s.name.text === 'actsOnce') ||
+    (ts.isVariableStatement(s) && /^(LATE_INPUT|SLOW_INPUT)/.test(s.declarationList.declarations[0].name.getText(source))));
+  const methods = source.statements.find((s) => ts.isClassDeclaration(s) && s.name?.text === 'IosPreviewController')
+    .members.filter((m) => ['wasOvertaken', 'handleRingEvent'].includes(m.name?.getText(source)));
+  assert.equal(parts.length, 4); assert.equal(methods.length, 2);
+  const received = [], context = { exports: {}, setTimeout, console, ...load('app/g2/events.ts'),
+    shell: { getForegroundApp: () => null }, rawInputEventToInputEvent: (input) => input };
+  vm.createContext(context);
+  vm.runInContext(js(parts.map((s) => s.getText(source)).join('\n') + '\nexport class C {\n' + methods.map((s) => s.getText(source)).join('\n') + '\n}'), context);
+  const c = Object.assign(new context.exports.C(), { inputQueue: Promise.resolve(), newestInput: null, active: true, state: { phase: 'connected' },
+    onActivity() {}, logBluetooth() {}, fail(error) { throw error; }, receiveInput: async (input) => received.push(input.eventType) });
+  const { CLICK_EVENT, DOUBLE_CLICK_EVENT, SCROLL_TOP_EVENT, SCROLL_BOTTOM_EVENT, RING_LONG_PRESS_RELEASE_EVENT: UP } = context.OsEventTypeList;
+  const arrive = async (ageMs, ...types) => {
+    received.length = 0;
+    for (const eventType of types) c.handleRingEvent({ kind: 'sys-event', eventType, eventSource: 1, arrivedAtMs: Date.now() - ageMs });
+    await c.inputQueue;
+    return [...received];
+  };
+  assert.deepEqual(await arrive(5, CLICK_EVENT, SCROLL_TOP_EVENT, SCROLL_TOP_EVENT), [CLICK_EVENT, SCROLL_TOP_EVENT, SCROLL_TOP_EVENT], 'quick ones all count');
+  assert.deepEqual(await arrive(3000, UP, DOUBLE_CLICK_EVENT, UP, UP, DOUBLE_CLICK_EVENT, UP), [UP, UP, UP, DOUBLE_CLICK_EVENT, UP]);
+  assert.deepEqual(await arrive(3000, SCROLL_BOTTOM_EVENT), [SCROLL_BOTTOM_EVENT], 'a single late one is not lost');
+});
+
 test('bounded history preserves equal-time events, snapshots and arrival gaps; pause and clear work', () => {
   const log = new monitor.InputEventLog();
   const first = event('ring-press'); log.add(first); first.type = 'unknown';
@@ -86,9 +143,9 @@ test('bounded history preserves equal-time events, snapshots and arrival gaps; p
 });
 
 test('Input events captures while visible, pauses for history, and unsubscribes on removal', () => {
-  const textwrap = load('app/graphics/textwrap.ts');
+  const textwrap = load('app/graphics/textwrap.ts', rtlModules);
   const graphics = require('../.test-build/app/graphics/image.js');
-  const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {} });
+  const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {}, ...rtlModules });
   const font = BdfFont.parse(read('app/fonts/terminus/ter-u18n.bdf'));
   class RecordingImage extends graphics.GrayImage {
     texts = [];

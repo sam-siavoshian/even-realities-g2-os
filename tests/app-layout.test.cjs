@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
-const { bordered, unbordered, edged, sameViewport } = require('./helpers/viewport.cjs');
+const { bordered, unbordered } = require('./helpers/viewport.cjs');
 const read = (file) => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const js = (source) => ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -66,22 +66,20 @@ test('Terminal can disable its tall default, follow the global band or choose a 
   assert.equal(g.windowTop('min', 'terminal'), 0);
 });
 
-test('Full Screen widens Tall windows to the panel and drops depth, beside a bottom row or popup only', () => {
+test('Full Screen widens Tall windows to the panel, beside a bottom row or popup only', () => {
   const g = geometry();
   g.settings.displayLayoutSetting.value = 'fullscreen';
-  g.settings.uiDepthSetting.value = '48';
   // A side strip leaves no width to spare: there it is Tall.
   assert.equal(g.displayLayout(), 'tall');
   assert.deepEqual(g.rect('min'), { x: 64, y: 28, width: 576, height: 452 });
   g.settings.appSwitcherPositionSetting.value = 'bottom';
   assert.equal(g.displayLayout(), 'fullscreen');
   // Tall's height and the panel's width, the row still reserved under it,
-  // always shown; no room for a frame, nor for depth.
+  // always shown; no room for a frame.
   assert.deepEqual(g.rect('min'), { x: 0, y: 28, width: 640, height: 416 });
   assert.deepEqual({ ...g.switcherRect('min') }, { x: 0, y: 444, width: 640, height: 36 });
   assert.equal(g.sidebarStripVisible('window'), true);
   assert.equal(g.windowFramed(), false);
-  assert.equal(g.uiDepth(), 0);
   // With the status bar in the row, there's no frame top for a header either.
   g.settings.statusBarPositionSetting.value = 'bottom';
   assert.equal(g.statusInSwitcherRow(), true);
@@ -91,10 +89,9 @@ test('Full Screen widens Tall windows to the panel and drops depth, beside a bot
   assert.deepEqual(g.rect('max'), { x: 0, y: 0, width: 640, height: 452 });
   assert.equal(g.statusBarTop('max'), 452);
   assert.equal(g.windowFramed(), false);
-  // Per app: depth follows the foreground app's mode.
+  // Per app.
   g.settings.displayLayoutSetting.value = 'band-middle';
   g.settings.navigateDisplayLayoutSetting.value = 'fullscreen';
-  assert.deepEqual([g.uiDepth('navigate'), g.uiDepth('launcher'), g.uiDepth()], [0, 48, 48]);
   assert.deepEqual([g.rect('min', 'navigate').width, g.rect('min', 'launcher').width], [640, 576]);
 });
 
@@ -124,10 +121,13 @@ test('all display modes and layouts stay within the display and align content be
           g.settings[`${appId}DisplayLayoutSetting`].value = mode;
           const wide = g.displayLayout(appId) === 'fullscreen';
           if (wide) assert.equal(side, false, 'Full Screen only beside a bottom row or popup');
-          assert.equal(g.uiDepth(appId), side || wide ? 0 : 48);
+          assert.equal(g.uiDepth(appId), 48);
+          // Windows that would reach the edges stop short of them, by what the depth needs.
+          const inset = g.depthInset(appId);
+          assert.equal(inset > 0, side || wide);
           for (const heightMode of ['min', 'medium', 'max']) {
             const rect = g.rect(heightMode, appId);
-            assert.equal(rect.x + rect.width, wide ? 640 : { left: 640, right: 576, bottom: 608, popup: 608 }[switcher]);
+            assert.equal(rect.x + rect.width + inset, wide ? 640 : { left: 640, right: 576, bottom: 608, popup: 608 }[switcher]);
             const header = g.windowHeaderHeight(appId), footer = g.windowFooterHeight(appId);
             assert.equal(g.statusInSwitcherRow(appId), statusBar === 'bottom' && g.switcherRowHeight(appId) > 0);
             if (switcher === 'popup') {
@@ -172,9 +172,6 @@ test('the app switcher can sit on the right edge', () => {
   assert.equal(g.isOnSwitcherEdge(600, 10, 'min'), true);
   assert.equal(g.isOnSwitcherEdge(10, 200, 'min'), false);
   assert.equal(g.windowFramed(), false);
-  // Depth needs the bottom row's side margins.
-  g.settings.uiDepthSetting.value = '32';
-  assert.equal(g.uiDepth(), 0);
   // Full Screen needs the width a strip takes: beside one it is Tall.
   g.settings.displayLayoutSetting.value = 'fullscreen';
   assert.deepEqual(g.rect('min'), { x: 0, y: 28, width: 576, height: 452 });
@@ -217,6 +214,7 @@ test('a popup app switcher centres 576-wide windows, whose edges the status bar 
   g.settings.windowBorderSetting.value = 'all';
   g.settings.statusBarVisibilitySetting.value = 'always';
   g.settings.displayLayoutSetting.value = 'fullscreen';
+  g.settings.uiDepthSetting.value = '0';
   assert.equal(g.windowFramed(), false);
   assert.deepEqual(g.rect('max'), { x: 0, y: 0, width: 640, height: 452 });
   assert.equal(g.statusBarTop('max'), 452);
@@ -237,9 +235,6 @@ test('a bottom app switcher centres 576-wide windows and hangs one tall tab unde
   assert.equal(g.switcherRect('min').y, 444);
   // The true centre is the viewport's own with the window centred.
   assert.equal(g.screenCenterInViewportX(), 288);
-  // Depth applies only here, as does the window frame.
-  g.settings.uiDepthSetting.value = '-48';
-  assert.equal(g.uiDepth(), -48);
   assert.equal(g.windowFramed(), true);
   // Full Screen: windows take the panel's width over the row, which stays.
   g.settings.displayLayoutSetting.value = 'fullscreen';
@@ -247,6 +242,35 @@ test('a bottom app switcher centres 576-wide windows and hangs one tall tab unde
   assert.deepEqual({ ...g.switcherRect('max') }, { x: 0, y: 444, width: 640, height: 36 });
   assert.equal(g.sidebarStripVisible('window'), true);
   assert.equal(g.windowFramed(), false);
+});
+
+test('every depth applies in every layout, and shifts nothing off the display', () => {
+  const g = geometry();
+  // Half the depth on each lens, and one more for the status bar's own.
+  const shift = (depth) => depth === 0 ? 0 : Math.abs(depth) / 2 + 1;
+  for (const position of ['left', 'right', 'bottom', 'popup']) {
+    for (const layout of [...LAYOUTS, 'immersive']) {
+      g.settings.appSwitcherPositionSetting.value = position;
+      g.settings.displayLayoutSetting.value = layout;
+      g.settings.uiDepthSetting.value = '0';
+      const flat = g.rect('max');
+      for (const depth of [-62, -48, -32, -16, 16, 32, 48, 62]) {
+        g.settings.uiDepthSetting.value = String(depth);
+        const at = `${position} ${layout} ${depth}`, rect = g.rect('max'), strip = g.switcherRect('max');
+        assert.equal(g.uiDepth(), depth, at);
+        for (const { x, width } of [rect, strip]) {
+          assert.ok(x - shift(depth) >= 0 && x + width + shift(depth) <= 640, `${at}: ${x} ${width}`);
+        }
+        // Only the width gives way, the same at both sides, on whole bytes; and the strip still meets the window.
+        assert.deepEqual([rect.y, rect.height], [flat.y, flat.height], at);
+        assert.equal(rect.x - flat.x, g.depthInset(), at);
+        assert.equal(flat.width - rect.width, 2 * g.depthInset(), at);
+        assert.equal(rect.x % 2 + rect.width % 2, 0, at);
+        if (position === 'left') assert.equal(strip.x + strip.width, rect.x, at);
+        if (position === 'right') assert.equal(rect.x + rect.width, strip.x, at);
+      }
+    }
+  }
 });
 
 test('an immersive app fills the panel without chrome rows, frame or depth, in any layout', () => {
@@ -265,14 +289,42 @@ test('an immersive app fills the panel without chrome rows, frame or depth, in a
     assert.equal(g.sidebarStripVisible('window', 'onboarding'), false);
     assert.equal(g.sidebarStripVisible('sidebar', 'onboarding'), true);
     assert.equal(g.uiDepth('onboarding'), 0);
-    // Other apps keep the layout and its depth.
-    const depth = position === 'bottom' || position === 'popup' ? 48 : 0;
-    assert.equal(g.uiDepth('launcher'), depth);
-    assert.equal(g.uiDepth(), depth);
+    // Other apps keep the layout and the depth.
+    assert.equal(g.uiDepth('launcher'), 48);
+    assert.equal(g.uiDepth(), 48);
     assert.notDeepEqual(g.rect('min', 'launcher'), panel);
     assert.equal(g.setAppImmersive('onboarding', false), true);
     assert.deepEqual(g.rect('min', 'onboarding'), g.rect('min', 'launcher'));
-    assert.equal(g.uiDepth('onboarding'), depth);
+    assert.equal(g.uiDepth('onboarding'), 48);
+  }
+});
+
+test('the Immersive display mode gives windows all the room the chrome leaves, beside or over it', () => {
+  for (const [position, layout] of [['left', 'tall'], ['right', 'tall'], ['bottom', 'fullscreen'], ['popup', 'fullscreen']]) {
+    for (const statusBar of ['top', 'bottom']) {
+      const [g, same] = ['immersive', layout].map((value) => {
+        const made = geometry();
+        made.settings.appSwitcherPositionSetting.value = position;
+        made.settings.statusBarPositionSetting.value = statusBar;
+        made.settings.uiDepthSetting.value = '48';
+        made.settings.displayLayoutSetting.value = value;
+        return made;
+      });
+      const where = `${position} ${statusBar}`;
+      assert.equal(g.displayLayout(), layout, where);
+      for (const appId of [undefined, 'launcher', 'terminal', 'navigate']) {
+        assert.equal(g.isImmersive(appId), false);
+        // The switcher is on screen without its focus, as in any mode (a popup never is).
+        assert.equal(g.sidebarStripVisible('window', appId), position !== 'popup', where);
+        for (const mode of ['min', 'medium', 'max']) {
+          assert.deepEqual(g.rect(mode, appId), same.rect(mode, appId), where);
+          assert.deepEqual({ ...g.switcherRect(mode, appId) }, { ...same.switcherRect(mode, appId) }, where);
+        }
+      }
+      // An app's own mode still wins.
+      g.settings.navigateDisplayLayoutSetting.value = 'band-bottom';
+      assert.equal(g.displayLayout('navigate'), 'band-bottom');
+    }
   }
 });
 
@@ -531,7 +583,13 @@ const shellScene = require('../.test-build/app/graphics/shell-scene.js');
 const displayList = require('../.test-build/app/graphics/display-list.js');
 const notificationTypes = require('../.test-build/app/native/notification-types.js');
 const ICON = notificationTypes.NOTIFICATION_ICON_SIZE;
-function chromeLayer(g, { notifications = 0, phoneBattery = null, windows = 1, trayIcons = [], glassesModel = 'G2' } = {}) {
+/** ui-scale.ts with the given display mode. */
+function uiScaleOf(layout) {
+  const context = { exports: {}, require: () => ({ getStringSetting: () => layout() }) };
+  vm.runInNewContext(js(read('app/graphics/ui-scale.ts')), context);
+  return context.exports;
+}
+function chromeLayer(g, { notifications = 0, notificationIcons = true, phoneBattery = null, windows = 1, trayIcons = [], glassesModel = 'G2' } = {}) {
   const measuredText = [];
   const font = { lineHeight: 12, ascent: 10, measureText: (text) => { measuredText.push(text); return text.length * 4; },
     drawText: (image, x, y, text, value) => { for (let i = 0; i < text.length; i++) image.fillRect(x + i * 4, y + 2, 2, 6, value); } };
@@ -542,6 +600,7 @@ function chromeLayer(g, { notifications = 0, phoneBattery = null, windows = 1, t
     '../../graphics/shell-scene': shellScene, '../../graphics/image': graphics,
     '../../graphics/display-list': displayList, '../../graphics/ui-fonts': { getDefaultSmallFont: () => font, getDefaultMediumFont: () => font },
     '../../graphics/textwrap': require('../.test-build/app/graphics/textwrap.js'),
+    '../../graphics/ui-scale': uiScaleOf(() => g.settings.displayLayoutSetting.value),
     '../../graphics/battery': require('../.test-build/app/graphics/battery.js'),
     './ambient-cards': { activeAmbientCards: () => [] },
     '../../native/notification-icons': { ALL_NOTIFICATIONS: 0x7fffffff, readActiveNotificationIcons: (max) => {
@@ -553,7 +612,7 @@ function chromeLayer(g, { notifications = 0, phoneBattery = null, windows = 1, t
     '../../native/notification-types': notificationTypes,
     '../../native/phone-battery': { readPhoneBatteryState: () => ({ battery: phoneBattery, charging: false }) },
     '../../util/render-freshness': { renderPassAllowsStaleData: () => false },
-    '../dashboard-settings': { batteryDisplayModeSetting: { get: () => 'icon' }, phoneBatteryVisibilitySetting: settings,
+    '../dashboard-settings': { statusBarNotificationIconsSetting: { get: () => notificationIcons }, batteryDisplayModeSetting: { get: () => 'icon' }, phoneBatteryVisibilitySetting: settings,
       glassesBatteryVisibilitySetting: settings, glassesModelName: () => glassesModel, batteryIndicatorVisible: () => true },
     '../clock-format': { formatClockDate: () => 'Thu Oct 2', formatClockTime: () => '9:41' },
     '../layers': { LayerStack: { allocateShellKey: () => nextKey++ } },
@@ -646,6 +705,95 @@ test('over an immersive window the chrome draws only the switcher, and only whil
     assert.equal(parts.length, 1, position);
     assert.notEqual(parts[0].shellKey, 2, position);
     if (position === 'bottom') assert.deepEqual([parts[0].x, parts[0].y, parts[0].image.width], [0, 444, 640]);
+  }
+});
+
+test('in the Immersive display mode the switcher and status bar show while a window has focus, clear of it', () => {
+  for (const position of ['left', 'right', 'bottom', 'popup']) {
+    for (const statusBar of ['top', 'bottom']) {
+      const g = geometry();
+      g.settings.appSwitcherPositionSetting.value = position;
+      g.settings.statusBarPositionSetting.value = statusBar;
+      g.settings.displayLayoutSetting.value = 'immersive';
+      const { chrome } = chromeLayer(g, { windows: 2, phoneBattery: 80 });
+      const where = `${position} ${statusBar}`;
+      const image = chrome.paint(), content = g.rect('min');
+      const lit = (left, top, width, height) => {
+        for (let y = top; y < top + height; y++) for (let x = left; x < left + width; x++) if (image.pixels[y * 640 + x] > 1) return true;
+        return false;
+      };
+      assert.equal(lit(content.x, content.y, content.width, content.height), false, `${where}: nothing over the window`);
+      if (position !== 'popup') {
+        const strip = g.switcherRect('min');
+        assert.equal(lit(strip.x, strip.y, strip.width, strip.height), true, `${where}: the switcher`);
+      }
+      const inRow = position === 'bottom' && statusBar === 'bottom';
+      const barTop = inRow ? g.switcherRect('min').y : g.statusBarTop('min');
+      // Past the middle, where the batteries are (left of a right-hand strip).
+      assert.equal(lit(400, barTop, 170, g.TOP_BAR_HEIGHT), true, `${where}: the batteries`);
+    }
+  }
+});
+
+test('a side strip is as tall as a min-height window: the screen\'s height where every window has it', () => {
+  for (const [position, x] of [['left', 0], ['right', 576]]) {
+    const g = geometry();
+    g.settings.appSwitcherPositionSetting.value = position;
+    for (const layout of ['immersive', 'tall', 'fullscreen']) {
+      g.settings.displayLayoutSetting.value = layout;
+      assert.deepEqual({ ...g.switcherRect('min', 'launcher') }, { x, y: 0, width: 64, height: 480 }, `${position} ${layout}`);
+    }
+    // A band's strip keeps to it, also beside a tall terminal session.
+    g.settings.displayLayoutSetting.value = 'band-middle';
+    assert.deepEqual({ ...g.switcherRect('max', 'terminal') }, { x, y: 96, width: 64, height: 288 });
+    g.setAppImmersive('onboarding', true);
+    assert.deepEqual({ ...g.switcherRect('min', 'onboarding') }, { x, y: 0, width: 64, height: 480 });
+  }
+});
+
+test('a side strip uses its whole height before a second column, and shows every window it scrolls to', () => {
+  // Its icons' cells by window, found as touches find them.
+  const cellsOf = (chrome, strip, windows) => {
+    const cells = new Map();
+    for (let y = strip.y; y < strip.y + strip.height; y++) {
+      for (let x = strip.x; x < strip.x + strip.width; x++) {
+        const index = chrome.windowIndexAt(x, y, windows);
+        if (index === null) continue;
+        const cell = cells.get(index) ?? { left: x, right: x, top: y, bottom: y, area: 0 };
+        cells.set(index, { left: Math.min(cell.left, x), right: Math.max(cell.right, x), top: cell.top, bottom: y, area: cell.area + 1 });
+      }
+    }
+    return cells;
+  };
+  for (const position of ['left', 'right']) {
+    // Windows with large icons at most, and those on screen at once, in two columns of small ones.
+    for (const [layout, large, visible] of [['immersive', 10, 24], ['tall', 11, 24], ['band-middle', 6, 12]]) {
+      const g = geometry();
+      g.settings.appSwitcherPositionSetting.value = position;
+      g.settings.displayLayoutSetting.value = layout;
+      const strip = g.switcherRect('min');
+      for (const windows of [large, visible / 2 + 1, visible + 3]) {
+        const { chrome, state } = chromeLayer(g, { windows });
+        const where = `${position} ${layout} ${windows}`;
+        state.focus = 'sidebar';
+        // Down through every window, then wrapping round to the first.
+        for (const index of [...Array(windows).keys(), 0]) {
+          state.selectedIndex = index;
+          const image = chrome.paint(), cells = cellsOf(chrome, strip, windows);
+          assert.equal(cells.size, Math.min(windows, visible), where);
+          assert.equal(new Set([...cells.values()].map((cell) => cell.left)).size, windows > large ? 2 : 1, where);
+          // Whole cells, so none lies under another, clear of the status bar's rows and the strip's end.
+          for (const { left, right, top, bottom, area } of cells.values()) {
+            assert.equal(area, (right - left + 1) * (bottom - top + 1), where);
+            assert.ok(top >= strip.y + g.TOP_BAR_HEIGHT && bottom < strip.y + strip.height, where);
+          }
+          const selected = cells.get(index);
+          assert.ok(selected, `${where}: window ${index} is on screen`);
+          const middle = (selected.top + selected.bottom) >> 1;
+          assert.equal(image.pixels[middle * 640 + (position === 'left' ? selected.right : selected.left)], 255, `${where}: window ${index} is highlighted`);
+        }
+      }
+    }
   }
 });
 
@@ -1159,30 +1307,6 @@ function resizeHandler(file, globals, own = []) {
   return (viewport) => context.global.onmessage({ data: { type: 'resize-window', windowId: 'test', viewport } });
 }
 
-test('Navigate resize preserves its active route and window, and remeasures an open menu', () => {
-  let paints = 0;
-  let menuSize;
-  const window = { windowId: 'test', viewportWidth: 640, viewportHeight: 452, viewport: bordered(640, 452),
-    menu: { resize: (size) => { menuSize = size; } }, lastSubmittedFingerprint: 'old' };
-  const route = { destination: 'Home' };
-  const resize = resizeHandler('app/apps/navigate/navigate-app.worker.ts', {
-    window, route, phase: 'navigating', render: () => { paints++; }, sameViewport,
-  });
-  resize(bordered(576, 260));
-  assert.equal(window.viewportHeight, 260);
-  assert.equal(window.viewportWidth, 576);
-  assert.deepEqual(window.viewport, bordered(576, 260));
-  assert.equal(window.lastSubmittedFingerprint, '');
-  assert.equal(route.destination, 'Home');
-  assert.deepEqual(menuSize, bordered(576, 260));
-  resize(bordered(576, 260));
-  assert.equal(paints, 1);
-  // What the edges touch changing is a new layout too, at the same size.
-  resize(edged(576, 260, 'top'));
-  assert.equal(paints, 2);
-  assert.deepEqual(menuSize, edged(576, 260, 'top'));
-});
-
 test('Terminal resize keeps the view identity, negotiates its grid and skips position-only changes', () => {
   const calls = [];
   const window = { kind: 'view', windowId: 'test', socket: 'session-1',
@@ -1271,4 +1395,15 @@ test('resizing a terminal reconnects with the new grid and ignores callbacks fro
   assert.equal(newSocket.messages[0].width, 80);
   assert.equal(newSocket.messages[0].height, 16);
   assert.equal(client.state().status, 'Authenticating...');
+});
+
+test('with their setting off, notification icons are neither shown nor read, wherever the status bar is', () => {
+  for (const position of ['side', 'bottom']) {
+    const g = geometry();
+    g.settings.appSwitcherPositionSetting.value = position;
+    const { chrome, requested } = chromeLayer(g, { notifications: 3, notificationIcons: false });
+    chrome.paintParts();
+    assert.deepEqual(requested, []);
+    assert.deepEqual(keysOf(chrome.statusItems()), []);
+  }
 });

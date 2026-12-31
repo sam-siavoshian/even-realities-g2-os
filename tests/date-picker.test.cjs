@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 
 function load(file, modules = {}) {
   const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
@@ -14,11 +15,11 @@ function load(file, modules = {}) {
   return context.exports;
 }
 
-const textwrap = load('app/graphics/textwrap.ts');
+const textwrap = load('app/graphics/textwrap.ts', rtlModules);
 const graphics = require('../.test-build/app/graphics/image.js');
 const plane = load('app/graphics/plane.ts', { './image': graphics });
 const gestures = load('app/ui/gestures.ts');
-const { BdfFont } = load('app/graphics/bdffont.ts');
+const { BdfFont } = load('app/graphics/bdffont.ts', rtlModules);
 const font = (name) => BdfFont.parse(fs.readFileSync(path.join(__dirname, `../app/fonts/terminus/${name}.bdf`), 'utf8'));
 const fonts = { getDefaultSmallFont: () => font('ter-u12n'), getDefaultMediumFont: () => font('ter-u16n') };
 const layers = load('app/ui/layers.ts', {

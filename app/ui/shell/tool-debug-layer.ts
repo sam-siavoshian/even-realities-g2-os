@@ -38,7 +38,7 @@ function dialogY(): number {
 const DETAIL_PADDING = 14;
 
 export class ToolDebugMenuLayer extends MenuLayer {
-  constructor(appId: string | null, entries: ToolDebugEntry[], private readonly onClosed: () => void) {
+  constructor(appId: string | null, entries: ToolDebugEntry[]) {
     super(appId ? `Assistant tools: ${appId}` : "Assistant tools", buildItems(appId, entries), {
       x: dialogX(),
       y: dialogY(),
@@ -46,10 +46,6 @@ export class ToolDebugMenuLayer extends MenuLayer {
       squareCorners: true,
       minHeight: 0,
     });
-  }
-
-  onRemoved(): void {
-    this.onClosed();
   }
 }
 

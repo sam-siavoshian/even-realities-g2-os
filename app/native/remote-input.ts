@@ -1,5 +1,6 @@
 import { createListenerPool, type InterfaceAddress } from '../remote/listeners';
 import { Utils } from '@nativescript/core';
+import { APP_NAME } from '../version';
 declare const com: any;
 export function remoteNative(onRequestReady: () => void) {
   return createListenerPool(() => {
@@ -15,5 +16,5 @@ export function randomTokenSecret(): string { return String(com.faceclaw.app.Fac
 export function tokenHash(value: string): string { return String(com.faceclaw.app.FaceclawRemoteInput.getInstance().hash(value)); }
 export function copyRemoteToken(value: string): void {
   const context = Utils.android.getApplicationContext();
-  context.getSystemService('clipboard').setPrimaryClip(android.content.ClipData.newPlainText('Faceclaw input token', value));
+  context.getSystemService('clipboard').setPrimaryClip(android.content.ClipData.newPlainText(`${APP_NAME} input token`, value));
 }

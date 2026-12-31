@@ -53,6 +53,7 @@ const MIRROR_TOUCH_GESTURES: Record<Exclude<MirrorTouchKind, "tap">, WearRemoteI
   "swipe-right": "swipe-right",
 };
 import { GlanceHost } from "./glance-host";
+import { SilentModeLink } from "./silent-mode";
 import { mirrorToPanelFraction, phonePreviewCrop } from "./phone-preview-crop";
 import { type GlanceEvent } from "./glance-state";
 import { isPreviewOnlyMode } from "../phone-ui/onboarding-state";
@@ -63,8 +64,9 @@ import { voiceActivity } from "../ui/shell/voice-activity";
 import { GrayImage } from "../graphics/image";
 import { flattenPlanesWithDraws, planesFingerprint, type Plane } from "../graphics/plane";
 import { prepareFrameDraws } from "../graphics/glyph-wire";
-import { createLockScreenImage, LOCK_SCREEN_SURFACE_ID } from "./lock-screen";
+import { createLockScreenImage, LOCK_SCREEN_SURFACE_ID, LOCK_SCREEN_TIMEOUT_MS } from "./lock-screen";
 import { rawInputEventToInputEvent, shell, type ShellInputOutcome } from "../ui/shell/shell";
+import { isQuietNotification } from "../ui/notification-groups";
 import { NotificationPopupDelay, notificationPopupDelayMs } from "../ui/shell/notification-popup-delay";
 import { type InputEvent } from "../ui/gestures";
 import { registerSystemTools } from "../assistant/system-tools";
@@ -74,12 +76,13 @@ import { registerNavigateTools } from "../assistant/navigate-tools";
 import { registerRoamTools } from "../assistant/roam-tools";
 import { syncAssistantBridge } from "../assistant/bridge-sync";
 import { registerWindowTools } from "../assistant/window-tools";
+import { isAppRemoved } from "../apps/launcher/removed-apps";
 import { WorkerAppHost } from "../ui/shell/worker-window";
 import { ALL_APPS } from "../apps/all-apps";
 import { type AppContext, type AppDefinition, type AppLaunchParams, type TextEditorHost } from "../apps/app-definition";
 import { type InProcessAppOptions, type InProcessWindow } from "../ui/shell/in-process-window";
 import { loadPersistedOpenApps, savePersistedOpenApps } from "../ui/shell/open-apps-persistence";
-import { appViewportRect, isOnSwitcherEdge, screenHeight, screenWidth, sidebarStripVisible, windowEdges, type ScreenRect, type WindowHeightMode } from "../ui/shell/geometry";
+import { appViewportRect, depthInset, isOnSwitcherEdge, screenHeight, screenWidth, sidebarStripVisible, windowEdges, type ScreenRect, type WindowHeightMode } from "../ui/shell/geometry";
 import { sameEdges } from "../ui/viewport";
 import { type ContinuousCaptureOptions, type LayerActions, type MicCount, type TextSettingsEditToggle, type TranscriptionChoice } from "../ui/layers";
 import { type KeyboardInputSession } from "../ui/shell/keyboard-input";
@@ -112,6 +115,7 @@ import {
   type GlassesPadStatus,
 } from "./glasses-display-state";
 import { PreviewDisplayTarget, type DisplayTarget } from "../native/preview-display";
+import { APP_NAME } from "../version";
 
 type ConnectionPhase = "disconnected" | "connecting" | "connected" | "charging" | "disconnecting";
 
@@ -181,9 +185,6 @@ const SCREEN_TIMEOUT_CHECK_MS = 1_000;
 // voiceActivity holder for continuous capture (Transcribe, Calculator's
 // continuous mode, the Teleprompter reader).
 const CONTINUOUS_CAPTURE_HOLDER = "continuous-capture";
-// The lock screen is a short notice, not something to read at leisure; it
-// ignores the screen-timeout setting (including "never").
-const LOCK_SCREEN_TIMEOUT_MS = 15_000;
 const EVENHUB_SCREEN_OFF_SUSPEND_DELAY_MS = 5_000;
 const EVENHUB_WAKE_READY_TIMEOUT_MS = 4_500;
 const FOREGROUND_NOTIFICATION_MIN_UPDATE_MS = 30_000;
@@ -197,10 +198,11 @@ const RECORDING_MIN_CAPTURE_MS = 1_000;
 // Below this, a disconnect is more likely a flat battery than a BLE problem.
 const LOW_BATTERY_PERCENT = 5;
 const EVEN_APP_DETECTED_MESSAGE =
-  "The Even Realities app appears to be running. If Faceclaw has trouble connecting, open its app settings and force stop it.";
+  `The Even Realities app appears to be running. If ${APP_NAME} has trouble connecting, open its app settings and force stop it.`;
 
 // The launcher grid's app list for the paired glasses; also fixes the app ids apps.launch accepts.
-const launchableApps = () => ALL_APPS.filter((app) => app.showInLauncher !== false && app.isSupported?.() !== false);
+const launchableApps = () => ALL_APPS.filter((app) =>
+  app.showInLauncher !== false && app.isSupported?.() !== false && !isAppRemoved(app.appId));
 
 /**
  * The global settings window viewport sizes depend on: the paired glasses'
@@ -209,7 +211,9 @@ const launchableApps = () => ALL_APPS.filter((app) => app.showInLauncher !== fal
  * the chrome rows each window loses to it: below them, whether the status
  * bar joins the row (dropping the top bar, for the window frame's top row
  * if it has a frame); with a popup, whether the status bar keeps rows of its
- * own and the window frame (where the status bar goes only moves windows).
+ * own and the window frame (where the status bar goes only moves windows);
+ * and the width given up to the display's depth, also under the display
+ * modes Navigate and Terminal can have of their own.
  */
 function viewportSizesKey(): string {
   const position = appSwitcherPositionSetting.get();
@@ -219,7 +223,8 @@ function viewportSizesKey(): string {
     : position === "popup" ? `popup|${statusBarVisibilitySetting.get()}|${framed}`
     : "strip";
   const layout = displayLayoutSetting.get();
-  return `${screenWidth()}x${screenHeight()}|${layout.startsWith("band-") ? "band" : layout}|${switcher}`;
+  const insets = [depthInset(), depthInset("navigate"), depthInset("terminal")];
+  return `${screenWidth()}x${screenHeight()}|${layout.startsWith("band-") ? "band" : layout}|${switcher}|${insets.join()}`;
 }
 
 /** The global settings that move window surfaces without resizing them. */
@@ -296,7 +301,7 @@ class DashboardController {
   private displayPreview: ImageSource | null = createInitialDisplayPreview();
   /** The screen area displayPreview shows (Preview scaling), or null for the whole panel. */
   private displayPreviewCrop: ScreenRect | null = null;
-  private silentMode = false;
+  private readonly silentLink: SilentModeLink;
   // Brightness value last pushed to the glasses; see pushBrightness.
   private lastPushedBrightness: string | null = null;
   // Last battery level the glasses reported, kept across disconnects so a
@@ -322,7 +327,7 @@ class DashboardController {
   private readonly glance = new GlanceHost({
     getDisplay: () => this.display,
     getProvider: () => ALL_APPS.find((app) => app.glanceboard)?.glanceboard ?? null,
-    canShow: () => (this.phase === "connected" || this.isPreviewDisplayActive()) && !this.glassesLocked,
+    canShow: () => (this.phase === "connected" || this.isPreviewDisplayActive()) && !this.glassesLocked && !shell.isSilentMode(),
     ensureSessionActive: (frameId) => this.ensureEvenHubSessionActive(frameId),
     onHiddenWhileAsleep: () => {
       if (!shell.isScreenOn()) this.handleScreenStateChanged(false);
@@ -471,6 +476,14 @@ class DashboardController {
     for (const app of ALL_APPS) {
       app.boot?.(this.buildAppContext(app));
     }
+    this.silentLink = new SilentModeLink({
+      release: () => {
+        void this.communicator?.setSilentMode(false).catch((error) => {
+          this.appendLog(`silent mode release failed: ${this.formatError(error)}`);
+        });
+      },
+      log: (line) => this.appendLog(line),
+    });
     timerEngine.onChange(() => this.refreshAlarmReliabilityWarning());
     this.offAndroidNotification = onAndroidNotificationPosted((notificationKey) => this.handleAndroidNotificationPosted(notificationKey));
     this.offAndroidNotificationRemoved = onAndroidNotificationRemoved((notificationKey) => this.handleAndroidNotificationRemoved(notificationKey));
@@ -552,7 +565,7 @@ class DashboardController {
         status: this.status,
         glassesLocked: this.glassesLocked,
         glassesWorn: this.glassesWorn,
-        silentMode: this.silentMode,
+        silentMode: shell.isSilentMode(),
         lastHeadsetBattery: this.lastHeadsetBattery,
       }),
       appendLog: (line) => this.appendLog(line),
@@ -932,14 +945,12 @@ class DashboardController {
   }
 
   private desiredFaceclawWakeLeaseState(): boolean {
-    // The same firmware lease owns two stock wake paths: deferred dashboard
-    // launch while EvenHub is suspended, and suppression of the stock Even AI
-    // foreground app when Faceclaw handles the glasses wakeword. Without the
-    // latter, Even AI displaces EvenHub before our first wake frame can ACK.
-    return (
-      this.customFirmwareConfirmed &&
-      (suspendEvenHubWhenScreenOffSetting.get() || wakeWordActionSetting.get() !== "off")
-    );
+    // The same firmware lease owns two stock wake paths: dashboard launch while
+    // no EvenHub page is up (suspended, or lost and being reopened), and the
+    // stock Even AI foreground app. Without the latter, Even AI displaces
+    // EvenHub before our first wake frame can ACK, and opens even when the
+    // wakeword is set to be ignored. So hold it for every session.
+    return this.customFirmwareConfirmed;
   }
 
   private async syncFaceclawWakeLease(
@@ -1229,14 +1240,10 @@ class DashboardController {
     if (this.phase === "charging") {
       return chargingPreviewMessage(this.glassesDisplayState());
     }
-    if (this.silentMode && this.phase === "connected") {
-      // Say how to leave it. Silent mode is entered and exited only by the
-      // same gesture on the glasses, the firmware ignores all input and blanks
-      // the display while it is on, and nothing here can turn it off -- there
-      // is no setter, only onSilentMode. So a user who triggered it by
-      // accident sees a connected pair of glasses that answers nothing, with
-      // no way to find out why. The instruction belongs where they are looking.
-      return "Connected (Silent mode — long-press both touchpads on the glasses to exit)";
+    if (shell.isSilentMode() && this.phase === "connected") {
+      // Someone who turned it on by accident sees a connected pair of glasses
+      // that answers nothing, so say how to leave it where they are looking.
+      return "Silent mode (hold both sides of the glasses, or tap the moon, to end it)";
     }
     // The preview compositor keeps the mirror live (including as a black
     // frame while the simulated screen is off), so never cover it.
@@ -1267,7 +1274,7 @@ class DashboardController {
     const batteries = shell.getBatteryLevels();
     return {
       phase: this.phase,
-      silentMode: this.silentMode,
+      silentMode: shell.isSilentMode(),
       screenOn: shell.isScreenOn(),
       battery: this.lastHeadsetBattery,
       glassesModel: glassesModelName(),
@@ -1648,9 +1655,7 @@ class DashboardController {
         });
       });
       this.offSilentMode = communicator.onSilentMode((silent) => {
-        if (this.silentMode === silent) return;
-        this.silentMode = silent;
-        this.emit();
+        this.silentLink.report(silent);
       });
       this.offWearState = communicator.onWearState((wearing) => {
         this.handleWearState(wearing);
@@ -2498,11 +2503,13 @@ class DashboardController {
       }
       const inputEvent = rawInputEventToInputEvent(event);
       if (!acceptInput(inputEvent)) return;
+      this.wearRemote?.noteInput(inputEvent);
       // The gesture, plus which app is on screen and whether input goes to it,
       // the sidebar, or a shell overlay. Java only knows the raw event codes,
       // and without the target the export says what was pressed but not who
       // spent the time drawing the answer.
       frameTimings.annotateFrame(frameId, `${inputEvent.type} ${shell.describeInputTarget()}`);
+      if (shell.takeSilentInput(inputEvent, event.eventType === OsEventTypeList.HEAD_UP_EVENT)) return;
       if (this.glassesLocked) {
         const ringDoubleTap =
           inputEvent.type === "double-click" &&
@@ -3057,7 +3064,7 @@ class DashboardController {
     if (notification && shouldPopUpNewNotification(notification.packageName)) {
       this.notificationPopups.post(notificationKey, notificationPopupDelayMs(notification));
     }
-    this.requestShellRender();
+    if (shell.showsNotifications()) this.requestShellRender();
   }
 
   private handleAndroidNotificationRemoved(notificationKey: string): void {
@@ -3069,14 +3076,14 @@ class DashboardController {
     } catch (error) {
       this.appendLog(`closing a removed notification's popup failed: ${this.formatError(error)}`);
     }
-    this.requestShellRender();
+    if (shell.showsNotifications()) this.requestShellRender();
   }
 
   /** A posted notification waited out its popup delay: show it, if it is still there. */
   private popUpAndroidNotification(notificationKey: string): void {
     try {
       const notification = readActiveNotifications(ALL_NOTIFICATIONS).find((item) => item.key === notificationKey);
-      if (!notification || !shouldPopUpNewNotification(notification.packageName)) return;
+      if (!notification || isQuietNotification(notification) || !shouldPopUpNewNotification(notification.packageName)) return;
       // New notifications open a shell modal over the app viewport; if the
       // screen was off, wake for it and go back to sleep when it is closed.
       // Waking while already on would steal focus, so only wake from sleep.
@@ -3092,7 +3099,7 @@ class DashboardController {
   }
 
   private async playBuzzerSequence(payload: Uint8Array): Promise<void> {
-    if (this.phase !== "connected" || !this.communicator) {
+    if (this.phase !== "connected" || !this.communicator || shell.isSilentMode()) {
       return;
     }
     await this.communicator.playBuzzerSequence(payload);
@@ -3130,11 +3137,9 @@ class DashboardController {
       connected: phase === "connected" || phase === "charging",
       charging: phase === "charging" || (shell.getBatteryLevels().headsetCharging ?? false),
     });
-    if (phase === "disconnected") {
-      // Kept across "connecting": silent mode blocks app launches, so it can
-      // itself cause the reconnect churn, and Java re-reports it either way.
-      this.silentMode = false;
-    }
+    // Kept across "connecting": the glasses' own silent mode blocks app launches,
+    // so it can itself cause the reconnect churn, and Kotlin re-reports it either way.
+    if (phase === "disconnected") this.silentLink.reset();
     this.emit();
   }
 

@@ -26,6 +26,7 @@ import { isAutoReconnectSuppressed, resumeAutoReconnect } from "../g2/reconnect-
 import { isPreviewOnlyMode } from "./onboarding-state";
 import { formatErrorMessage } from "../util/format-error";
 import { screenHeight, screenWidth } from "../ui/shell/geometry";
+import { APP_NAME } from "../version";
 
 /** The paired glasses' screen aspect (4:3 on the G2, 27:11 on the RayNeo iO). */
 function lensAspectRatio(): number {
@@ -120,9 +121,9 @@ export class MainViewModel extends RemoteControlsViewModel {
     }));
     // The input style can change from the glasses' Settings app too, and the
     // subscription delivers no snapshot of its own: catch up on a re-attach.
-    this.refreshInputStyle();
+    this.refreshSettings();
     this.unsubscribers.push(onAnySettingChanged(() => {
-      this.refreshInputStyle();
+      this.refreshSettings();
       this.syncBleBandwidthPolling();
     }));
     this.syncBleBandwidthPolling();
@@ -615,6 +616,12 @@ export class MainViewModel extends RemoteControlsViewModel {
       console.error("screen recording stop failed", error);
     }
   }
+
+  /** For main-page.xml, which can't import the constant. */
+  readonly appName = APP_NAME;
+
+  readonly batteryOptimizationWarningMessage =
+    `Android will slow ${APP_NAME} to a crawl when the phone screen is off unless it is exempt from battery optimization.`;
 
   get batteryOptimizationWarningVisible(): boolean {
     return this._batteryOptimizationWarningVisible;

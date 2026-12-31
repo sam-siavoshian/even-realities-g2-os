@@ -2,14 +2,14 @@ import { GrayImage } from "../../graphics/image";
 import { type Plane } from "../../graphics/plane";
 import * as frameTimings from "../../native/frame-timings";
 import { beginRenderPass, endRenderPass } from "../../util/render-freshness";
-import { InputEvent } from "../gestures";
+import { InputEvent, isTouchReport } from "../gestures";
 import { Layer, LayerActions, LayerContext, LayerStack, PaintBelow } from "../layers";
 import { type MenuItem } from "../menu";
 import { WindowMenuLayer } from "../window-menu";
 import { windowIcon } from "./chrome-layer";
 import { type IconName } from "../../graphics/icons";
 import { appViewport, setAppImmersive, type WindowHeightMode } from "./geometry";
-import { shell, type ShellWindow } from "./shell";
+import { shell, type DeferredInputPaint, type ShellWindow } from "./shell";
 
 /**
  * A window whose app logic runs on the main thread (launcher, settings):
@@ -34,12 +34,14 @@ export type InProcessWindowOptions = {
   immersive?: boolean;
   /**
    * The window's tap-then-hold context menu: app-specific entries only (the
-   * shared Focus app switcher / Voice input / Close window entries live in
+   * shared Switch app / Voice input / Close window entries live in
    * the shell's system menu, on long-press). Called at open time, so the
    * items can reflect current app state. Omitted or empty means the window
    * has no menu of its own, and tap-then-hold opens the system menu instead.
    */
   menuItems?: () => MenuItem[];
+  /** That menu's title, when it is about one thing in the window; the window's own title by default. */
+  menuTitle?: () => string | undefined;
   /** Dedicated chat gestures: click menu, hold microphone, tap-hold system menu. */
   holdToTalk?: boolean;
   isVoiceCapturing?: () => boolean;
@@ -110,7 +112,11 @@ export function createInProcessWindow(options: InProcessWindowOptions): InProces
     });
   };
   // Handed to app code as a bare callback, so it takes no arguments.
-  const requestRender = () => renderInNewFrame(0);
+  const requestRender = () => {
+    // The input being handled repaints the window anyway; don't paint twice.
+    if (handlingInput && deferInputRender()) inputFrameId ??= frameTimings.startFrame(`render:${options.windowId}`);
+    else renderInNewFrame(0);
+  };
   let heightMode = options.heightMode ?? "min";
   setAppImmersive(options.appId, options.immersive ?? false);
   const viewportSize = () => appViewport(heightMode, options.appId);
@@ -126,6 +132,10 @@ export function createInProcessWindow(options: InProcessWindowOptions): InProces
   // requires fresh data (same contract as the dashboard render loop).
   let nextRenderWantsFreshData = false;
   let closed = false;
+  // The frame of the first input not painted yet, while the host defers its
+  // repaint (ShellConfig.deferInputPaint).
+  let inputFrameId: number | null = null;
+  let handlingInput = false;
 
   async function render(frameId: number): Promise<void> {
     if (closed) {
@@ -135,6 +145,9 @@ export function createInProcessWindow(options: InProcessWindowOptions): InProces
       return;
     }
     frameTimings.annotateFrame(frameId, `window=${options.windowId}`);
+    // This paint shows every input so far, whatever asked for it.
+    if (inputFrameId !== null && inputFrameId !== frameId) frameTimings.finishFrame(inputFrameId, `coalesced into frame#${frameId}`);
+    inputFrameId = null;
     const wantFreshData = nextRenderWantsFreshData;
     nextRenderWantsFreshData = false;
     beginRenderPass(!wantFreshData);
@@ -152,6 +165,32 @@ export function createInProcessWindow(options: InProcessWindowOptions): InProces
     }
   }
 
+  const inputPaint: DeferredInputPaint = {
+    settle: () => {
+      if (closed || inputFrameId === null) return;
+      beginRenderPass(true);
+      try {
+        stack.paint();
+      } finally {
+        endRenderPass();
+      }
+    },
+    paint: async () => {
+      if (inputFrameId !== null) await render(inputFrameId);
+    },
+  };
+
+  /** Repaint with the inputs waiting behind this one; false if the host doesn't defer. */
+  function deferInputRender(): boolean {
+    return shell.deferInputPaint(inputPaint);
+  }
+
+  async function renderInput(frameId: number): Promise<void> {
+    if (!deferInputRender()) return render(frameId);
+    if (inputFrameId === null) inputFrameId = frameId;
+    else frameTimings.finishFrame(frameId, `coalesced into frame#${inputFrameId}`);
+  }
+
   const appMenuItems = () => options.menuItems?.() ?? [];
 
   // The window's tap-then-hold menu: the app's own entries, or the shell's
@@ -164,7 +203,7 @@ export function createInProcessWindow(options: InProcessWindowOptions): InProces
       return;
     }
     options.onAppMenuOpened?.();
-    stack.push(new WindowMenuLayer(options.title, items, options.holdToTalk));
+    stack.push(new WindowMenuLayer(options.menuTitle?.() ?? options.title, items, options.holdToTalk));
   };
 
   const window: ShellWindow = {
@@ -176,6 +215,8 @@ export function createInProcessWindow(options: InProcessWindowOptions): InProces
     // The window's own LayerStack decides per layer whether a swipe is
     // directional or falls back to click / double-click.
     acceptsDirectional: true,
+    takesDirections: () => stack.acceptsDirectional(),
+    clickOnlyOpens: () => stack.clickOnlyOpens(),
     holdToTalk: options.holdToTalk,
     isVoiceCapturing: options.isVoiceCapturing,
     keepsScreenOn: options.keepsScreenOn,
@@ -212,16 +253,26 @@ export function createInProcessWindow(options: InProcessWindowOptions): InProces
       if ((!options.holdToTalk && event.type === "short-then-long-press") ||
           (options.holdToTalk && event.type === "click" && stack.isAtBase())) {
         openWindowMenu();
-        await render(frameId);
+        await renderInput(frameId);
         return;
       }
       // Spanned separately from the paint: an app's input handler may await
       // real work (launching an app, a network call), and that used to show up
       // as a bare multi-second gap inside the shell's handle-input span.
-      await frameTimings.spanAsync(frameId, `app-input:${options.windowId}`, () =>
-        stack.handleInput(event),
-      );
-      await render(frameId);
+      const top = stack.top;
+      handlingInput = true;
+      try {
+        await frameTimings.spanAsync(frameId, `app-input:${options.windowId}`, () =>
+          stack.handleInput(event),
+        );
+      } finally {
+        handlingInput = false;
+      }
+      if (isTouchReport(event) && stack.top === top) {
+        frameTimings.finishFrame(frameId, "touch report: nothing to repaint");
+        return;
+      }
+      await renderInput(frameId);
     },
     requestRender,
     relayout: () => {
@@ -274,6 +325,10 @@ export class YieldAtRootLayer implements Layer {
   /** Directional swipes reach the inner layer only if it understands them. */
   get acceptsDirectional(): boolean | undefined {
     return this.inner.acceptsDirectional;
+  }
+
+  get clickOnlyOpens(): boolean | undefined {
+    return this.inner.clickOnlyOpens;
   }
 
   hitTest(x: number, y: number, ctx: LayerContext): Promise<boolean> | boolean {

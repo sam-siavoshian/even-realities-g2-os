@@ -38,7 +38,7 @@ export const SIDEBAR_WIDTH = 64;
  * width stays 576, centred, leaving SIDEBAR_WIDTH / 2 at each side: one
  * pixel for the side of the window's frame (windowFramed), the rest for the
  * whole display's stereo shift (uiDepth). Full Screen windows take those
- * margins too, giving up both. When the row's contents don't fit, the
+ * margins too, all but what the shift needs (depthInset). When the row's contents don't fit, the
  * switcher grows a second row (see setSwitcherBarHeight).
  */
 export const SWITCHER_ROW_HEIGHT = 36;
@@ -63,7 +63,7 @@ export function setSwitcherBarHeight(height: number, appId?: string): boolean {
   return which === "reserved";
 }
 
-/** Which edge the app switcher is on, or a popup (Settings > Customization). */
+/** Which edge the app switcher is on, or a popup (Settings > Display). */
 export function switcherPosition(): AppSwitcherPosition {
   return appSwitcherPositionSetting.get();
 }
@@ -81,14 +81,16 @@ function appDisplayLayout(appId?: string) {
 }
 
 /**
- * The display mode an app's windows use (see dashboard-settings.ts
- * DisplayLayout): its own, or the global one. Full Screen needs the width a
- * side strip takes, so beside one it is Tall.
+ * The layout an app's windows use (see dashboard-settings.ts DisplayLayout):
+ * its own display mode's, or the global one's. Immersive lays windows out as
+ * Full Screen does, which needs the width a side strip takes, so beside one
+ * either is Tall.
  */
-export function displayLayout(appId?: string): DisplayLayout {
+export function displayLayout(appId?: string): Exclude<DisplayLayout, "immersive"> {
   const own = appDisplayLayout(appId);
   const layout = own === "global" || own === "default" ? displayLayoutSetting.get() : own;
-  return layout === "fullscreen" && sideStrip() ? "tall" : layout;
+  if (layout !== "fullscreen" && layout !== "immersive") return layout;
+  return sideStrip() ? "tall" : "fullscreen";
 }
 
 /** Fraction of the slack above a window band in each band display mode. */
@@ -108,7 +110,7 @@ function bandFraction(layout: DisplayLayout): number | undefined {
 /**
  * Apps whose windows are immersive right now: the whole panel, with no
  * status bar, window frame or room kept for the switcher (which overlays
- * them only while it has focus), at depth 0. An app switches it at runtime
+ * them only while it has focus), always at depth 0. An app switches it at runtime
  * (InProcessWindow.setImmersive; the onboarding's first pages), so it is
  * per app, like the per-app display modes.
  */
@@ -122,6 +124,7 @@ export function setAppImmersive(appId: string, immersive: boolean): boolean {
   return true;
 }
 
+/** Whether a window covers the whole panel, as its app asked. (The Immersive display mode's windows don't: see displayLayout.) */
 export function isImmersive(appId?: string): boolean {
   return appId !== undefined && immersiveApps.has(appId);
 }
@@ -160,8 +163,10 @@ export function sidebarStripVisible(focus: "sidebar" | "window", appId?: string)
 }
 
 /**
- * Screen rect of the switcher strip. A side strip aligns to the min-height
- * band (like the shell overlays). A bottom row sits right under the given
+ * Screen rect of the switcher strip. A side strip takes the band of a
+ * min-height window: the shell overlays' where windows come in bands, the
+ * whole height of the screen where every window has it (Tall, immersive).
+ * A bottom row sits right under the given
  * (foreground) window and spans its width, so a band shorter than the
  * screen has no gap below it; it moves when the foreground switches to a
  * window of another height, as the top bar does. Over an immersive window
@@ -185,9 +190,9 @@ export function switcherRect(heightMode: WindowHeightMode, appId?: string): { x:
       };
     }
     case "right":
-      return { x: screenWidth() - SIDEBAR_WIDTH, y: minWindowTop(appId), width: SIDEBAR_WIDTH, height: minWindowHeight(appId) };
+      return { x: screenWidth() - depthInset(appId) - SIDEBAR_WIDTH, y: minWindowTop(appId), width: SIDEBAR_WIDTH, height: windowBandHeight("min", appId) };
     default:
-      return { x: 0, y: minWindowTop(appId), width: SIDEBAR_WIDTH, height: minWindowHeight(appId) };
+      return { x: depthInset(appId), y: minWindowTop(appId), width: SIDEBAR_WIDTH, height: windowBandHeight("min", appId) };
   }
 }
 
@@ -323,52 +328,71 @@ export function statusBarTop(heightMode: WindowHeightMode, appId?: string): numb
  * is modal: while it shows, the whole screen is the switcher's.
  */
 export function isOnSwitcherEdge(x: number, y: number, heightMode: WindowHeightMode, appId?: string): boolean {
+  const strip = switcherRect(heightMode, appId);
   switch (switcherPosition()) {
     case "popup":
       return true;
     case "bottom":
-      return y >= switcherRect(heightMode, appId).y;
+      return y >= strip.y;
     case "right":
-      return x >= screenWidth() - SIDEBAR_WIDTH;
+      return x >= strip.x;
     default:
-      return x < SIDEBAR_WIDTH;
+      return x < strip.x + strip.width;
   }
 }
 
-/** Width of app windows: the screen's when Full Screen or immersive, else SIDEBAR_WIDTH less (576 on the G2). */
+/** Width of app windows: the screen's when Full Screen or immersive, else SIDEBAR_WIDTH less (576 on the G2); less the depth's inset. */
 function appViewportWidth(appId?: string): number {
-  return fullWidth(appId) ? screenWidth() : screenWidth() - SIDEBAR_WIDTH;
+  return screenWidth() - 2 * depthInset(appId) - (fullWidth(appId) ? 0 : SIDEBAR_WIDTH);
 }
 
 /**
  * Left edge (x) of app windows: past a left strip, centred above a bottom
  * row (see SWITCHER_ROW_HEIGHT) or under a popup switcher, else the screen
- * edge.
+ * edge; in from there by the depth's inset.
  */
 export function appViewportLeft(appId?: string): number {
-  if (fullWidth(appId)) return 0;
+  const inset = depthInset(appId);
+  if (fullWidth(appId)) return inset;
   switch (switcherPosition()) {
     case "left":
-      return SIDEBAR_WIDTH;
+      return inset + SIDEBAR_WIDTH;
     case "bottom":
     case "popup":
       return SIDEBAR_WIDTH / 2;
     default:
-      return 0;
+      return inset;
   }
 }
 
 /**
- * Stereo depth of the whole display (Settings > Customization > Depth), in
+ * Stereo depth of the whole display (Settings > Display > Depth), in
  * the firmware's depth units; the shell scene carries it to the compositor,
- * which shifts the screen and everything drawn over it per lens. Only with
- * the switcher at the bottom or a popup, where the windows' side margins,
- * less the window frame's pixel, leave room for the shift; not while the
- * given (foreground) app's windows are Full Screen or immersive, which have
- * no margins.
+ * which shifts the screen and everything drawn over it per lens. Not while
+ * the given (foreground) app has asked for the whole panel.
  */
 export function uiDepth(appId?: string): number {
-  return sideStrip() || fullWidth(appId) ? 0 : Number(uiDepthSetting.get());
+  return appId !== undefined && immersiveApps.has(appId) ? 0 : Number(uiDepthSetting.get());
+}
+
+/** A depth is split between the two lenses: each shifts by half of it. */
+const LENSES = 2;
+/** What the chrome's own depth shifts it by on top of the display's (the status bar's -2, chrome-layer.ts). */
+const CHROME_SHIFT = 1;
+/** Windows start on, and span, whole bytes of the panel's 4-bit pixels. */
+const PIXELS_PER_BYTE = 2;
+
+/**
+ * Columns left blank at each side of the screen so that the lenses' opposite
+ * shifts (uiDepth) push nothing off it. Beside a bottom row or popup
+ * switcher the windows' own side margins are room enough; Full Screen and
+ * immersive windows, and a side strip with the windows next to it, reach the
+ * screen's edges and give up what the depth needs, none at depth 0.
+ */
+export function depthInset(appId?: string): number {
+  const depth = Math.abs(uiDepth(appId));
+  if (depth === 0 || (!sideStrip() && !fullWidth(appId))) return 0;
+  return Math.ceil((depth / LENSES + CHROME_SHIFT) / PIXELS_PER_BYTE) * PIXELS_PER_BYTE;
 }
 
 /**
@@ -452,8 +476,8 @@ function verticalPositionFraction(appId?: string): number {
 }
 
 /**
- * Top edge (y) of a min-height window. The sidebar and shell overlays always
- * align to this band, even while a taller window is foreground.
+ * Top edge (y) of a min-height window. The sidebar (see switcherRect) and shell
+ * overlays start here, even while a taller window is foreground.
  */
 export function minWindowTop(appId?: string): number {
   return windowTop("min", appId);

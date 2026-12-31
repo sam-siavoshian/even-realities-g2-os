@@ -8,7 +8,7 @@ import {
 } from "../../../graphics/battery";
 import { type GrayImage, type UiFont } from "../../../graphics/image";
 import { ensureLocationPermission, hasLocationPermission } from "../../../native/location-permissions";
-import { onAndroidNotificationsChanged, readActiveNotificationIcons } from "../../../native/notification-icons";
+import { onAndroidNotificationsChanged, openNotificationList, readActiveNotificationIcons } from "../../../native/notification-icons";
 import { NOTIFICATION_ICON_SIZE } from "../../../native/notification-types";
 import { readPhoneBatteryState } from "../../../native/phone-battery";
 import { voiceControlBridge } from "../../../native/voice-control";
@@ -168,7 +168,9 @@ export class SystemCardWidget implements GlanceWidget {
   start(requestRender: () => void): void {
     this.requestRender = requestRender;
     this.scheduleMinuteTick();
-    this.unsubscribeNotifications = onAndroidNotificationsChanged(() => this.requestRender?.());
+    const closeList = openNotificationList();
+    const offChanged = onAndroidNotificationsChanged(() => this.requestRender?.());
+    this.unsubscribeNotifications = () => { offChanged(); closeList(); };
     this.unsubscribeRecording = voiceControlBridge.onRecordingChange(() => this.requestRender?.());
     this.unsubscribeSettings = onAnySettingChanged(() => this.requestRender?.());
     this.unsubscribeTimers = timerEngine.onChange(() => {

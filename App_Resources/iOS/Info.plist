@@ -11,7 +11,7 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleDisplayName</key>
-  <string>Faceclaw</string>
+  <string>SamOS</string>
   <key>CFBundleShortVersionString</key>
   <string>0.9.1</string>
   <key>CFBundleVersion</key>
@@ -19,26 +19,31 @@
   <key>LSRequiresIPhoneOS</key>
   <true/>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>Faceclaw uses Bluetooth to connect to your glasses and ring, display your apps, and receive gestures.</string>
+  <string>SamOS uses Bluetooth to connect to your glasses and ring, display your apps, and receive gestures.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Faceclaw uses your phone microphone for voice input when your glasses are disconnected.</string>
+  <string>SamOS uses your phone microphone for voice input when your glasses are disconnected.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
-  <string>Faceclaw turns audio from your glasses or phone microphone into text for the app you choose. Dictation uses on-device recognition.</string>
+  <string>SamOS turns audio from your glasses or phone microphone into text for the app you choose. Dictation uses on-device recognition.</string>
   <key>NSCameraUsageDescription</key>
-  <string>Faceclaw uses the camera to scan QR codes for app URLs you open in Developer.</string>
+  <string>SamOS uses the camera to scan QR codes for app URLs you open in Developer.</string>
   <key>NSCalendarsUsageDescription</key>
-  <string>Faceclaw reads your upcoming calendar events to display them in Calendar and Glanceboard on your glasses.</string>
+  <string>SamOS reads your upcoming calendar events to display them in Calendar and Glanceboard on your glasses.</string>
   <key>NSCalendarsFullAccessUsageDescription</key>
-  <string>Faceclaw reads your upcoming calendar events to display them in Calendar and Glanceboard on your glasses.</string>
+  <string>SamOS reads your upcoming calendar events to display them in Calendar and Glanceboard on your glasses.</string>
+  <key>NSHealthShareUsageDescription</key>
+  <string>SamOS shows your heart rate, activity, sleep and workouts from your watch on your glasses. It only reads them, and sends them nowhere else.</string>
   <key>NSAppleMusicUsageDescription</key>
-  <string>Faceclaw shows what is playing in Apple Music on your glasses, controls playback, and lets you browse and play your music library from the glasses.</string>
+  <string>SamOS shows what is playing in Apple Music on your glasses, controls playback, and lets you browse and play your music library from the glasses.</string>
   <key>NSLocationWhenInUseUsageDescription</key>
-  <string>Faceclaw uses your location for local weather, turn-by-turn navigation, and true north on the glasses compass.</string>
+  <string>SamOS uses your location for local weather, turn-by-turn navigation, and true north on the glasses compass.</string>
+  <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+  <string>Always lets you start navigation from your glasses while the phone is locked. SamOS only follows your location while a route or the map is running.</string>
   <key>NSLocationTemporaryUsageDescriptionDictionary</key>
-  <dict><key>Navigation</key><string>Precise location lets Faceclaw follow your route and show upcoming turns on your glasses.</string></dict>
+  <dict><key>Navigation</key><string>Precise location lets SamOS follow your route and show upcoming turns on your glasses.</string></dict>
   <key>UIBackgroundModes</key>
   <array>
     <string>bluetooth-central</string>
+    <string>bluetooth-peripheral</string>
     <string>location</string>
   </array>
   <key>NSAppTransportSecurity</key>
@@ -54,7 +59,7 @@
     </dict>
   </dict>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Faceclaw connects to the terminal servers and developer app URLs you configure on your local network.</string>
+  <string>SamOS connects to the terminal servers and developer app URLs you configure on your local network.</string>
   <key>UILaunchScreen</key>
   <dict/>
   <!-- Required: an app built with the iOS 27 SDK crashes at launch without the scene

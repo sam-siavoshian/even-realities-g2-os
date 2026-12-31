@@ -6,7 +6,7 @@ import { toolRegistry, type ToolResult, type ToolSpec } from "../../assistant/to
 import { appViewport, type WindowHeightMode } from "./geometry";
 import { type Viewport } from "../viewport";
 import * as frameTimings from "../../native/frame-timings";
-import { shell, type ShellWindow } from "./shell";
+import { type LongPressVoice, shell, type ShellWindow } from "./shell";
 import { publishWorkerState } from "./worker-state";
 
 /**
@@ -95,6 +95,8 @@ export type WorkerAppReply =
       heightMode?: WindowHeightMode;
       /** Send the window hardware-keyboard keys (see WorkerWindowSpec). */
       acceptsKeys?: boolean;
+      /** Send the window swipes as such (see WorkerWindowSpec). */
+      acceptsDirectional?: boolean;
     }
   | {
       /**
@@ -140,7 +142,13 @@ export type WorkerAppReply =
       windowId: string;
       hasAppMenu: boolean;
       claimsLongPress: boolean;
+      /** Hold-to-talk (see ShellWindow.longPressVoice). */
+      longPressVoice: LongPressVoice | null;
+      /** See ShellWindow.takesDirections; left out by windows that always do or never do. */
+      takesDirections?: boolean;
     }
+  /** Hold off the screen timeout while this window is in front, or stop (see ShellWindow.keepsScreenOn). */
+  | { type: "set-keeps-screen-on"; windowId: string; on: boolean }
   | {
       /** Open or focus the Settings app, optionally jumping to a section. */
       type: "open-settings";
@@ -273,7 +281,9 @@ export class WorkerAppHost {
   private readonly openWindows = new Set<string>();
   private readonly windowIconActivity = new Map<string, IconActivity>();
   /** Per-window gesture bindings, as last reported (see set-window-gestures). */
-  private readonly windowGestures = new Map<string, { hasAppMenu: boolean; claimsLongPress: boolean }>();
+  private readonly windowGestures = new Map<string, { hasAppMenu: boolean; claimsLongPress: boolean; longPressVoice: LongPressVoice | null; takesDirections?: boolean }>();
+  /** Windows that asked to keep the screen on (see set-keeps-screen-on). */
+  private readonly windowsKeepingScreenOn = new Set<string>();
   private readonly pendingToolCalls = new Map<string, PendingToolCall>();
   private nextCallSerial = 1;
   /**
@@ -363,6 +373,7 @@ export class WorkerAppHost {
             focus: message.focus,
             heightMode: message.heightMode,
             acceptsKeys: message.acceptsKeys,
+            acceptsDirectional: message.acceptsDirectional,
           });
           break;
         case "set-height-mode":
@@ -400,7 +411,13 @@ export class WorkerAppHost {
           this.windowGestures.set(message.windowId, {
             hasAppMenu: message.hasAppMenu,
             claimsLongPress: message.claimsLongPress,
+            longPressVoice: message.longPressVoice,
+            takesDirections: message.takesDirections,
           });
+          break;
+        case "set-keeps-screen-on":
+          if (message.on && this.openWindows.has(message.windowId)) this.windowsKeepingScreenOn.add(message.windowId);
+          else this.windowsKeepingScreenOn.delete(message.windowId);
           break;
         case "open-settings":
           this.options.openSettings(message.section);
@@ -519,10 +536,14 @@ export class WorkerAppHost {
       layoutSize: () => viewport,
       hasAppMenu: () => this.windowGestures.get(spec.windowId)?.hasAppMenu ?? false,
       claimsLongPress: () => this.windowGestures.get(spec.windowId)?.claimsLongPress ?? false,
+      longPressVoice: () => this.windowGestures.get(spec.windowId)?.longPressVoice ?? null,
+      takesDirections: () => this.windowGestures.get(spec.windowId)?.takesDirections ?? spec.acceptsDirectional ?? false,
+      keepsScreenOn: () => this.windowsKeepingScreenOn.has(spec.windowId),
       close: () => {
         if (closed) return;
         closed = true;
         this.openWindows.delete(spec.windowId);
+        this.windowsKeepingScreenOn.delete(spec.windowId);
         if (!this.openWindows.size) this.options.navigationSensors?.stop();
         this.windowGestures.delete(spec.windowId);
         this.windowIconActivity.delete(spec.windowId);

@@ -4,7 +4,7 @@ import { getDefaultSmallFont } from "../../graphics/ui-fonts";
 import type { GrayImage } from "../../graphics/image";
 import { getDashboardLogo } from "../../graphics/logo";
 import { wrapText } from "../../graphics/textwrap";
-import { FACECLAW_VERSION } from "../../version";
+import { APP_NAME, FACECLAW_VERSION } from "../../version";
 import {
   cancelLocalModelDownload,
   deleteLocalModel,
@@ -23,12 +23,18 @@ import {
   type AsrModelId,
 } from "../../native/asr-model";
 import { TextViewerLayer } from "../../apps/files/text-viewer";
+import { DepthPage } from "../../apps/onboarding/depth-page";
+import { DisplayModePage } from "../../apps/onboarding/display-mode-page";
+import { LayoutPage } from "../../apps/onboarding/layout-page";
+import type { OnboardingPage } from "../../apps/onboarding/onboarding-page";
+import { TextSizePage, textSizeLabel } from "../../apps/onboarding/text-size-page";
 import type { LayerContext } from "../layers";
 import { drawRightValueMenuItem, openModalMenu, submenuItem, type MenuItem } from "../menu";
 import { shell } from "../shell/shell";
 import {
   anthropicApiKeySetting,
   appSwitcherPositionSetting,
+  statusBarNotificationIconsSetting,
   statusBarPositionSetting,
   statusBarVisibilitySetting,
   windowBorderSetting,
@@ -48,10 +54,10 @@ import {
   veniceWebSearchSetting,
   batteryDisplayModeSetting,
   brightnessSetting,
+  type ConfigSettingEnum,
   autoBrightnessMinSetting,
   autoBrightnessMaxSetting,
   autoBrightnessCurveSetting,
-  dataCollectionSetting,
   distanceUnitSetting,
   glassesBatteryVisibilitySetting,
   glassesModelName,
@@ -67,7 +73,6 @@ import {
   previewScalingSetting,
   phoneInputStyleSetting,
   phoneRotationSetting,
-  ringConnectionModeSetting,
   glassesTypeSetting,
   sonioxApiKeySetting,
   whisperServerApiKeySetting,
@@ -76,19 +81,17 @@ import {
   whisperServerUrlSetting,
   screenFadeSetting,
   enumSettingMenuItem,
-  firmwareDebugFlagsSetting,
   lockScreenEnabledSetting,
   menuAnimationSetting,
   newNotificationDisplaySetting,
-  showBleBandwidthSetting,
-  suspendEvenHubWhenScreenOffSetting,
   temperatureUnitSetting,
   textSettingMenuItem,
   timeFormatSetting,
   toggleSettingMenuItem,
-  useMicControlSetting,
   voiceProviderSetting,
   screenTimeoutSetting,
+  armTapsSleepSetting,
+  silentModeSetting,
   wakeToLastAppSetting,
   wakeWordActionSetting,
   watchCanUnlockSetting,
@@ -100,6 +103,7 @@ import {
 } from "../dashboard-settings";
 import { watchAppInstall } from "../../native/watch-app-install";
 import { wearBridge } from "../../native/wear-bridge";
+import { settingPageMenuItem } from "./setting-page-layer";
 import { openSettingsSubMenu, SettingsPanelLayer, type SettingsSection } from "./settings-panel";
 import { watchAppInstallMenuItems } from "./watch-app-install-menu";
 import { uiFontPickerMenuItem } from "../font-picker";
@@ -117,13 +121,41 @@ export function createSettingsPanelLayer(): SettingsPanelLayer {
   return new SettingsPanelLayer(settingsSections());
 }
 
+/** An enum setting's row, opening its onboarding page rather than a plain list of values. */
+function enumSettingPageMenuItem<TValue extends string>(setting: ConfigSettingEnum<TValue>, page: () => OnboardingPage): MenuItem {
+  return settingPageMenuItem({
+    label: setting.label,
+    description: setting.description,
+    value: () => setting.displayValue(setting.get()),
+    page,
+  });
+}
+
 function settingsSections(): SettingsSection[] {
   const customizationItems = customizationRows();
   const voiceItems = voiceRows();
   const sections: SettingsSection[] = [
     {
       label: "Display",
+      // Everything the on-glasses onboarding asks.
       items: [
+        // A band (at one of five heights) / Tall / Full Screen / Immersive;
+        // the dashboard controller moves or reflows windows on change.
+        enumSettingPageMenuItem(displayLayoutSetting, () => new DisplayModePage("settings")),
+        // The whole display's stereo depth; the shell sends it with its scene.
+        enumSettingPageMenuItem(uiDepthSetting, () => new DepthPage("settings")),
+        // The UI font's size beside a paragraph in it.
+        settingPageMenuItem({
+          label: "Text size",
+          description: "Shows a paragraph at each size, to find one that is easy to read.",
+          value: textSizeLabel,
+          page: () => new TextSizePage("settings"),
+        }),
+        // Opens the modal font picker (face, weight, size) for UI text.
+        uiFontPickerMenuItem(),
+        // Left / right / bottom edge, or popup; the dashboard controller moves
+        // or resizes windows on change.
+        enumSettingPageMenuItem(appSwitcherPositionSetting, () => new LayoutPage("settings")),
         // Auto (ambient sensor) or an exact level; pushed to the glasses by
         // the dashboard controller when changed and on each connect.
         enumSettingMenuItem(brightnessSetting),
@@ -135,14 +167,13 @@ function settingsSections(): SettingsSection[] {
         }),
         toggleSettingMenuItem(lockScreenEnabledSetting),
         toggleSettingMenuItem(wakeToLastAppSetting),
-        // A band (at one of five heights) / Tall / Full Screen; the
-        // dashboard controller moves or reflows windows on change.
-        enumSettingMenuItem(displayLayoutSetting),
+        toggleSettingMenuItem(armTapsSleepSetting),
+        toggleSettingMenuItem(silentModeSetting),
       ],
     },
     {
       label: "Customization",
-      // Depth, the status bar's place and the border only apply (and only
+      // The status bar's place and the border only apply (and only
       // show) with the app switcher at the bottom or a popup; the panel
       // re-reads the rows each paint.
       get items() {
@@ -154,6 +185,7 @@ function settingsSections(): SettingsSection[] {
       label: NOTIFICATIONS_SETTINGS_SECTION,
       items: [
         enumSettingMenuItem(newNotificationDisplaySetting),
+        toggleSettingMenuItem(statusBarNotificationIconsSetting),
         notificationFilterMenuItem(),
       ],
     },
@@ -256,26 +288,6 @@ function settingsSections(): SettingsSection[] {
       hidden: () => glassesTypeSetting.get() !== "g2",
     },
     {
-      label: "Developer",
-      items: [
-        // Whether and how the phone opens its own BLE link to the R1 ring.
-        // Applied at connect time.
-        ringConnectionMenuItem(),
-        toggleSettingMenuItem(firmwareDebugFlagsSetting),
-        toggleSettingMenuItem(suspendEvenHubWhenScreenOffSetting),
-        toggleSettingMenuItem(useMicControlSetting),
-        toggleSettingMenuItem(showBleBandwidthSetting),
-      ],
-    },
-    {
-      label: "Privacy",
-      items: [
-        // First chosen in the on-glasses onboarding (app/apps/onboarding/).
-        enumSettingMenuItem(dataCollectionSetting),
-        bundledDocMenuItem("PRIVACY", "Privacy policy"),
-      ],
-    },
-    {
       label: "About",
       // The version/license blurb (renderDetail) draws above the bundled
       // project docs, in both the preview and the focused states.
@@ -293,20 +305,16 @@ function settingsSections(): SettingsSection[] {
         {
           label: "Disconnect from glasses",
           description: "Close the Bluetooth connection to the glasses and return them to standby.",
-          onSelect: async (ctx) => {
-            ctx.stack.clearToBase();
-            await ctx.actions.disconnect();
-          },
+          onSelect: (ctx) => ctx.actions.disconnect(),
         },
       ],
     },
   ];
   if (!global.isIOS) return sections;
   return sections.map(section => {
-    if (section.label === "Developer") return { ...section, items: [enumSettingMenuItem(ringConnectionModeSetting),
-      toggleSettingMenuItem(showBleBandwidthSetting)] };
-    if (section.label === "Display") return { ...section, items: section.items.filter(item =>
-      item.label !== screenTimeoutSetting.label) };
+    // The iPhone app follows the phone's own rotation lock.
+    if (section.label === "Phone display") return { ...section, items: section.items.filter(item =>
+      item.label !== phoneRotationSetting.label) };
     return section;
   });
 }
@@ -338,13 +346,6 @@ function voiceRows(): () => MenuItem[] {
  * stable list between paints.
  */
 function customizationRows(): () => MenuItem[] {
-  // Opens the modal font picker (face, weight, size) for UI text.
-  const font = uiFontPickerMenuItem();
-  // Left / right / bottom edge, or popup; the dashboard controller moves or
-  // resizes windows on change.
-  const position = enumSettingMenuItem(appSwitcherPositionSetting);
-  // The whole display's stereo depth; the shell sends it with its scene.
-  const depth = enumSettingMenuItem(uiDepthSetting);
   // Top bar, or the bottom: the right end of a bottom switcher's row, or a
   // bar under the window with a popup switcher; the dashboard controller
   // resizes or moves windows on change.
@@ -368,9 +369,8 @@ function customizationRows(): () => MenuItem[] {
     // Miles or kilometers: Weather's wind speed and Navigate's distances.
     enumSettingMenuItem(distanceUnitSetting),
   ];
-  const bottomRows = [font, position, depth, statusBar, windowBorder, ...rest];
-  const popupRows = [font, position, depth, statusBar, statusBarVisibility, windowBorder, ...rest];
-  const sideRows = [font, position, ...rest];
+  const bottomRows = [statusBar, windowBorder, ...rest];
+  const popupRows = [statusBar, statusBarVisibility, windowBorder, ...rest];
   return () => {
     switch (appSwitcherPositionSetting.get()) {
       case "bottom":
@@ -378,7 +378,7 @@ function customizationRows(): () => MenuItem[] {
       case "popup":
         return popupRows;
       default:
-        return sideRows;
+        return rest;
     }
   };
 }
@@ -643,24 +643,6 @@ function readBundledDoc(fileName: string): string {
   }
 }
 
-/**
- * Developer > Ring connection: the setting, except with a RayNeo iO, which
- * always takes the ring directly (effectiveRingConnectionMode): then a fixed,
- * disabled "Direct" row, the stored choice kept for G2 glasses.
- */
-function ringConnectionMenuItem(): MenuItem {
-  const item = enumSettingMenuItem(ringConnectionModeSetting);
-  const io = () => glassesTypeSetting.get() !== "g2";
-  return {
-    ...item,
-    disabled: io,
-    render: (args) => {
-      if (!io()) return item.render?.(args);
-      drawRightValueMenuItem(args.image, getDefaultSmallFont(), args.x, args.y, args.width, item.label, glassesTypeSetting.get() === "g1" ? "Direct (Even G1)" : "Direct (RayNeo iO)");
-    },
-  };
-}
-
 function renderWatchStatus(args: { image: GrayImage; x: number; y: number; width: number }): number {
   const { image, x, y, width } = args;
   const font = getDefaultSmallFont();
@@ -673,14 +655,14 @@ function renderWatchStatus(args: { image: GrayImage; x: number; y: number; width
     const connection = wearBridge.getWatchConnection();
     if (global.isIOS) {
       // iOS only says whether the app is installed; it may not be running.
-      if (connection.reachable) status = "The Faceclaw app is installed on your Apple Watch.";
+      if (connection.reachable) status = `The ${APP_NAME} app is installed on your Apple Watch.`;
       // The row under this installs it (watch-app-install-menu.ts).
-      else if (watchAppInstall.getState() === "not-installed") status = "Your Apple Watch doesn't have the Faceclaw app.";
+      else if (watchAppInstall.getState() === "not-installed") status = `Your Apple Watch doesn't have the ${APP_NAME} app.`;
       else status = "No Apple Watch is paired with this iPhone.";
     } else {
       status = connection.reachable
         ? `Connected to ${connection.watchName || "a watch"}.`
-        : "No watch connected. Install the Faceclaw watch app (wear/ in the source tree) on a Wear OS watch paired with this phone.";
+        : `No watch connected. Install the ${APP_NAME} watch app (wear/ in the source tree) on a Wear OS watch paired with this phone.`;
     }
   }
   const lines = wrapText(font, status, width);
@@ -698,9 +680,9 @@ function renderAbout(args: { image: GrayImage; x: number; y: number; width: numb
     image.bitBlt(logo, x, y + 4, { transparentZero: true });
   }
   const textX = logo ? x + logo.width + 12 : x;
-  image.drawText(font, textX, y + 8, "Faceclaw", 220);
+  image.drawText(font, textX, y + 8, APP_NAME, 220);
   image.drawText(font, textX, y + 24, `v${FACECLAW_VERSION}`, 170);
-  const blurb = "By James Babcock and other contributors. Distributed under the GNU General Public License, version 3.";
+  const blurb = "Based on Faceclaw by jimrandomh (James Babcock) and other contributors. Modified version, 2026. Distributed under the GNU General Public License, version 3.";
   const blurbY = y + Math.max(64, logo ? logo.height + 12 : 0);
   const blurbLines = wrapText(font, blurb, width);
   for (let i = 0; i < blurbLines.length; i++) {

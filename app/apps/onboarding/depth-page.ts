@@ -1,20 +1,22 @@
 import type { GrayImage } from "../../graphics/image";
-import { appSwitcherPositionSetting, uiDepthSetting, type UiDepth } from "../../ui/dashboard-settings";
+import { uiDepthSetting, type UiDepth } from "../../ui/dashboard-settings";
 import type { InputEvent } from "../../ui/gestures";
 import { Menu, type MenuDrawArgs } from "../../ui/menu-core";
 import { LIST_ROW_TEXT_INSET, listRowHeight } from "../../ui/metrics";
 import type { Edges } from "../../ui/viewport";
-import { layoutHasDepth } from "./layout-page";
 import { onboardingFont } from "./onboarding-fonts";
-import { drawPageHeading, PAGE_TEXT_INSET, type OnboardingNav, type OnboardingPage } from "./onboarding-page";
+import { drawPageHeading, PAGE_TEXT_INSET, type OnboardingNav, type OnboardingPage, type PagePlace } from "./onboarding-page";
 
 const CONTENT_GAP = 10;
 const COLUMN_WIDTH = 220;
+const EXPLANATIONS: Record<PagePlace, string> = {
+  onboarding: "Swipe to move the display nearer or farther away, then tap to continue. Change later in Settings > Display.",
+  settings: "Swipe to move the display nearer or farther away.",
+};
 
 /**
- * The whole display's stereo depth, after a layout that has one (Bottom or
- * Popup). Not immersive, so the page sits in the chosen layout, and the
- * depth is saved as the selection moves: the shell shifts everything with
+ * The whole display's stereo depth. Not immersive, so the page sits in the
+ * chosen layout, and the depth is saved as the selection moves: the shell shifts everything with
  * it, which is the only way to see the difference.
  */
 export class DepthPage implements OnboardingPage {
@@ -27,9 +29,7 @@ export class DepthPage implements OnboardingPage {
     draw: (args) => this.drawRow(args),
   });
 
-  applies(): boolean {
-    return layoutHasDepth(appSwitcherPositionSetting.get());
-  }
+  constructor(private readonly place: PagePlace = "onboarding") {}
 
   enter(): void {
     this.menu.select(uiDepthSetting.values.indexOf(uiDepthSetting.get()));
@@ -40,7 +40,7 @@ export class DepthPage implements OnboardingPage {
       image,
       padding,
       "Depth",
-      "Swipe to move the display nearer or farther away, then tap to continue. Change later in Settings > Customization.",
+      EXPLANATIONS[this.place],
     ) + CONTENT_GAP;
     // The list scrolls, so it runs to the window's bottom edge, with that
     // edge's padding after its last row.

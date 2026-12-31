@@ -1,8 +1,9 @@
 import { GrayImage, type UiFont } from "../../graphics/image";
-import { wrapText, truncateText } from "../../graphics/textwrap";
+import { lineLeft, truncateText, wrapText } from "../../graphics/textwrap";
 import { getDefaultSmallFont } from "../../graphics/ui-fonts";
+import { GESTURE_SCROLL, gestureHints } from "../gestures";
 import { Menu, type MenuDrawArgs } from "../menu-core";
-import { listRowHeight, textInkBounds } from "../metrics";
+import { lineStep, listRowHeight, textInkBounds } from "../metrics";
 import { minWindowHeight, minWindowTop, screenWidth } from "./geometry";
 
 /**
@@ -59,6 +60,11 @@ export type InputDialogContent<T extends InputDialogRow = InputDialogRow> = {
   /** The message body (a placeholder when nothing has been captured yet). */
   text: string;
   /**
+   * First wrapped line of the text to show, or null for its end. Set by a layer
+   * that scrolls the text: the header then hints at it when some doesn't fit.
+   */
+  firstLine?: number | null;
+  /**
    * Menu along the bottom edge (see createInputDialogMenu), or null for none.
    * Height is reserved for every item.
    */
@@ -90,8 +96,11 @@ function drawMenuRow({ image, item, x, y, selected }: MenuDrawArgs<InputDialogRo
   image.drawText(getDefaultSmallFont(), x + MENU_LABEL_INSET_X, y + MENU_LABEL_INSET_Y, item.label, value);
 }
 
-/** Paint the dialog onto `image` (an already-painted canvas of the layers below). */
-export function paintInputDialog<T extends InputDialogRow>(image: GrayImage, content: InputDialogContent<T>): void {
+/**
+ * Paint the dialog onto `image` (an already-painted canvas of the layers below).
+ * Returns the first line shown when the text's end is in view: 0 when all of it fits.
+ */
+export function paintInputDialog<T extends InputDialogRow>(image: GrayImage, content: InputDialogContent<T>): number {
   const font = getDefaultSmallFont();
   const menuRowH = listRowHeight(font);
   const top = dialogY();
@@ -101,13 +110,9 @@ export function paintInputDialog<T extends InputDialogRow>(image: GrayImage, con
   image.fillRect(DIALOG_X, top, dialogW(), dialogH(), 1);
   image.drawRect(DIALOG_X, top, dialogW(), dialogH(), 90);
 
-  // Title and status share one header line, the status in the space after the title.
   const left = TEXT_LEFT;
   const headerY = top + 12;
   image.drawText(font, left, headerY, content.title, 220);
-  const statusLeft = left + Math.ceil(font.measureText(content.title)) + HEADER_STATUS_GAP;
-  const statusWidth = TEXT_LEFT + textMaxWidth() - statusLeft;
-  image.drawText(font, statusLeft, headerY, truncateText(font, content.status, statusWidth), content.statusValue ?? 130);
 
   const menu = content.menu;
   const rowCount = menu?.items.length ?? 0;
@@ -115,14 +120,24 @@ export function paintInputDialog<T extends InputDialogRow>(image: GrayImage, con
   const reservedRows = rowCount > 0 ? rowCount : content.hint ? 1 : 0;
   const textBottom = top + dialogH() - reservedRows * menuRowH - 8;
   const textTop = headerY + font.lineHeight + 12;
-  const maxLines = Math.max(1, ((textBottom - textTop) / 16) | 0);
+  const step = lineStep(font);
+  const maxLines = Math.max(1, ((textBottom - textTop) / step) | 0);
 
   // The tail of a long message stays in view: it is what was said last (or
   // where the phone keyboard is typing).
   const wrapped = wrapText(font, content.text, textMaxWidth());
-  const firstLine = Math.max(0, wrapped.length - maxLines);
-  for (let index = firstLine; index < wrapped.length; index++) {
-    image.drawText(font, left, textTop + (index - firstLine) * 16, wrapped[index]!, 235);
+  const lastFirstLine = Math.max(0, wrapped.length - maxLines);
+
+  // Title and status share one header line, the status in the space after the title.
+  const statusLeft = left + Math.ceil(font.measureText(content.title)) + HEADER_STATUS_GAP;
+  const statusWidth = TEXT_LEFT + textMaxWidth() - statusLeft;
+  const scrollHint = content.firstLine !== undefined && lastFirstLine > 0 ? gestureHints([[GESTURE_SCROLL, "scroll"]]) : "";
+  const status = [content.status, scrollHint].filter(Boolean).join("   ");
+  image.drawText(font, statusLeft, headerY, truncateText(font, status, statusWidth), content.statusValue ?? 130);
+
+  const firstLine = Math.min(content.firstLine ?? lastFirstLine, lastFirstLine);
+  for (let index = firstLine; index < Math.min(wrapped.length, firstLine + maxLines); index++) {
+    image.drawText(font, lineLeft(font, wrapped[index]!, left, textMaxWidth()), textTop + (index - firstLine) * step, wrapped[index]!, 235);
   }
 
   if (menu && rowCount > 0) {
@@ -133,6 +148,7 @@ export function paintInputDialog<T extends InputDialogRow>(image: GrayImage, con
     // On the line the last menu row's label would occupy, floating in front of the dialog.
     drawDepthText(image, font, truncateText(font, content.hint, textMaxWidth()), left, top + dialogH() - menuRowH, HINT_VALUE, HINT_DEPTH);
   }
+  return lastFirstLine;
 }
 
 /**

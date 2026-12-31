@@ -19,12 +19,12 @@ const menuCore=load('app/ui/menu-core.ts',{
 });
 const {MenuLayer,TextPageLayer,menuHeadingItem}=load('app/ui/menu.ts',{
   './menu-animation-pref': require('../.test-build/app/ui/menu-animation-pref.js'), './animation-speed': require('../.test-build/app/ui/animation-speed.js'), '../native/settings-store': { getStringSetting: (_key, fallback) => fallback }, '../graphics/screen-size': { screenWidth: () => 640, screenHeight: () => 480 },
-  '../graphics/image':graphics,'../graphics/textwrap':{wrapText:(_font,text)=>text.split('\n')},'../graphics/ui-fonts':{getDefaultSmallFont:()=>font},
+  '../graphics/image':graphics,'../graphics/textwrap':{wrapText:(_font,text)=>text.split('\n'),truncateText:(_font,text)=>text},'../graphics/ui-fonts':{getDefaultSmallFont:()=>font},
   '../util/numeric-util':{clamp:(n,a,b)=>Math.max(a,Math.min(b,n))},'./gestures':{},
   './menu-highlight-motion': require('../.test-build/app/ui/menu-highlight-motion.js'), '../graphics/menu-scroll-list': require('../.test-build/app/graphics/menu-scroll-list.js'), './menu-scroll-motion': require('../.test-build/app/ui/menu-scroll-motion.js'), '../graphics/draw-expression': require('../.test-build/app/graphics/draw-expression.js'),
     './metrics':require('../.test-build/app/ui/metrics.js'),'./menu-core':menuCore,
 });
-const {prepareFrameDraws}=load('app/graphics/glyph-wire.ts',{'./presentation-wire':wire,'../native/texture-atlas':{textureAtlasAvailable:()=>false}});
+const {prepareFrameDraws}=load('app/graphics/glyph-wire.ts',{'./presentation-wire':wire,'./image':graphics,'../native/texture-atlas':{textureAtlasAvailable:()=>false}});
 function menu() {
   const layer=new MenuLayer(null,[{label:'FIRST',onSelect(){}},{label:'SECOND',onSelect(){}}],{x:0,y:0,width:80,minHeight:70,maxHeight:80,squareCorners:true});
   const context={stack:{getBaseSize:()=>({width:80,height:80}),isFocused:()=>true}};
@@ -126,7 +126,7 @@ test('unselected sidebar icons retain -2 depth through shell cropping, including
   const {ShellChromeLayer}=load('app/ui/shell/chrome-layer.ts',{
     '../../graphics/shell-scene':shellScene,'../../graphics/image':graphics,'../../graphics/display-list':require('../.test-build/app/graphics/display-list.js'),
     '../../graphics/ui-fonts':{getDefaultSmallFont:()=>font,getDefaultMediumFont:()=>font},
-    '../../graphics/textwrap':{},'./ambient-cards':{},'../../graphics/battery':{},
+    '../../graphics/textwrap':{},'../../graphics/ui-scale':{scaledUi:(size)=>size},'./ambient-cards':{},'../../graphics/battery':{},
     '../../native/notification-icons':{},'../../native/notification-types':require('../.test-build/app/native/notification-types.js'),'../../native/phone-battery':{},'../../util/render-freshness':{},
     '../../graphics/icons':{},'../dashboard-settings':{},'../clock-format':{},'../../graphics/bdffont':{},
     '../layers':{LayerStack},'../menu':{scrollToKeepSelectionVisible:()=>0},'../metrics':{},
@@ -146,7 +146,7 @@ test('unselected sidebar icons retain -2 depth through shell cropping, including
   assert.equal(next.draws.filter(d=>d.presentation).length,2);
 });
 test('shell modal carries its inner menu highlight animation instead of baking its first frame',async()=>{
-  const {ShellModalLayer}=load('app/ui/shell/modal-layer.ts',{
+  const {ShellModalLayer}=load('app/ui/shell/modal-layer.ts',{'./surface-size':load('app/ui/shell/surface-size.ts',{}),
     '../viewport':require('../.test-build/app/ui/viewport.js'),
     '../../graphics/image':graphics,'../../graphics/plane':planes,'../gestures':{},'../layers':load('app/ui/layers.ts',{
       './viewport':require('../.test-build/app/ui/viewport.js'),

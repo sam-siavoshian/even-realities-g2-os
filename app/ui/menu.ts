@@ -1,6 +1,6 @@
 import { GrayImage, imageFromAsciiArt, type UiFont } from "../graphics/image";
 import { screenHeight } from "../graphics/screen-size";
-import { wrapText } from "../graphics/textwrap";
+import { truncateText, wrapText } from "../graphics/textwrap";
 import { getDefaultSmallFont } from "../graphics/ui-fonts";
 import { getStringSetting } from "../native/settings-store";
 import { clamp } from "../util/numeric-util";
@@ -31,14 +31,16 @@ const MENU_BODY_PADDING = 8;
 /** Gap between the last item row and a footer hint line. */
 const MENU_FOOTER_GAP = 8;
 /** Horizontal inset of the row (highlight) boxes from the menu box's edges. */
-const MENU_ROW_INSET = 12;
+export const MENU_ROW_INSET = 12;
 /** Horizontal inset of row text from the row box. */
-const MENU_ROW_TEXT_INSET = 10;
+export const MENU_ROW_TEXT_INSET = 10;
 /** A page menu's title: how far below the window's top padding, and the gap under its band. */
 const PAGE_TITLE_OFFSET_Y = 2;
 const PAGE_TITLE_GAP = 4;
 /** Room a page menu keeps right of its rows for the scrollbar. */
 const PAGE_SCROLLBAR_GUTTER = 6;
+/** A disabled row's text. */
+const DISABLED_TEXT_VALUE = 70;
 /** A heading row's text: dimmer than a row's, brighter than a disabled row's. */
 const MENU_HEADING_VALUE = 90;
 
@@ -329,10 +331,11 @@ export function drawRightValueMenuItem(
   width: number,
   label: string,
   value: string,
+  disabled = false,
 ): void {
-  image.drawText(font, x, y + LIST_ROW_TEXT_INSET, label, 200);
+  image.drawText(font, x, y + LIST_ROW_TEXT_INSET, label, disabled ? DISABLED_TEXT_VALUE : 200);
   const valueX = x + width - font.measureText(value) - 2;
-  image.drawText(font, valueX, y + LIST_ROW_TEXT_INSET, value, 220);
+  image.drawText(font, valueX, y + LIST_ROW_TEXT_INSET, value, disabled ? DISABLED_TEXT_VALUE : 220);
 }
 
 /** How far context menus (window and system) dim the content beneath them. */
@@ -381,7 +384,8 @@ export class MenuLayer implements Layer {
             ctx: this.paintCtx!,
           });
         } else {
-          image.drawText(font, x + MENU_ROW_TEXT_INSET, y + LIST_ROW_TEXT_INSET, item.label,
+          const label = truncateText(font, item.label, width - 2 * MENU_ROW_TEXT_INSET);
+          image.drawText(font, x + MENU_ROW_TEXT_INSET, y + LIST_ROW_TEXT_INSET, label,
             disabled ? 70 : selected ? 255 : 200);
         }
       },
@@ -448,7 +452,7 @@ export class MenuLayer implements Layer {
       else image.drawRoundedRect(x, y, width, height, 72);
     }
     if (this.title) {
-      image.drawText(font, x + 12, y + 8, this.title, 220);
+      image.drawText(font, x + MENU_ROW_INSET, y + 8, truncateText(font, this.title, width - 2 * MENU_ROW_INSET), 220);
     }
     if (layout.footer) {
       image.drawText(font, x + 22, y + height - MENU_BODY_PADDING - font.lineHeight, footerText(layout.footer), 110);
@@ -481,7 +485,7 @@ export class MenuLayer implements Layer {
     let fixedTop = padding.top;
     if (this.title) {
       const titleY = padding.top + PAGE_TITLE_OFFSET_Y;
-      image.drawText(font, x + MENU_ROW_TEXT_INSET, titleY, this.title, 220);
+      image.drawText(font, x + MENU_ROW_TEXT_INSET, titleY, truncateText(font, this.title, available - 2 * MENU_ROW_TEXT_INSET), 220);
       top = fixedTop = titleY + menuTitleHeight(font) + PAGE_TITLE_GAP;
     }
     let bottom = height;

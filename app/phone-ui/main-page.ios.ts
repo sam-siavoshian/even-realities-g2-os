@@ -4,12 +4,14 @@ import { isPreviewOnlyMode } from './onboarding-state'
 import { isAutoReconnectSuppressed, resumeAutoReconnect, suppressAutoReconnect } from '../g2/reconnect-policy'
 import { RemoteControlsViewModel } from './remote-controls-view-model'
 import { IosPreviewController } from '../g2/ios-preview-controller'
+import { BLE_STATE_POWERED_ON, iosBluetooth } from '../native/ios-bluetooth'
 import { PhoneGestureRecognizer } from './phone-gestures'
 import { BleBandwidthMeter } from './ble-bandwidth-meter'
 import { sampleBleTraffic } from '../native/ble-traffic'
 import { onAnySettingChanged, mirrorTouchSetting, showBleBandwidthSetting } from '../ui/dashboard-settings'
 import { loadDeviceAddresses } from '../g2/device-addresses'
 import { deviceAddressError } from '../g2/ios-peripheral-identity'
+import { APP_NAME } from '../version'
 
 export function createMainPage(): Page {
   const page = new Page()
@@ -22,7 +24,7 @@ export function createMainPage(): Page {
   const header = new GridLayout()
   header.columns = '*,auto,auto,auto'; header.className = 'main-header'
   const title = new Label()
-  title.text = 'Faceclaw'; title.className = 'action-bar-title'
+  title.text = APP_NAME; title.className = 'action-bar-title'
   header.addChild(title)
   const state = new Label()
   state.text = 'Preview'; state.className = 'action-bar-status'
@@ -63,7 +65,7 @@ export function createMainPage(): Page {
   const controller = new IosPreviewController((image, pad) => {
     mirror.imageSource = image; model.setPadStatus(pad)
   }, message => {
-    void Dialogs.alert({ title: 'Faceclaw', message, okButtonText: 'OK' })
+    void Dialogs.alert({ title: APP_NAME, message, okButtonText: 'OK' })
   }, connection => {
     state.text = ({ connected: 'Connected', disconnected: 'Preview', connecting: 'Connecting',
       retrying: 'Reconnecting', disconnecting: 'Disconnecting', error: 'Failed' })[connection.phase]
@@ -81,9 +83,14 @@ export function createMainPage(): Page {
     model.evenHubPhoneUi = button
   })
   model.showEvenHubPhoneUi = windowId => controller.showEvenHubPhoneUi(windowId)
+  /** A detour, not a Disconnect: the glasses are let go for the page, and dialled again on the way back. */
+  let onDevicePage = false
   async function navigateDevicePage(moduleName: string, context?: object): Promise<void> {
+    const suppressed = isAutoReconnectSuppressed()
     suppressAutoReconnect()
     await controller.disconnect()
+    if (!suppressed) resumeAutoReconnect()
+    onDevicePage = true
     Frame.topmost()?.navigate({ moduleName, context })
   }
   function openMenu(): void {
@@ -137,18 +144,11 @@ export function createMainPage(): Page {
     const connected = ['connected', 'connecting', 'retrying'].includes(controller.connectionState?.phase ?? '')
     const choice = await Dialogs.action({ title: 'Connection status', message: controller.connectionState?.status ?? 'Preview only', cancelButtonText: 'Cancel',
       actions: ['Pair glasses', 'Configure devices', connected ? 'Disconnect' : 'Connect', 'Check firmware', 'Install custom firmware', 'Uninstall custom firmware', 'Connection details'] })
-    if (['Pair glasses', 'Configure devices', 'Check firmware', 'Install custom firmware', 'Uninstall custom firmware'].includes(choice)) {
-      suppressAutoReconnect()
-      await controller.disconnect()
-      if (choice === 'Pair glasses') {
-        Frame.topmost()?.navigate({ moduleName: 'phone-ui/onboarding-unpair-page' })
-      } else if (choice === 'Configure devices') {
-        Frame.topmost()?.navigate({ moduleName: 'phone-ui/config-page', context: { onboarding: isPreviewOnlyMode() } })
-      } else if (choice === 'Check firmware') {
-        Frame.topmost()?.navigate({ moduleName: 'phone-ui/onboarding-firmware-check-page' })
-      } else {
-        Frame.topmost()?.navigate({ moduleName: 'phone-ui/onboarding-flash-page', context: { mode: choice === 'Uninstall custom firmware' ? 'uninstall' : 'install', fromOnboarding: false } })
-      }
+    if (choice === 'Pair glasses') await navigateDevicePage('phone-ui/onboarding-unpair-page')
+    else if (choice === 'Configure devices') await navigateDevicePage('phone-ui/config-page', { onboarding: isPreviewOnlyMode() })
+    else if (choice === 'Check firmware') await navigateDevicePage('phone-ui/onboarding-firmware-check-page')
+    else if (choice === 'Install custom firmware' || choice === 'Uninstall custom firmware') {
+      await navigateDevicePage('phone-ui/onboarding-flash-page', { mode: choice === 'Uninstall custom firmware' ? 'uninstall' : 'install', fromOnboarding: false })
     } else if (choice === 'Connect') { resumeAutoReconnect(); await controller.connect() }
     else if (choice === 'Disconnect') { suppressAutoReconnect(); await controller.disconnect() }
     else if (choice === 'Connection details') await Dialogs.alert({ title: 'Connection details', message: controller.connectionDetails, okButtonText: 'OK' })
@@ -242,7 +242,19 @@ export function createMainPage(): Page {
     keyboardField()?.dismissSoftInput()
     cancelGestures(); controller.pause()
   }
-  const resume = () => { foreground = true; controller.resume(); syncBandwidth() }
+  const resume = () => {
+    foreground = true; onDevicePage = false; controller.resume(); syncBandwidth()
+    // Also when the app comes back: a session that ended on its own would leave the glasses to
+    // Even's screens. connect() does nothing while one is up or retrying.
+    autoConnect()
+  }
+  const autoConnect = (fromBackground = false) => {
+    if (!isPreviewOnlyMode() && !isAutoReconnectSuppressed() && !deviceAddressError(loadDeviceAddresses())) void controller.connect(fromBackground)
+  }
+  // Started by iOS (the glasses have news, see IosBleCentral) or by the watch: the page never loads, so resume() never runs.
+  if (UIApplication.sharedApplication.applicationState === UIApplicationState.Background) autoConnect(true)
+  // A connect asked for while Bluetooth was off failed before there was a session to retry it.
+  iosBluetooth().onEvent(event => { if (event.kind === 'state' && event.state === BLE_STATE_POWERED_ON && !onDevicePage) autoConnect(true) })
   let keyboardObserver: any = null
   let offSettings: (() => void) | null = null
   page.on('loaded', () => {
@@ -254,9 +266,8 @@ export function createMainPage(): Page {
         root.paddingBottom = Math.max(0, view.bounds.size.height - local.origin.y - view.safeAreaInsets.bottom)
       })
     Application.on(Application.suspendEvent, pause); Application.on(Application.resumeEvent, resume)
-    offSettings?.(); offSettings = onAnySettingChanged(() => { model.refreshInputStyle(); syncBandwidth() })
-    model.refreshInputStyle(); resume()
-    if (!isPreviewOnlyMode() && !isAutoReconnectSuppressed() && !deviceAddressError(loadDeviceAddresses())) void controller.connect()
+    offSettings?.(); offSettings = onAnySettingChanged(() => { model.refreshSettings(); syncBandwidth() })
+    model.refreshSettings(); resume()
   })
   page.on('unloaded', () => {
     if (keyboardObserver) NSNotificationCenter.defaultCenter.removeObserver(keyboardObserver)

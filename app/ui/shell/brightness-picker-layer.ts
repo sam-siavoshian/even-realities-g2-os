@@ -16,12 +16,6 @@ const MARGIN_Y = 4;
 
 /** Manual brightness changes apply immediately so the wearer can judge the level. */
 export class BrightnessPickerLayer implements Layer {
-  constructor(private readonly onClosed: () => void) {}
-
-  onRemoved(): void {
-    this.onClosed();
-  }
-
   paint(_ctx: LayerContext, paintBelow: PaintBelow): GrayImage {
     const image = paintBelow();
     const font = getDefaultSmallFont();

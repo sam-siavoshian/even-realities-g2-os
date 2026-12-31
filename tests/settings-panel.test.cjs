@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 
 function load(file, modules) {
   const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
@@ -18,9 +19,9 @@ const graphics = require('../.test-build/app/graphics/image.js');
 const { bordered, unbordered } = require('./helpers/viewport.cjs');
 const metrics = require('../.test-build/app/ui/metrics.js');
 const menuCore = require('../.test-build/app/ui/menu-core.js');
-const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {} });
+const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {}, ...rtlModules });
 const font = BdfFont.parse(fs.readFileSync(path.join(__dirname, '../app/fonts/terminus/ter-u12n.bdf'), 'utf8'));
-const textwrap = load('app/graphics/textwrap.ts', {});
+const textwrap = load('app/graphics/textwrap.ts', rtlModules);
 const fonts = { getDefaultSmallFont: () => font };
 const menu = load('app/ui/menu.ts', {
   './menu-animation-pref': require('../.test-build/app/ui/menu-animation-pref.js'), './animation-speed': require('../.test-build/app/ui/animation-speed.js'), '../native/settings-store': { getStringSetting: (_key, fallback) => fallback }, '../graphics/screen-size': { screenWidth: () => 640, screenHeight: () => 480 },
@@ -214,4 +215,22 @@ test('the description band follows a row that goes away without any input', asyn
   // Something outside the panel took the row away (the watch app got installed) and asked for a repaint.
   offered = false;
   assert.equal(bandDrawn(), false, 'the row now selected has no help text, so none is left showing');
+});
+
+test('help text is shown whole while three rows stay above it, and marked with "..." when it is not', async () => {
+  const long = Array.from({ length: 60 }, (_, i) => `word${i}`).join(' '), endless = Array.from({ length: 900 }, () => 'word').join(' ');
+  const row = (label, description) => ({ label, description, onSelect() {} });
+  const layer = new SettingsPanelLayer([{ label: 'Display', items: [row('One', long), row('Two', endless), row('Three'), row('Four')] }]);
+  const viewport = bordered(576, 287), ctx = { stack: { getBaseSize: () => viewport, isFocused: () => true } };
+  const input = (type) => layer.handleInput({ type, timestampMs: 0 }, ctx);
+  const help = () => { const texts = [], overlay = new graphics.GrayImage(576, 287);
+    overlay.drawText = (_font, _x, y, text) => texts.push({ y, text }); layer.paintDescriptionOverlay(overlay, ctx); return texts; };
+  await input('click');
+  assert.equal(help().map((line) => line.text).join(' '), long);
+  await input('scroll-down');
+  const cut = help();
+  assert.match(cut.at(-1).text, /\.\.\.$/);
+  assert.ok(cut[0].y > 3 * metrics.listRowHeight(font), 'three rows still fit above it');
+  const row2 = selections(layer.paint(ctx))[1];
+  assert.ok(row2.y >= 0 && row2.y + row2.source.height <= cut[0].y, 'the selected row is above the help text');
 });

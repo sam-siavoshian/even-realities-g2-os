@@ -32,6 +32,13 @@
   height: 20;
   tint-color: #333333;
 }
+/* Silent mode is on. */
+.control-button-on {
+  background-color: #333333;
+}
+.control-icon-on {
+  tint-color: #ffffff;
+}
 /* Landscape uses the full page height and a narrower column. */
 .landscape-layout .remote-controls {
   margin: 0;

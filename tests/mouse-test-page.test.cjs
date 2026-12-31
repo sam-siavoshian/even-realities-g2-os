@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 
 function load(file, modules, globals = {}) {
   const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
@@ -16,7 +17,7 @@ function load(file, modules, globals = {}) {
 
 const graphics = require('../.test-build/app/graphics/image.js');
 const { bordered } = require('./helpers/viewport.cjs');
-const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {} });
+const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {}, ...rtlModules });
 const font = BdfFont.parse(fs.readFileSync(path.join(__dirname, '../app/fonts/terminus/ter-u12n.bdf'), 'utf8'));
 
 /** The page over a fake keyboard service, shell and clock. */

@@ -5,7 +5,8 @@ import { type MenuItem } from "../../ui/menu";
  * A Glanceboard widget: a small self-contained view that paints into a slot
  * of the board. Widgets are sized by the layout (the first layout is four
  * 288x144 quadrants) and own their data subscriptions and any hardware they
- * need between start and stop, so a board that is not showing costs nothing.
+ * need between start and stop. A board may be kept started while the screen is
+ * off, so that it shows at once (see GlanceWidgetDefinition.onlyWhileShowing).
  *
  * Layouts are expected to be swapped out and iterated on; widgets are the
  * stable part, so keep them independent of any particular board geometry
@@ -13,7 +14,7 @@ import { type MenuItem } from "../../ui/menu";
  */
 export interface GlanceWidget {
   /**
-   * The board became visible (or this widget was added to a visible board):
+   * The board started (or this widget was added to a started board):
    * subscribe to data, start timers, enable hardware. `requestRender` asks
    * the board to repaint when something changed.
    */
@@ -46,5 +47,12 @@ export type GlanceWidgetDefinition = {
    * on the board.
    */
   settingsMenuItems?: () => MenuItem[];
+  /**
+   * Start the widget each time the board shows and stop it when the board
+   * hides, rather than keep it running on a board held ready while the screen
+   * is off: it uses hardware, or begins afresh with every showing. It must
+   * paint without having been started.
+   */
+  onlyWhileShowing?: boolean;
   create: () => GlanceWidget;
 };

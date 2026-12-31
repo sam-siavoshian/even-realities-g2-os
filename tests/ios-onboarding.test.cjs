@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm'), ts = require('typescript');
 const crypto = require('node:crypto'), os = require('node:os'), path = require('node:path');
+const version = require('../.test-build/app/version.js');
 function load(file, modules = {}, globals = {}) {
   const context = { exports: {}, require: name => {
     if (!(name in modules)) throw new Error(`Missing mock: ${name} in ${file}`);
@@ -49,6 +50,7 @@ function flasherFixture({ hash = 'custom', outcome = 'success', backgroundOn = '
     instances.push(flasher); return flasher;
   } }) };
   const { FirmwareFlasher } = load('app/native/firmware-flasher.ios.ts', {
+    '../version': version,
     '@nativescript/core': { Application: app },
     '../g2/firmware/cfw-patches': { CFW_PATCH_SET: { outputSha256: 'custom', baseSha256: 'stock' } },
     './firmware-files.ios': { readFirmwareFile: () => new Uint8Array(16), firmwareSha256: () => hash },

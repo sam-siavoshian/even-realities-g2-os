@@ -10,6 +10,7 @@ import { ALL_NOTIFICATIONS, readActiveNotificationIcons } from "../../native/not
 import { NOTIFICATION_ICON_SIZE } from "../../native/notification-types";
 import { readPhoneBatteryState } from "../../native/phone-battery";
 import { noteStaleDataUsed, renderPassAllowsStaleData } from "../../util/render-freshness";
+import { scaledUi, uiScale } from "../../graphics/ui-scale";
 import { renderIcon, renderIconWithGlyph, type IconActivity, type IconName } from "../../graphics/icons";
 import {
   batteryDisplayModeSetting,
@@ -18,12 +19,13 @@ import {
   glassesModelName,
   phoneBatteryVisibilitySetting,
   ringBatteryVisibilitySetting,
+  statusBarNotificationIconsSetting,
   watchBatteryVisibilitySetting,
   type AppSwitcherPosition,
   type BatteryIndicatorVisibility,
 } from "../dashboard-settings";
 import { formatClockDate, formatClockTime } from "../clock-format";
-import { getFont } from "../../graphics/bdffont";
+import { getFont, getTerminusFont, type BdfFont } from "../../graphics/bdffont";
 import { Layer, LayerStack } from "../layers";
 import { scrollToKeepSelectionVisible } from "../menu";
 import { lineStep } from "../metrics";
@@ -61,22 +63,25 @@ import {
  * two variants. Few enough windows for a single column keeps the roomy 36px
  * slots (32px icons) aligned against the separator; past one column's worth
  * it switches to two 32px slots (28px icons) that exactly fill the 64px
- * sidebar. In the two-column variant the column against the app area fills
+ * sidebar, whatever the UI's scale, which enlarges the roomy slots' icons. In the two-column variant the column against the app area fills
  * first and windows past that overflow into the outer column, so the common
  * case keeps every icon next to the content it belongs to. A bottom row
  * always uses the roomy slots, laid out left to right, and when they don't
  * fit beside the status bar, in a second row (see planBottomBar).
  */
 type SidebarVariant = { columns: number; columnWidth: number; iconSize: number };
-const ONE_COLUMN: SidebarVariant = { columns: 1, columnWidth: 36, iconSize: 32 };
+function oneColumn(): SidebarVariant {
+  const iconSize = scaledUi(32);
+  return { columns: 1, columnWidth: iconSize + 4, iconSize };
+}
 const TWO_COLUMN: SidebarVariant = { columns: 2, columnWidth: 32, iconSize: 28 };
 
 const ICON_SPACING = 8;
 /** Icon list top/bottom margins within the sidebar band, below the top bar (and a bottom row's end margins). */
 const LIST_MARGIN = 10;
-/** Height of the sidebar's icon list: the min-height band less its top bar and margins. */
-function listHeight(appId?: string): number {
-  return minWindowHeight(appId) - TOP_BAR_HEIGHT - 2 * LIST_MARGIN;
+/** Height of the sidebar's icon list: a strip `stripHeight` tall less its top bar and margins. */
+function listHeight(stripHeight: number): number {
+  return stripHeight - TOP_BAR_HEIGHT - 2 * LIST_MARGIN;
 }
 
 /** Bottom-row icons: one tall tab's worth of row, the icon inset 2px all round. */
@@ -130,28 +135,24 @@ const POPUP_DEPTH = 4;
 // selected one, which the wearer may be looking for.
 const POPUP_DIM = 0.5;
 
-/** Icon rows that fit in one sidebar column. */
-function rowsPerColumn(variant: SidebarVariant): number {
-  return Math.max(1, ((listHeight() + ICON_SPACING) / (variant.iconSize + ICON_SPACING)) | 0);
+/** Icon rows that fit in one column of a sidebar `stripHeight` tall. */
+function rowsPerColumn(variant: SidebarVariant, stripHeight: number): number {
+  return Math.max(1, ((listHeight(stripHeight) + ICON_SPACING) / (variant.iconSize + ICON_SPACING)) | 0);
 }
 
-function sidebarVariant(windowCount: number): SidebarVariant {
-  return windowCount > rowsPerColumn(ONE_COLUMN) ? TWO_COLUMN : ONE_COLUMN;
+function sidebarVariant(windowCount: number, stripHeight: number): SidebarVariant {
+  const roomy = oneColumn();
+  return windowCount > rowsPerColumn(roomy, stripHeight) ? TWO_COLUMN : roomy;
 }
 
 /**
  * Left x of a sidebar column. Column 0 sits against the separator (the
  * strip's inner edge, toward the app area); further columns pack outward.
  */
-function columnLeft(variant: SidebarVariant, column: number, position: AppSwitcherPosition): number {
+function columnLeft(variant: SidebarVariant, column: number, position: AppSwitcherPosition, stripLeft: number): number {
   return position === "right"
-    ? screenWidth() - SIDEBAR_WIDTH + column * variant.columnWidth
-    : SIDEBAR_WIDTH - (column + 1) * variant.columnWidth;
-}
-
-/** Top y of the sidebar's icon list (below the band's top bar). */
-function sidebarListTop(appId?: string): number {
-  return minWindowTop(appId) + TOP_BAR_HEIGHT + LIST_MARGIN;
+    ? stripLeft + column * variant.columnWidth
+    : stripLeft + SIDEBAR_WIDTH - (column + 1) * variant.columnWidth;
 }
 
 /**
@@ -217,9 +218,10 @@ function switcherLayout(windowCount: number, heightMode: WindowHeightMode, appId
   }
   // Slots fill the column against the separator top to bottom, then
   // overflow outward.
-  const variant = sidebarVariant(windowCount);
-  const rows = rowsPerColumn(variant);
-  const listTop = sidebarListTop(appId);
+  const strip = switcherRect(heightMode, appId);
+  const variant = sidebarVariant(windowCount, strip.height);
+  const rows = rowsPerColumn(variant, strip.height);
+  const listTop = strip.y + TOP_BAR_HEIGHT + LIST_MARGIN;
   return {
     position,
     iconSize: variant.iconSize,
@@ -227,7 +229,7 @@ function switcherLayout(windowCount: number, heightMode: WindowHeightMode, appId
     cell: (slot) => {
       const column = (slot / rows) | 0;
       return {
-        x: columnLeft(variant, column, position),
+        x: columnLeft(variant, column, position, strip.x),
         y: listTop + (slot % rows) * (variant.iconSize + ICON_SPACING) - 2,
         width: variant.columnWidth,
         height: variant.iconSize + 4,
@@ -392,16 +394,17 @@ function popupLayout(windowCount: number, state: ShellChromeState): SwitcherLayo
 }
 
 /**
- * Horizontal extent of the sidebar region that actually holds icons: the
+ * Horizontal extent of the region of a sidebar `strip` that actually holds icons: the
  * one-column variant leaves a dead strip on the outer side of its single
  * column. Screenshot cropping uses this to trim the unused part.
  */
-export function sidebarContentSpan(windowCount: number): { left: number; right: number } {
-  const variant = sidebarVariant(windowCount);
+export function sidebarContentSpan(windowCount: number, strip: { x: number; width: number; height: number }): { left: number; right: number } {
+  const variant = sidebarVariant(windowCount, strip.height);
   const width = variant.columns * variant.columnWidth;
+  const right = strip.x + strip.width;
   return switcherPosition() === "right"
-    ? { left: screenWidth() - SIDEBAR_WIDTH, right: screenWidth() - SIDEBAR_WIDTH + width }
-    : { left: SIDEBAR_WIDTH - width, right: SIDEBAR_WIDTH };
+    ? { left: strip.x, right: strip.x + width }
+    : { left: right - width, right };
 }
 
 /**
@@ -413,8 +416,9 @@ function topBarSpan(state: ShellChromeState): { left: number; right: number } {
   let left = viewport.x, right = viewport.x + viewport.width;
   if (sidebarStripVisible(state.focus, state.foregroundAppId)) {
     const position = switcherPosition();
-    if (position === "left") left = Math.max(left, SIDEBAR_WIDTH);
-    if (position === "right") right = Math.min(right, screenWidth() - SIDEBAR_WIDTH);
+    const strip = switcherRect(state.foregroundHeightMode, state.foregroundAppId);
+    if (position === "left") left = Math.max(left, strip.x + strip.width);
+    if (position === "right") right = Math.min(right, strip.x);
   }
   return { left, right };
 }
@@ -873,7 +877,7 @@ export class ShellChromeLayer implements Layer {
     }
     // Chevrons center over the icon area, which in the one-column variant is
     // narrower than the sidebar strip.
-    const span = sidebarContentSpan(count);
+    const span = sidebarContentSpan(count, strip);
     const chevronX = ((span.left + span.right) / 2) | 0;
     if (this.scrollRow > 0) {
       drawChevron(image, chevronX, strip.y + TOP_BAR_HEIGHT + 6, "up");
@@ -906,13 +910,9 @@ export class ShellChromeLayer implements Layer {
    */
   private rowStatusItems(state: ShellChromeState): RowStatusItem[] {
     const items: RowStatusItem[] = [];
-    const { icons, keys, stale } = readActiveNotificationIcons(ALL_NOTIFICATIONS, renderPassAllowsStaleData());
-    if (stale) {
-      noteStaleDataUsed();
-    }
-    icons.forEach((icon, index) => items.push({
+    statusNotifications(ALL_NOTIFICATIONS).forEach(({ icon, item }) => items.push({
       kind: "notification", width: NOTIFICATION_ICON_SIZE,
-      draw: (image, x, top) => this.drawStatusIcon(image, state, notificationItem(keys[index]), icon, x, top),
+      draw: (image, x, top) => this.drawStatusIcon(image, state, item, icon, x, top),
     }));
     for (const tray of state.trayIcons) {
       items.push({ kind: "tray", width: tray.icon.width, draw: (image, x, top) => this.drawTrayIcon(image, state, tray, x, top) });
@@ -1032,15 +1032,8 @@ export class ShellChromeLayer implements Layer {
 
     const iconsX = clockX + Math.ceil(font.measureText(clock)) + 16;
     const maxIcons = Math.max(0, ((trayLeft - NOTIFICATIONS_GAP - iconsX) / NOTIFICATION_ICON_STEP) | 0);
-    if (maxIcons > 0) {
-      const { icons, keys, stale } = readActiveNotificationIcons(maxIcons, renderPassAllowsStaleData());
-      if (stale) {
-        noteStaleDataUsed();
-      }
-      for (let index = 0; index < icons.length; index++) {
-        this.drawStatusIcon(image, state, notificationItem(keys[index]), icons[index]!, iconsX + index * NOTIFICATION_ICON_STEP, barTop);
-      }
-    }
+    statusNotifications(maxIcons).forEach(({ icon, item }, index) =>
+      this.drawStatusIcon(image, state, item, icon, iconsX + index * NOTIFICATION_ICON_STEP, barTop));
   }
 
   /**
@@ -1198,10 +1191,15 @@ function pushBatteryItem(
 // capitals at 3..10, a 2px gap, and the gauge at 13..22 (or the percentage
 // digits at 13..20, whose charging highlight box covers 12..21), leaving 3
 // rows above and 4 below (before the border) so the pair reads as one
-// centered unit.
+// centered unit. At a larger UI scale the face is Terminus 14, the largest with room, whose 10px
+// capitals and digits span rows 1..10 and 13..22.
 const STACKED_LABEL_BASELINE = 11;
 const STACKED_ICON_TOP = 13;
-const STACKED_PERCENT_BASELINE = 21;
+type StackedFace = { font: BdfFont; capHeight: number };
+function stackedFace(): StackedFace {
+  const larger = uiScale() > 1 ? getTerminusFont(14, false) : null;
+  return larger ? { font: larger, capHeight: 10 } : { font: getFont("terminusv12"), capHeight: 8 };
+}
 const STACKED_ITEM_GAP = 10;
 
 // Dense style: two 10px indicator rows with a 2px gap span rows 2..23, the
@@ -1214,9 +1212,9 @@ const DENSE_TOP = (((TOP_BAR_HEIGHT - 1 - DENSE_BATTERY_BLOCK_HEIGHT) / 2) | 0);
  * of the battery block.
  */
 function drawStackedBatteries(image: GrayImage, items: BatteryItem[], barTop: number, barRight: number, percentage: boolean): number {
-  const font = getFont("terminusv12");
+  const { font, capHeight } = stackedFace();
   const labelTop = barTop + STACKED_LABEL_BASELINE - font.ascent;
-  const percentTop = barTop + STACKED_PERCENT_BASELINE - font.ascent;
+  const percentTop = barTop + STACKED_ICON_TOP + capHeight - font.ascent;
   let x = barRight - BATTERY_BLOCK_RIGHT_MARGIN;
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index]!;
@@ -1232,9 +1230,9 @@ function drawStackedBatteries(image: GrayImage, items: BatteryItem[], barTop: nu
       image.bitBlt(icon, valueX, barTop + STACKED_ICON_TOP, { transparentZero: true });
     } else if (item.charging) {
       // Inverted text marks charging, as in the side-by-side percentage style;
-      // the box hugs the digits' 8px ink rather than the full 12px line.
-      const inkTop = barTop + STACKED_PERCENT_BASELINE - 8;
-      image.fillRect(valueX - 2, inkTop - 1, valueWidth + 4, 10, 255);
+      // the box hugs the digits' ink rather than the full line.
+      const inkTop = barTop + STACKED_ICON_TOP;
+      image.fillRect(valueX - 2, inkTop - 1, valueWidth + 4, capHeight + 2, 255);
       image.drawText(font, valueX, percentTop, percentText, 1);
     } else {
       image.drawText(font, valueX, percentTop, percentText, 200);
@@ -1313,6 +1311,16 @@ type Rect = { x: number; y: number; width: number; height: number };
 
 /** A status bar item's icon as drawn: the item, and its selection box. */
 type StatusEntry = Rect & StatusItem;
+
+/** The notification icons the status bar shows, at most `maxIcons`; none are read while the setting hides them. */
+function statusNotifications(maxIcons: number): { icon: GrayImage; item: StatusItem | null }[] {
+  if (maxIcons <= 0 || !statusBarNotificationIconsSetting.get()) return [];
+  const { icons, keys, stale } = readActiveNotificationIcons(maxIcons, renderPassAllowsStaleData());
+  if (stale) {
+    noteStaleDataUsed();
+  }
+  return icons.map((icon, index) => ({ icon, item: notificationItem(keys[index]) }));
+}
 
 /** A notification's status item, if its icon came with a key. */
 function notificationItem(key: string | undefined): StatusItem | null {

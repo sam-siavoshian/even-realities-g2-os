@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 
 function load(file, modules = {}) {
   const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
@@ -14,12 +15,12 @@ function load(file, modules = {}) {
   return context.exports;
 }
 
-const textwrap = load('app/graphics/textwrap.ts');
+const textwrap = load('app/graphics/textwrap.ts', rtlModules);
 const graphics = require('../.test-build/app/graphics/image.js');
 const plane = load('app/graphics/plane.ts', { './image': graphics });
 const gestures = load('app/ui/gestures.ts');
 const numeric = load('app/util/numeric-util.ts');
-const { BdfFont } = load('app/graphics/bdffont.ts');
+const { BdfFont } = load('app/graphics/bdffont.ts', rtlModules);
 const font = BdfFont.parse(fs.readFileSync(path.join(__dirname, '../app/fonts/terminus/ter-u18n.bdf'), 'utf8'));
 const fonts = { getDefaultSmallFont: () => font };
 const layers = load('app/ui/layers.ts', {
@@ -39,7 +40,7 @@ const menu = load('app/ui/menu.ts', {
 });
 
 function fixture(initial = '50', viewport = { x: 64, y: 124, width: 576, height: 260 }) {
-  let value = initial, writes = 0, closed = 0;
+  let value = initial, writes = 0;
   const settings = {
     brightnessSetting: { get: () => value, set: (next) => { value = next; writes++; } },
     brightnessSettingToLevel: (value) => value === 'auto' ? null : Number(value),
@@ -54,10 +55,10 @@ function fixture(initial = '50', viewport = { x: 64, y: 124, width: 576, height:
   });
   const base = { paint: () => new graphics.GrayImage(640, 480), handleInput() {} };
   const stack = new layers.LayerStack(base, layers.noopLayerActions);
-  const open = () => stack.push(new picker.BrightnessPickerLayer(() => closed++));
+  const open = () => stack.push(new picker.BrightnessPickerLayer());
   open();
   return { stack, open, settings, geometry, picker, value: () => value, writes: () => writes,
-    closed: () => closed, input: (type) => stack.handleInput(gestures.makeInputEvent({ type, source: 'watch' })) };
+    input: (type) => stack.handleInput(gestures.makeInputEvent({ type, source: 'watch' })) };
 }
 
 test('swipes change the saved level by 10, clamp at both ends, and both tap gestures confirm', async () => {
@@ -66,11 +67,11 @@ test('swipes change the saved level by 10, clamp at both ends, and both tap gest
   await f.input('swipe-down'); assert.equal(f.value(), '50');
   for (let i = 0; i < 8; i++) await f.input('scroll-up');
   assert.equal(f.value(), '100'); assert.equal(f.writes(), 7);
-  await f.input('click'); assert.ok(f.stack.isAtBase()); assert.equal(f.closed(), 1);
+  await f.input('click'); assert.ok(f.stack.isAtBase());
   f.open();
   for (let i = 0; i < 12; i++) await f.input('scroll-down');
   assert.equal(f.value(), '2'); assert.equal(f.writes(), 17);
-  await f.input('double-click'); assert.ok(f.stack.isAtBase()); assert.equal(f.closed(), 2);
+  await f.input('double-click'); assert.ok(f.stack.isAtBase());
   assert.equal(f.value(), '2');
 });
 
@@ -132,24 +133,25 @@ test('system menu hides brightness in Auto and opens its picker between Voice in
     '../../graphics/image': graphics, '../layers': layers, '../menu': menu, '../gestures': gestures,
     '../dashboard-settings': f.settings, './geometry': f.geometry, './brightness-picker-layer': f.picker,
     './chrome-layer': { ShellChromeLayer: class {} },
-    './notification-modal-queue': load('app/ui/shell/notification-modal-queue.ts'),
+    './incoming-notices': { IncomingNotices: class { clear() {} over(planes) { return planes; } takeInput() { return false; } isShowing() { return false; } } }, '../notification-groups': {}, './notification-modal-queue': load('app/ui/shell/notification-modal-queue.ts'),
   });
   shell.registerWindow({ windowId: 'test', appId: 'test', closeable: true, handleInput() {} });
   shell.openSystemMenu('test');
   let opened = shell.stack.layers.at(-1);
   assert.deepEqual(Array.from(opened.items, (item) => item.label),
-    ['Close window', 'Focus app switcher', 'Voice input', 'Debug']);
+    ['Close window', 'Switch app', 'Voice input', 'Debug']);
   shell.stack.clearToBase();
   f.settings.brightnessSetting.set('40');
+  shell.focusWindow('test');
   shell.openSystemMenu('test');
   opened = shell.stack.layers.at(-1);
   assert.deepEqual(Array.from(opened.items, (item) => item.label),
-    ['Close window', 'Focus app switcher', 'Voice input', 'Brightness', 'Debug']);
+    ['Close window', 'Switch app', 'Voice input', 'Brightness', 'Debug']);
   await shell.stack.handleInput(gestures.makeInputEvent({ type: 'scroll-down' }));
   await shell.stack.handleInput(gestures.makeInputEvent({ type: 'scroll-down' }));
   await shell.stack.handleInput(gestures.makeInputEvent({ type: 'click', source: 'ring' }));
   assert.ok(shell.stack.topMatches((layer) => layer instanceof f.picker.BrightnessPickerLayer));
   await shell.stack.handleInput(gestures.makeInputEvent({ type: 'double-click', source: 'ring' }));
   assert.ok(shell.stack.isAtBase());
-  assert.equal(shell.focus, 'sidebar');
+  assert.equal(shell.focus, 'window', 'confirming the level returns to the app');
 });

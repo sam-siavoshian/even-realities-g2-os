@@ -1,8 +1,10 @@
 import { startRemoteInput } from "../remote/service"
 import type { KeyboardInputSession } from '../ui/shell/keyboard-input'
 import { acceptInput, resetRingInputFilter } from "../ui/input-monitor";
-import { bindIosNotifications, iosNotificationsChanged, onIosNotificationPopup, readActiveNotifications } from '../native/notification-icons.ios'
+import { bindIosNotifications, iosNotificationsChanged, notificationListOpen, notificationsClearedAt, onAndroidNotificationsChanged, onIosNotificationPopup, readActiveNotifications, wasNotificationCleared } from '../native/notification-icons.ios'
+import { readNotificationSources } from '../native/notification-sources'
 import { launcherEntries } from '../apps/launcher'
+import { isAppRemoved } from '../apps/launcher/removed-apps'
 import { discardZeroedEvenHubPackage, getInstalledEvenHubAppById, installedEvenHubPackageId, uninstallEvenHubPackage } from '../apps/evenhub/installed-apps'
 import { isInstalledPackagePresent } from '../apps/evenhub/updates'
 import { openEvenHubStoreForPackage } from '../apps/evenhub'
@@ -25,7 +27,8 @@ import { PreviewDisplayTarget, type DisplayTarget } from '../native/preview-disp
 import { AncsClient, ANCS_FIRMWARE_VERSION } from './ancs-client'
 import { G1V0_IMAGE } from '../g1/firmware/g1v0-image'
 import { GlanceHost, type GlanceDisplay } from './glance-host'
-import { createLockScreenImage, LOCK_SCREEN_SURFACE_ID } from './lock-screen'
+import { SilentModeLink } from './silent-mode'
+import { createLockScreenImage, LOCK_SCREEN_SURFACE_ID, LOCK_SCREEN_TIMEOUT_MS } from './lock-screen'
 import { OsEventTypeList } from './events'
 import { loadDeviceAddresses } from './device-addresses'
 import { directRingRole, handRingBackToGlassesIfNeeded, noteRingSessionMode } from './ring-connection'
@@ -38,9 +41,10 @@ import { isHaltedSessionPhase, resumeAutoReconnect, suppressAutoReconnect } from
 import { WearRemote, type WearRemoteInputKind } from './wear-remote'
 import { deviceAddressError } from './ios-peripheral-identity'
 import { createLauncherWindow, LAUNCHER_SURFACE_ID } from '../apps/launcher/launcher-app'
+import { isQuietNotification } from '../ui/notification-groups'
 import { createNotificationsAppWindow, NOTIFICATIONS_SURFACE_ID, NOTIFICATIONS_WINDOW_ID } from '../apps/notifications/notifications-app'
 import { ALL_APPS } from '../apps/all-apps'
-import type { AppContext, AppDefinition, AppLaunchParams } from '../apps/app-definition'
+import type { AppContext, AppDefinition, AppLaunchParams, TextEditorHost } from '../apps/app-definition'
 import { WorkerAppHost } from '../ui/shell/worker-window'
 import { createInProcessWindow, YieldAtRootLayer, type InProcessAppOptions, type InProcessWindow } from '../ui/shell/in-process-window'
 import { readPhoneBatteryState } from '../native/phone-battery'
@@ -48,28 +52,49 @@ import { iosAppUnavailableReason } from '../apps/ios-availability'
 import { flattenPlanesWithDraws, planesFingerprint, type Plane } from '../graphics/plane'
 import { prepareFrameDraws } from '../graphics/glyph-wire'
 import { G2_LENS_WIDTH, G2_LENS_HEIGHT } from '../graphics/image'
-import { makeInputEvent, type InputEvent, type InputEventPayload } from '../ui/gestures'
+import { isScroll, isTouchReport, makeInputEvent, type InputEvent, type InputEventPayload } from '../ui/gestures'
 import { noopLayerActions, type ContinuousCaptureOptions, type LayerActions } from '../ui/layers'
 import { TextViewerLayer } from '../apps/files/text-viewer'
-import { shell, rawInputEventToInputEvent, type ShellWindow } from '../ui/shell/shell'
+import { shell, rawInputEventToInputEvent, type DeferredInputPaint, type ShellInputOutcome, type ShellWindow } from '../ui/shell/shell'
 import { appViewportRect, isOnSwitcherEdge, sidebarStripVisible, windowEdges, type ScreenRect } from '../ui/shell/geometry'
 import { mirrorToPanelFraction, phonePreviewCrop } from './phone-preview-crop'
 import { onAnySettingChanged,
-  previewColorSetting, lockScreenEnabledSetting, getBrightnessPreferences, getStringSettingById,
+  previewColorSetting, lockScreenEnabledSetting, screenTimeoutSetting, screenTimeoutSettingToMs, getBrightnessPreferences, getStringSettingById,
   nightscoutSiteUrlSetting, nightscoutApiTokenSetting, voiceProviderSetting, elevenLabsApiKeySetting,
   openAiApiKeySetting, sonioxApiKeySetting, whisperServerApiKeySetting, whisperServerLanguageSetting,
-  whisperServerModelSetting, whisperServerUrlSetting, effectiveRingConnectionMode, type RingConnectionMode, saveRecordingSetting, glassesTypeSetting, glassesModelName, shouldPopUpNewNotification } from '../ui/dashboard-settings'
+  whisperServerModelSetting, whisperServerUrlSetting, effectiveRingConnectionMode, type RingConnectionMode, saveRecordingSetting, glassesTypeSetting, glassesModelName, shouldPopUpNewNotification, statusBarNotificationIconsSetting } from '../ui/dashboard-settings'
 import { transcriptionKey, type VoiceProviderSelection } from '../native/cloud-stt-provider'
 import type { PhoneGesture } from '../phone-ui/phone-gestures'
 import { claimGlassesOnboardingAutoLaunch, ONBOARDING_APP_ID } from '../apps/onboarding/onboarding-progress'
+import { APP_NAME } from '../version'
 
+/** Input that waited this long came out of a stall, and the wearer has likely tried again since. */
+const LATE_INPUT_MS = 700
+/** How long the rest of what piled up in a stall takes to arrive here. */
+const LATE_INPUTS_SETTLE_MS = 60
 const SHELL_SURFACE_ID = 'shell'
 // voiceActivity holder for continuous capture (Transcribe), as on Android.
 const CONTINUOUS_CAPTURE_HOLDER = 'continuous-capture'
+const CONTINUOUS_UNSUPPORTED_MESSAGE = 'On-device transcription for Transcribe needs iOS 26 or later; before that, choose a cloud or Whisper server transcription provider (Settings > Voice > Transcription Provider).'
+// What a window waiting for continuous capture says meanwhile.
+const CONTINUOUS_LOCKED_MESSAGE = 'Glasses locked. Transcription resumes when you unlock your phone.'
+const CONTINUOUS_DISCONNECTED_MESSAGE = 'Waiting for the glasses to connect.'
+const CONTINUOUS_BACKGROUND_MESSAGE = `Paused while ${APP_NAME} is in the background.`
+/** A continuous capture that ends with a problem is started again after this long, at most this often without a word heard. */
+const CONTINUOUS_RETRY_MS = 3000
+const CONTINUOUS_RETRY_LIMIT = 5
 const SHELL_SURFACE_Z_ORDER = 1
 const LOCK_SURFACE_Z_ORDER = 1000
 /** The shell render loop waits this long for the glasses to take a frame before moving on. */
 const FRAME_TRANSMIT_BACKPRESSURE_TIMEOUT_MS = 2000
+const SCREEN_TIMEOUT_CHECK_MS = 1000
+const MINUTE_MS = 60_000
+/** After an input, how long the link is kept clear for the pictures it causes (see AncsHost.busy). */
+const INPUT_PRIORITY_MS = 1000
+/** The log says how long an input took from here on. */
+const SLOW_INPUT_LOG_MS = 300
+/** Lines of Bluetooth log kept in memory; the file holds at most twice as many between rewrites. */
+const MAX_LOG_LINES = 1000
 
 export type SessionPhase = 'disconnected' | 'connecting' | 'connected' | 'retrying' | 'disconnecting' | 'error'
 export type SessionState = { phase: SessionPhase; status: string; battery: number | null; charging: boolean | null;
@@ -87,6 +112,12 @@ function ancsCapable(capabilities: string): boolean {
  * over FaceclawKitIosGlassesSession); with no glasses connected the same
  * compositor runs headless (PreviewDisplayTarget) so the phone mirror works.
  */
+/** Input that does something by itself, unlike a finger going down or up and a hold's two ends. */
+function actsOnce(input: RawInputEvent): boolean {
+  return input.kind !== 'display-wake' && (input.eventType === OsEventTypeList.CLICK_EVENT || input.eventType === OsEventTypeList.DOUBLE_CLICK_EVENT ||
+    input.eventType === OsEventTypeList.SCROLL_TOP_EVENT || input.eventType === OsEventTypeList.SCROLL_BOTTOM_EVENT)
+}
+
 export class IosPreviewController {
   private previewTarget: PreviewDisplayTarget | null = null
   private communicator: FaceclawCommunicatorBridge | null = null
@@ -113,6 +144,8 @@ export class IosPreviewController {
     setSurfaceVisible: async (id, visible) => { await this.display?.setSurfaceVisible(id, visible); this.schedulePreviewUpdate() },
     setSurfaceDepth: async (id, depth) => { await this.display?.setSurfaceDepth(id, depth) },
     setScreenBlanked: async blanked => { await this.display?.setScreenBlanked(blanked); this.schedulePreviewUpdate() },
+    // Only a glasses session has anything to upload; the headless preview doesn't.
+    preloadSurface: async id => { await this.communicator?.preloadSurface(id) },
     submitSurfaceFrame: async (id, pixels, rect, fingerprint, paintMs, frameId, draws) => {
       await this.display?.submitSurfaceFrame(id, pixels, rect, fingerprint, paintMs, frameId, draws); this.schedulePreviewUpdate()
     },
@@ -120,7 +153,7 @@ export class IosPreviewController {
   private readonly glance = new GlanceHost({
     getDisplay: () => this.display ? this.glanceDisplay : null,
     getProvider: () => ALL_APPS.find(app => app.glanceboard)?.glanceboard ?? null,
-    canShow: () => this.runtimeNeeded && !this.glassesLocked,
+    canShow: () => this.runtimeNeeded && !this.glassesLocked && !shell.isSilentMode(),
     // iOS retains the EvenHub session while the shell sleeps. The board's
     // opaque first frame is ready before we unblank the compositor.
     ensureSessionActive: async () => {
@@ -136,7 +169,8 @@ export class IosPreviewController {
   private previewTimer: ReturnType<typeof setTimeout> | null = null
   /** The screen area the mirror's image shows (Preview scaling), or null for the whole panel. */
   private previewCrop: ScreenRect | null = null
-  private clockTimer: ReturnType<typeof setInterval> | null = null
+  private clockTimer: ReturnType<typeof setTimeout> | null = null
+  private screenTimeoutTimer: ReturnType<typeof setInterval> | null = null
   private offSettings: (() => void) | null = null
   private lastBrightness: string | null = null
   private active = false
@@ -144,11 +178,27 @@ export class IosPreviewController {
   private clockMinute = -1
   private shellRenderInProgress = false
   private shellRenderQueued = false
+  /** Repaints inputs asked for (see deferInputPaint), each with whether it was settled since the last input. */
+  private readonly inputPaints = new Map<DeferredInputPaint, boolean>()
+  private inputPaintTimer: ReturnType<typeof setTimeout> | null = null
+  private applyingInput = false
+  private lastInputAt = 0
+  /** An input's shell render that hasn't painted yet. */
+  private inputShellRenderPending = false
+  private readonly shellInputPaint: DeferredInputPaint = {
+    settle: () => { if (this.inputShellRenderPending) shell.settlePaint() },
+    // Doesn't wait for the previous frame's ACK like other shell renders: the session sends it as
+    // soon as it can, and drops it for a newer one until then.
+    paint: async () => { if (this.inputShellRenderPending) await this.submitShell() },
+  }
   /** The shell woke; the next shell render unblanks the compositor after submitting. */
   private unblankAfterShellRender = false
+  /** The display that already has the empty scene the shell paints while the screen is off. */
+  private asleepDisplay: DisplayTarget | null = null
   private nextFrameId = 1
   private nextWorkerFrame = 0
   private inputQueue: Promise<void> = Promise.resolve()
+  private newestInput: RawInputEvent | null = null
   private lastLayout = ''
   /** The phone-UI button last pushed to the page (onEvenHubPhoneUiChanged). */
   private evenHubPhoneUi: PhoneUiButton | null = null
@@ -162,6 +212,9 @@ export class IosPreviewController {
   private lockEnabled = lockScreenEnabledSetting.get()
   private acknowledgedFrames = 0
   private logLines: string[] = []
+  /** Newest lines not in the file yet, and how many were appended since it was last written whole (null: not yet). */
+  private unsavedLogLines = 0
+  private appendedLogLines: number | null = null
   private logTimer: ReturnType<typeof setTimeout> | null = null
   // Windows that want continuous capture, and what each needs of it (a
   // recording, a provider and language). They share one capture, which runs
@@ -173,23 +226,31 @@ export class IosPreviewController {
   private continuousTranscription = ''
   // Continuous capture should (re)start once audio is available: a window
   // asked, the glasses connected or disconnected, or the glasses lock or the
-  // app lifecycle cut it short. A capture that fails doesn't set it, so a
-  // broken start is retried on the next such change rather than in a loop.
+  // app lifecycle cut it short. A capture that fails doesn't set it: that one
+  // is retried a few times (retryContinuousCapture), then on the next such change.
   private continuousPending = false
+  private continuousRetries = 0
+  private continuousRetryTimer: ReturnType<typeof setTimeout> | null = null
   private continuousCaptureToken = 0
+  /** A text setting picked on the glasses while the phone app was in the background, waiting for it to open. */
+  private waitingEdit: ((proceed: boolean) => void) | null = null
+  /** The Settings app's editor page on the glasses, while that app is open. */
+  private textEditorHost: TextEditorHost | null = null
+  private readonly silentLink: SilentModeLink
   private sessionConnected = false
   /** The Apple Watch remote; constructed last so it sees a fully wired shell. */
   private wearRemote: WearRemote | null = null
   private readonly actions: LayerActions = {
     ...noopLayerActions,
-    playBuzzerSequence: payload => this.communicator?.playBuzzerSequence(payload),
+    playBuzzerSequence: payload => { if (!shell.isSilentMode()) return this.communicator?.playBuzzerSequence(payload) },
     requestRender: () => this.requestShellRender(),
     disconnect: () => this.disconnect(),
     startVoiceCapture: endpointing => this.startVoiceCapture(endpointing),
     stopVoiceCapture: () => iosVoiceInput.stopPushToTalk(),
     startContinuousVoiceCapture: (client, options) => this.startContinuousVoiceCapture(client, options),
     stopContinuousVoiceCapture: client => this.stopContinuousVoiceCapture(client),
-    startTextSettingEdit: async setting => { await this.editSetting(setting) },
+    startTextSettingEdit: setting => this.editSettingFromGlasses(setting),
+    endTextSettingEdit: () => this.settleWaitingEdit(false),
     startTextSettingsEdit: async (settings, title, finished, toggle, cancelled) => {
       for (const setting of settings) if (!await this.editSetting(setting)) { cancelled?.(); return }
       if (toggle) {
@@ -221,8 +282,10 @@ export class IosPreviewController {
         get history() { return session.history },
       } : null),
       prepareVoiceCapture: () => this.prepareVoiceCapture(),
-      getScreenTimeoutMs: () => null,
+      getScreenTimeoutMs: () =>
+        this.glassesLocked ? LOCK_SCREEN_TIMEOUT_MS : screenTimeoutSettingToMs(screenTimeoutSetting.get()),
       requestShellRender: () => this.requestShellRender(),
+      deferInputPaint: paint => this.deferInputPaint(paint),
       onWindowsChanged: () => { this.requestShellRender(); this.syncEvenHubPhoneUi(); this.wearRemote?.schedulePublish() },
       openNotificationsWindow: () =>
         this.openInProcessAppInBackground(NOTIFICATIONS_WINDOW_ID, NOTIFICATIONS_SURFACE_ID,
@@ -239,7 +302,11 @@ export class IosPreviewController {
         // with no chrome and depth 0, and that first frame is the one the
         // brightness fade-in starts on.
         this.unblankAfterShellRender = on
-        if (!on) void this.display?.setScreenBlanked(true).catch(error => this.fail(error))
+        this.syncScreenTimers()
+        if (!on) {
+          void this.display?.setScreenBlanked(true).catch(error => this.fail(error))
+          this.prepareGlance()
+        }
         this.requestShellRender()
         this.wearRemote?.schedulePublish()
         if (on) keyboardService.retryNow()
@@ -257,9 +324,14 @@ export class IosPreviewController {
     shell.registerWindow(launcher)
     shell.wake('window')
     shell.focusWindow(launcher.windowId)
+    this.silentLink = new SilentModeLink({
+      release: () => { void this.communicator?.setSilentMode(false).catch(error => this.logBluetooth(`Silent mode: ${String(error)}`)) },
+      log: line => { this.logBluetooth(line); this.schedulePreviewUpdate(); this.wearRemote?.schedulePublish() },
+    })
+    onAndroidNotificationsChanged(() => { if (shell.showsNotifications()) this.requestShellRender() })
     onIosNotificationPopup(key => {
       const notification = readActiveNotifications(128).find(n => n.key === key)
-      if (this.glassesLocked || !notification || !shouldPopUpNewNotification(notification.packageName)) return
+      if (this.glassesLocked || !notification || isQuietNotification(notification) || !shouldPopUpNewNotification(notification.packageName)) return
       const woke = !shell.isScreenOn() && shell.wake('sidebar')
       shell.openNotificationModal(key, woke)
       this.requestShellRender()
@@ -306,15 +378,16 @@ export class IosPreviewController {
     // The header's EvenHub phone-UI button hides while that UI is showing.
     onPhoneShownChanged(() => this.syncEvenHubPhoneUi())
     registerSystemTools()
-    registerWindowTools({ apps: () => ALL_APPS.filter(app => app.isSupported?.() !== false && !iosAppUnavailableReason(app.appId)),
+    registerWindowTools({ apps: () => ALL_APPS.filter(app => app.isSupported?.() !== false && !isAppRemoved(app.appId) && !iosAppUnavailableReason(app.appId)),
       launchApp: id => this.launchApp(id), requestShellRender: () => this.requestShellRender() })
     registerNavigateTools(id => this.launchApp(id))
     registerRoamTools(id => this.launchApp(id))
     // Every capture end (drained, failed, replaced) may leave continuous capture to restart.
-    iosVoiceInput.onSpeechEnd(() => this.syncContinuousCapture())
+    iosVoiceInput.onSpeechEnd(() => { this.syncContinuousCapture(); this.retryContinuousCapture() })
+    iosVoiceInput.onTranscript(() => { this.continuousRetries = 0 })
     for (const app of ALL_APPS) if (app.appId !== 'launcher' && !iosAppUnavailableReason(app.appId)) app.boot?.(this.buildAppContext(app))
     this.wearRemote = new WearRemote({
-      apps: () => ALL_APPS.filter(app => app.showInLauncher !== false && app.isSupported?.() !== false && !iosAppUnavailableReason(app.appId)),
+      apps: () => ALL_APPS.filter(app => app.showInLauncher !== false && app.isSupported?.() !== false && !isAppRemoved(app.appId) && !iosAppUnavailableReason(app.appId)),
       injectInput: kind => this.injectWatchInput(kind),
       launchApp: id => this.launchApp(id),
       // The watch's Connect/Disconnect are explicit user choices, like the phone's own buttons.
@@ -324,7 +397,7 @@ export class IosPreviewController {
       requestShellRender: () => this.requestShellRender(),
       previewInputActive: () => !this.communicator && this.runtimeRunning,
       getState: () => ({ phase: this.state.phase, status: this.state.status, glassesLocked: this.glassesLocked,
-        glassesWorn: this.glassesWorn, silentMode: false, lastHeadsetBattery: this.state.battery }),
+        glassesWorn: this.glassesWorn, silentMode: shell.isSilentMode(), lastHeadsetBattery: this.state.battery }),
       appendLog: line => this.logBluetooth(line),
     })
   }
@@ -362,6 +435,12 @@ export class IosPreviewController {
     await target.setScreenBlanked(!shell.isScreenOn())
     this.lastLayout = ''
     for (const window of shell.getWindows()) await this.configureWindow(window, target)
+    this.prepareGlance()
+  }
+
+  /** While the screen is off, have the Glanceboard ready for the next look up. */
+  private prepareGlance(): void {
+    if (this.runtimeRunning && !shell.isScreenOn() && !this.glassesLocked) this.glance.prepare()
   }
 
   private async submitLockImage(target: DisplayTarget): Promise<void> {
@@ -382,6 +461,7 @@ export class IosPreviewController {
     this.requestShellRender()
     this.syncEvenHubPhoneUi()
     this.syncContinuousCapture()
+    this.settleWaitingEdit(true)
   }
   pause(): void {
     if (!this.active) return
@@ -427,9 +507,9 @@ export class IosPreviewController {
       for (const observer of this.batteryObservers.splice(0)) NSNotificationCenter.defaultCenter.removeObserver(observer)
       for (const observer of this.lockObservers.splice(0)) NSNotificationCenter.defaultCenter.removeObserver(observer)
       UIDevice.currentDevice.batteryMonitoringEnabled = false
-      if (this.clockTimer !== null) clearInterval(this.clockTimer)
+      this.syncScreenTimers()
       if (this.previewTimer !== null) clearTimeout(this.previewTimer)
-      this.clockTimer = this.previewTimer = null
+      this.previewTimer = null
       return
     }
     UIDevice.currentDevice.batteryMonitoringEnabled = true
@@ -449,6 +529,7 @@ export class IosPreviewController {
     // runs (iOS suspends the app, and its sockets, without one), so the agent's proactive tool
     // calls work outside voice turns.
     syncAssistantBridge()
+    iosVoiceInput.warmUp(this.voiceProvider())
     for (const name of [UIDeviceBatteryLevelDidChangeNotification, UIDeviceBatteryStateDidChangeNotification]) {
       this.batteryObservers.push(NSNotificationCenter.defaultCenter.addObserverForNameObjectQueueUsingBlock(name, null, NSOperationQueue.mainQueue, () => this.requestShellRender()))
     }
@@ -458,12 +539,28 @@ export class IosPreviewController {
       syncAssistantBridge()
       this.syncLockSetting()
       this.syncContinuousRecording()
+      this.notifications?.resume()
       this.pushBrightness()
+      this.prepareGlance()
       this.relayout()
       shell.foregroundWindow()?.requestRender()
       this.requestShellRender()
     })
-    this.clockTimer = setInterval(() => this.refreshClock(), 60_000)
+    this.syncScreenTimers()
+    this.prepareGlance()
+  }
+  /** Run the clock and the screen timeout only while there is a lit screen: a wake repaints everything. */
+  private syncScreenTimers(): void {
+    if (this.clockTimer !== null) clearTimeout(this.clockTimer)
+    if (this.screenTimeoutTimer !== null) clearInterval(this.screenTimeoutTimer)
+    this.clockTimer = this.screenTimeoutTimer = null
+    if (!this.runtimeRunning || !shell.isScreenOn()) return
+    // As on Android. A sleep blanks the display and repaints through onScreenStateChanged.
+    this.screenTimeoutTimer = setInterval(() => { shell.applyScreenTimeout() }, SCREEN_TIMEOUT_CHECK_MS)
+    const nextMinute = () => {
+      this.clockTimer = setTimeout(() => { this.refreshClock(); nextMinute() }, MINUTE_MS - Date.now() % MINUTE_MS)
+    }
+    nextMinute()
   }
   private pushBrightness(): void {
     const communicator = this.communicator
@@ -516,8 +613,11 @@ export class IosPreviewController {
       this.glance.dismiss()
       if (iosVoiceInput.continuousSource === 'glasses') this.continuousPending = true
       iosVoiceInput.handleSessionEnded('Glasses locked. Unlock your phone to start voice input again.',
-        'Glasses locked. Transcription resumes when you unlock your phone.')
-    } else this.syncContinuousCapture()
+        CONTINUOUS_LOCKED_MESSAGE)
+    } else {
+      this.syncContinuousCapture()
+      this.prepareGlance()
+    }
     this.syncRawMicSession()
     void (async () => {
       await this.displayReady
@@ -533,7 +633,9 @@ export class IosPreviewController {
     this.requestShellRender()
   }
   private refreshClock(): void {
-    const minute = Math.floor(Date.now() / 60_000)
+    // A wake repaints the shell, clock included.
+    if (!shell.isScreenOn()) return
+    const minute = Math.floor(Date.now() / MINUTE_MS)
     if (minute !== this.clockMinute) { this.clockMinute = minute; this.requestShellRender() }
   }
   private async configureWindow(window: ShellWindow, target: DisplayTarget | null = this.display): Promise<void> {
@@ -561,6 +663,7 @@ export class IosPreviewController {
     // The window can close (removing its surface) while this frame waits.
     if (!display || !live()) return
     const fingerprint = planesFingerprint(planes)
+    if (display.isSurfaceCurrent(id, fingerprint)) return
     const { image, draws } = flattenPlanesWithDraws(planes)
     await display.submitSurfaceFrame(id, image.pixels, { x: 0, y: 0, width: image.width, height: image.height },
       fingerprint, -1, 0, prepareFrameDraws(draws))
@@ -580,14 +683,52 @@ export class IosPreviewController {
   private removeWindowSurface(id: string): void {
     void this.display?.removeSurface(id).then(() => this.schedulePreviewUpdate()).catch(error => this.fail(error))
   }
-  /** Re-render and resubmit the shell surface; one render in flight, at most one queued. */
+  /**
+   * Paint for an input once the inputs already waiting have been applied. Each
+   * raw event arrives on a timer of its own (emitAsync), and this one falls due
+   * after those, so events that piled up behind a slow paint share the next.
+   */
+  private deferInputPaint(paint: DeferredInputPaint): void {
+    this.inputPaints.set(paint, false)
+    if (this.inputPaintTimer !== null) return
+    this.inputPaintTimer = setTimeout(() => {
+      this.inputPaintTimer = null
+      void this.runInputPaints()
+    }, 0)
+  }
+  private async runInputPaints(): Promise<void> {
+    const paints = [...this.inputPaints.keys()]
+    this.inputPaints.clear()
+    for (const { paint } of paints) {
+      try { await paint() } catch (error) { this.fail(error) }
+    }
+  }
+  /** Before another input is applied on top of ones that haven't painted (see DeferredInputPaint). */
+  private settleInputPaints(): void {
+    for (const [paint, settled] of this.inputPaints) {
+      if (settled) continue
+      this.inputPaints.set(paint, true)
+      try { paint.settle() } catch (error) { this.fail(error) }
+    }
+  }
+  /** requestShellRender for an input: with the inputs waiting behind it (see deferInputPaint). */
+  private requestInputShellRender(): void {
+    this.inputShellRenderPending = true
+    this.deferInputPaint(this.shellInputPaint)
+  }
+  /** Re-render and resubmit the shell surface. */
   private requestShellRender(): void {
+    // The input being applied repaints the shell when it is done; don't paint twice.
+    if (this.applyingInput) this.requestInputShellRender()
+    else this.startShellRender()
+  }
+  /** One shell render in flight, at most one queued; inputs go past both (see shellInputPaint). */
+  private startShellRender(): void {
     if (this.shellRenderInProgress) { this.shellRenderQueued = true; return }
     this.shellRenderInProgress = true
     void (async () => {
       try {
         do {
-          this.shellRenderQueued = false
           await this.renderShell()
         } while (this.shellRenderQueued)
       } catch (error) { this.fail(error) }
@@ -595,9 +736,21 @@ export class IosPreviewController {
     })()
   }
   private async renderShell(): Promise<void> {
+    const submitted = await this.submitShell()
+    if (!submitted) return
+    // Backpressure: the next shell render waits for this one to reach the
+    // glasses (the preview target resolves immediately; nothing transmits).
+    await submitted.display.waitForFrameFinished(submitted.frameId, FRAME_TRANSMIT_BACKPRESSURE_TIMEOUT_MS)
+  }
+  /** Paint the shell as it is now and hand it to the display, which also covers any render still queued. */
+  private async submitShell(): Promise<{ display: DisplayTarget; frameId: number } | null> {
     await this.displayReady
+    this.inputShellRenderPending = false
+    this.shellRenderQueued = false
     const display = this.display
-    if (!display) return
+    if (!display) return null
+    const asleep = !shell.isScreenOn()
+    if (asleep && this.asleepDisplay === display) { this.schedulePreviewUpdate(); return null }
     // Taken with the paint, so a render that painted before the wake can't unblank.
     const unblank = this.unblankAfterShellRender
     this.unblankAfterShellRender = false
@@ -606,15 +759,14 @@ export class IosPreviewController {
       const startedAt = Date.now()
       const bytes = shell.paintScene()
       await display.submitShellScene(bytes, Date.now() - startedAt, frameId)
+      this.asleepDisplay = asleep ? display : null
     } finally {
       // Even if the render failed, so the screen doesn't stay dark; not if it
       // went back to sleep meanwhile (that sleep re-blanked).
       if (unblank && shell.isScreenOn()) await display.setScreenBlanked(false)
     }
-    // Backpressure: the next shell render waits for this one to reach the
-    // glasses (the preview target resolves immediately; nothing transmits).
-    await display.waitForFrameFinished(frameId, FRAME_TRANSMIT_BACKPRESSURE_TIMEOUT_MS)
     this.schedulePreviewUpdate()
+    return { display, frameId }
   }
   private allocateFrameId(): number {
     const id = this.nextFrameId
@@ -638,12 +790,12 @@ export class IosPreviewController {
   }
   /**
    * What the watch-style pad shows, worded as on Android ("Display off", the foreground
-   * window's title...). iOS has no charging phase or silent-mode report, so those never show.
+   * window's title...). iOS has no charging phase, so that never shows.
    */
   private padStatus(): GlassesPadStatus {
     const batteries = shell.getBatteryLevels()
     return glassesPadStatus({
-      phase: this.state.phase, silentMode: false, screenOn: shell.isScreenOn(),
+      phase: this.state.phase, silentMode: shell.isSilentMode(), screenOn: shell.isScreenOn(),
       battery: this.state.battery, glassesModel: glassesModelName(),
       caseBattery: batteries.case, caseCharging: batteries.caseCharging,
       foregroundTitle: shell.getForegroundApp()?.title ?? null,
@@ -662,6 +814,7 @@ export class IosPreviewController {
       if (!this.active) return
       // A mirror tap may land on a hit target rather than being a gesture.
       if (gesture === 'press' && origin === 'mirror') return
+      this.wearRemote?.noteTouch()
       if (gesture === 'tap' && origin === 'mirror' && shell.isScreenOn() && !this.glassesLocked) {
         await this.mirrorTap(nx, ny)
       } else {
@@ -696,6 +849,8 @@ export class IosPreviewController {
     // Input can change the foreground app or the display state, and the shell doesn't announce those.
     this.wearRemote?.schedulePublish()
     if (!acceptInput(event)) return
+    this.wearRemote?.noteInput(event)
+    if (shell.takeSilentInput(event, headTilt)) return
     if (this.glassesLocked) {
       // Preserve the locked display's sleep/wake controls without dispatching
       // gestures to apps, shell menus, voice input or the Glanceboard.
@@ -714,8 +869,16 @@ export class IosPreviewController {
         return
       }
     }
-    await shell.receiveInput(event)
-    this.requestShellRender()
+    await this.applyInput(event)
+  }
+  /** Hand an input to the shell and have what it changed repainted. */
+  private async applyInput(event: InputEvent): Promise<void> {
+    this.lastInputAt = Date.now()
+    this.settleInputPaints()
+    this.applyingInput = true
+    let outcome: ShellInputOutcome
+    try { outcome = await shell.receiveInput(event) } finally { this.applyingInput = false }
+    if (outcome.shell || !(isTouchReport(event) || isScroll(event))) this.requestInputShellRender()
   }
   private async mirrorTap(mirrorNx: number, mirrorNy: number): Promise<void> {
     const { nx, ny } = mirrorToPanelFraction(this.previewCrop, mirrorNx, mirrorNy)
@@ -735,8 +898,7 @@ export class IosPreviewController {
       shell.focusWindow(window.windowId)
       if (await window.hitTest?.(x - rect.x, y - rect.y)) { this.requestShellRender(); return }
     }
-    await shell.receiveInput(makeInputEvent({ type: 'click', source: 'watch' }))
-    this.requestShellRender()
+    await this.applyInput(makeInputEvent({ type: 'click', source: 'watch' }))
   }
   async launchApp(id: string, params?: AppLaunchParams): Promise<void> {
     const app = ALL_APPS.find(candidate => candidate.appId === id)
@@ -755,7 +917,7 @@ export class IosPreviewController {
           }
           await openEvenHubStoreForPackage(this.buildAppContext(host), installed)
         }
-        catch (error) { this.fail(error) }
+        catch (error) { this.launchFailed(installed.name, error) }
       }
       return
     }
@@ -769,7 +931,12 @@ export class IosPreviewController {
         }))
       } else await app.launch(this.buildAppContext(app), params)
       console.log(`[ios-preview] Launched ${id}`)
-    } catch (error) { this.fail(error) }
+    } catch (error) { this.launchFailed(app.title, error) }
+  }
+  /** The phone may be in a pocket: say on the glasses why nothing opened. */
+  private launchFailed(title: string, error: unknown): void {
+    this.fail(error)
+    if (!this.glassesLocked) shell.showAlert(error instanceof Error ? error.message : String(error), `Could not open ${title}`)
   }
   private async uninstallApp(id: string): Promise<void> {
     const packageId = installedEvenHubPackageId(id)
@@ -788,7 +955,7 @@ export class IosPreviewController {
       submitWindowFrame: (id, planes) => this.submit(id, planes),
       setWindowSurfaceVisible: (id, visible) => this.setWindowSurfaceVisible(id, visible),
       requestShellRender: () => this.requestShellRender(), appendLog: message => console.log(`[ios-app] ${message}`),
-      setTextEditorHost: () => {},
+      setTextEditorHost: host => { this.textEditorHost = host },
     }
   }
   private async launchInProcessApp(windowId: string, surfaceId: string,
@@ -868,8 +1035,8 @@ export class IosPreviewController {
       },
       requestShellRender: () => this.requestShellRender(),
       openSettings: section => { void this.launchApp('settings', { section }) },
-      startTextSettingEdit: id => { const setting = getStringSettingById(id); if (setting) void this.editSetting(setting) },
-      endTextSettingEdit: () => {},
+      startTextSettingEdit: id => { const setting = getStringSettingById(id); if (setting) void this.editSettingFromGlasses(setting) },
+      endTextSettingEdit: () => this.settleWaitingEdit(false),
       startTextInput: () => shell.startVoiceInput(),
     })
     this.appHosts.set(appId, host)
@@ -902,7 +1069,7 @@ export class IosPreviewController {
     updateGlassesPresence({ connected: this.state.phase === 'connected', worn: this.glassesWorn, charging: this.state.charging ?? false })
   }
   private emitState(): void {
-    if (this.state.phase !== 'connected') resetRingInputFilter()
+    if (this.state.phase !== 'connected') { resetRingInputFilter(); this.silentLink.reset() }
     this.pushBrightness()
     this.maybeLaunchOnboarding(this.state)
     if (this.state.phase !== 'connected' && this.state.phase !== 'connecting') this.glassesWorn = null
@@ -963,6 +1130,10 @@ export class IosPreviewController {
       await this.displayReady
       this.update('connecting', 'Connecting to the glasses…')
       await communicator.configureBrightness(getBrightnessPreferences())
+      // Keep Even's own screens away for the whole session, its dashboard as well as Even AI:
+      // the shell handles "Hey Even" whatever its action is set to. Asked before start(), so
+      // every connect, and every reconnect, takes the lease as soon as both arms are up.
+      if (glassesTypeSetting.get() === 'g2') await communicator.setFaceclawWakeLeaseEnabled(true)
       this.startedCommunicators.add(communicator)
       await communicator.start()
       for (const window of shell.getWindows()) window.requestRender()
@@ -977,9 +1148,14 @@ export class IosPreviewController {
     }
   }
   private bindCommunicator(communicator: FaceclawCommunicatorBridge): void {
-    const notifications = new AncsClient(packet => communicator.writeRawToRight(packet), (key, popup) => {
-      iosNotificationsChanged(key, popup); this.requestShellRender()
-    }, message => this.logBluetooth('ANCS: ' + message))
+    const notifications = new AncsClient(packet => communicator.writeRawToRight(packet), iosNotificationsChanged,
+      message => this.logBluetooth('ANCS: ' + message), {
+        appNames: () => readNotificationSources().map((source): [string, string] => [source.packageName, source.appName]),
+        clearedAt: notificationsClearedAt,
+        wasCleared: wasNotificationCleared,
+        listed: () => statusBarNotificationIconsSetting.get() || notificationListOpen(),
+        busy: () => Date.now() - this.lastInputAt < INPUT_PRIORITY_MS,
+      })
     this.notifications = notifications
     bindIosNotifications(notifications)
     bindCompassSession(communicator)
@@ -993,10 +1169,13 @@ export class IosPreviewController {
         // Unlike the headset level, an unavailable ring reading (-1: ring away or old
         // firmware) clears the indicator, as on Android.
         const ringBattery = state.ringBattery ?? -1, hasRingBattery = Number.isInteger(ringBattery) && ringBattery >= 0 && ringBattery <= 100
+        const previous = JSON.stringify(this.state)
         this.state = { ...this.state, battery: state.battery >= 0 && state.battery <= 100 ? state.battery : this.state.battery,
           charging: state.chargingStatus >= 0 ? state.chargingStatus > 0 : this.state.charging,
           ring: hasRingBattery || this.state.ring,
           ringBattery: hasRingBattery ? ringBattery : null, ringCharging: hasRingBattery ? state.ringChargingStatus === 1 : null }
+        // Most polls read the same levels again.
+        if (JSON.stringify(this.state) === previous) return
         this.pushBatteryLevels()
         if (this.active) this.onConnectionState({ ...this.state })
         this.requestShellRender()
@@ -1032,10 +1211,11 @@ export class IosPreviewController {
         this.state = { ...this.state, frames: this.state.frames + 1 }
         this.onActivity()
         this.maybeLaunchOnboarding(this.state)
-        if (this.active) this.onConnectionState({ ...this.state })
-        this.schedulePreviewUpdate()
       }),
       communicator.onPreviewAnimationFrame(() => { if (this.communicator === communicator) this.schedulePreviewUpdate() }),
+      communicator.onSilentMode(silent => {
+        if (this.communicator === communicator) this.silentLink.report(silent)
+      }),
       communicator.onWearState(wearing => { if (this.communicator === communicator) this.handleWearState(wearing) }),
       communicator.addCompassListener(receiveCompassEvent),
       communicator.onAncsRelayFrame(frame => { if (this.communicator === communicator) notifications.receive(frame) }),
@@ -1115,9 +1295,26 @@ export class IosPreviewController {
     this.wearDetectionRequested = true
     void communicator.enableWearDetectionAndRequestState().catch(error => this.logBluetooth(`Wear detection: ${String(error)}`))
   }
+  /**
+   * After a stall, taps and swipes made meanwhile come all at once. The wearer repeated
+   * them because nothing happened, so only the newest still counts.
+   */
+  private async wasOvertaken(input: RawInputEvent): Promise<boolean> {
+    if (input.arrivedAtMs === undefined || Date.now() - input.arrivedAtMs < LATE_INPUT_MS) return false
+    // The others may still be on their way here.
+    await new Promise<void>(resolve => { setTimeout(resolve, LATE_INPUTS_SETTLE_MS) })
+    return this.newestInput !== input
+  }
   private handleRingEvent(input: RawInputEvent): void {
+    const receivedAt = Date.now()
+    const acts = actsOnce(input)
+    if (acts) this.newestInput = input
     this.inputQueue = this.inputQueue.then(async () => {
       if (this.state.phase !== 'connected') return
+      if (acts && await this.wasOvertaken(input)) {
+        this.logBluetooth(`Input ${input.eventType} source ${input.eventSource} skipped, ${Date.now() - (input.arrivedAtMs ?? receivedAt)} ms late`)
+        return
+      }
       if (input.kind === 'sys-event' && input.eventType === OsEventTypeList.HEAD_DOWN_EVENT) {
         // As on Android: only the Glanceboard uses it (it ends a head-tilt
         // showing); it never reaches the shell or counts as activity.
@@ -1129,7 +1326,8 @@ export class IosPreviewController {
       if (input.ringInput) this.state = { ...this.state, ring: true }
       await this.receiveInput(rawInputEventToInputEvent(input),
         input.kind === 'display-wake' && input.eventType === OsEventTypeList.HEAD_UP_EVENT)
-      this.logBluetooth(`Input ${input.eventType} source ${input.eventSource}`)
+      const took = Date.now() - (input.arrivedAtMs ?? receivedAt)
+      this.logBluetooth(`Input ${input.eventType} source ${input.eventSource}${took > SLOW_INPUT_LOG_MS ? ` took ${took} ms` : ''}`)
     }).catch(error => this.fail(error))
   }
   /** Any glasses traffic: CoreBluetooth can wake a suspended process, so refresh what timers would have. */
@@ -1142,12 +1340,12 @@ export class IosPreviewController {
     const notifications = this.notifications
     if (!notifications || this.state.phase !== 'connected') return
     if (!ancsCapable(this.state.capabilities)) {
-      if (this.state.capabilities) notifications.stop(`Update glasses to Faceclaw firmware ${ANCS_FIRMWARE_VERSION} or newer for iPhone notifications.`)
+      if (this.state.capabilities) notifications.stop(`Update glasses to ${APP_NAME} firmware ${ANCS_FIRMWARE_VERSION} or newer for iPhone notifications.`)
       return
     }
     // A G1 reports no revision that says so: its session knows from what the right arm answered.
     if (!communicator.ancsRelayAvailable()) {
-      notifications.stop(`Update the glasses to Faceclaw's firmware ${G1V0_IMAGE.version} for iPhone notifications, then reconnect.`)
+      notifications.stop(`Update the glasses to ${APP_NAME}'s firmware ${G1V0_IMAGE.version} for iPhone notifications, then reconnect.`)
       return
     }
     if (notifications.state !== 'disconnected') return
@@ -1205,7 +1403,11 @@ export class IosPreviewController {
     const usePhoneMic = this.state.phase !== 'connected'
     if (usePhoneMic && !this.active) return false
     const ready = await iosVoiceInput.prepare(this.active, usePhoneMic, this.voiceProvider())
-    if (!ready && this.active) this.onError(iosVoiceInput.statusText)
+    if (!ready && !this.glassesLocked) {
+      // With the phone away, the glasses are the only place left to say why nothing opened.
+      if (this.active) this.onError(iosVoiceInput.statusText)
+      else shell.showAlert(iosVoiceInput.statusText, 'Voice input')
+    }
     return ready && !this.glassesLocked && (this.state.phase === 'connected' || this.active)
   }
   private async startVoiceCapture(endpointing = false): Promise<void> {
@@ -1230,11 +1432,17 @@ export class IosPreviewController {
   private startContinuousVoiceCapture(client: string, options: ContinuousCaptureOptions = {}): void {
     this.continuousClients.set(client, options)
     if (!iosVoiceInput.supportsContinuous(this.voiceProvider())) {
-      this.continuousClients.delete(client)
-      this.onError('On-device transcription for Transcribe needs iOS 26 or later; before that, choose a cloud or Whisper server transcription provider (Settings > Voice > Transcription Provider).')
+      // Also ends a capture still running on a provider that is no longer set up.
+      this.stopContinuousVoiceCapture(client)
+      if (this.active) this.onError(CONTINUOUS_UNSUPPORTED_MESSAGE)
+      else shell.showAlert(CONTINUOUS_UNSUPPORTED_MESSAGE, 'Transcription')
+      iosVoiceInput.announce(CONTINUOUS_UNSUPPORTED_MESSAGE)
       return
     }
     this.syncContinuousRecording()
+    // Asked for by hand, or by a window opening: worth the full number of tries again.
+    this.clearContinuousRetry()
+    this.continuousRetries = 0
     // A listening capture is shared as it is; otherwise start one (after any drain).
     if (!iosVoiceInput.continuousSource) this.continuousPending = true
     this.syncContinuousCapture()
@@ -1247,8 +1455,26 @@ export class IosPreviewController {
     // A start still awaiting permission or the mic backs off.
     ++this.continuousCaptureToken
     this.continuousPending = false
+    this.clearContinuousRetry()
     this.syncContinuousClaim()
     void iosVoiceInput.stopContinuousCapture().catch(error => this.logBluetooth(`Stop continuous capture: ${String(error)}`))
+  }
+  /** A capture ended: unless another is on its way, the windows still listening get a new one shortly. */
+  private retryContinuousCapture(): void {
+    if (this.continuousClients.size === 0 || this.continuousPending || this.continuousRetryTimer) return
+    if (iosVoiceInput.continuousActive || iosVoiceInput.pushToTalkActive || this.continuousRetries >= CONTINUOUS_RETRY_LIMIT) return
+    ++this.continuousRetries
+    this.continuousRetryTimer = setTimeout(() => {
+      this.continuousRetryTimer = null
+      if (this.continuousClients.size === 0 || iosVoiceInput.continuousActive) return
+      this.logBluetooth(`Voice: starting continuous capture again (${this.continuousRetries} of ${CONTINUOUS_RETRY_LIMIT})`)
+      this.continuousPending = true
+      this.syncContinuousCapture()
+    }, CONTINUOUS_RETRY_MS)
+  }
+  private clearContinuousRetry(): void {
+    if (this.continuousRetryTimer) clearTimeout(this.continuousRetryTimer)
+    this.continuousRetryTimer = null
   }
   /** Connecting or losing the glasses moves continuous capture to the new audio source. */
   private syncContinuousSession(): void {
@@ -1266,7 +1492,11 @@ export class IosPreviewController {
    */
   private syncContinuousCapture(): void {
     this.syncContinuousClaim()
-    if (this.continuousClients.size === 0 || this.glassesLocked) return
+    if (this.continuousClients.size === 0) return
+    if (this.glassesLocked) {
+      if (this.continuousPending) iosVoiceInput.announce(CONTINUOUS_LOCKED_MESSAGE)
+      return
+    }
     const glassesReady = !!this.communicator && this.state.phase === 'connected'
     if (iosVoiceInput.continuousActive) {
       // Draining or listening already. A phone capture from before the glasses
@@ -1279,7 +1509,12 @@ export class IosPreviewController {
       }
       return
     }
-    if (!this.continuousPending || (this.communicator ? !glassesReady : !this.active)) return
+    // A dictation has the microphone; its end calls this again.
+    if (!this.continuousPending || iosVoiceInput.pushToTalkActive) return
+    if (this.communicator ? !glassesReady : !this.active) {
+      iosVoiceInput.announce(this.communicator ? CONTINUOUS_DISCONNECTED_MESSAGE : CONTINUOUS_BACKGROUND_MESSAGE)
+      return
+    }
     this.continuousPending = false
     void this.beginContinuousCapture()
   }
@@ -1339,7 +1574,8 @@ export class IosPreviewController {
   private logBluetooth(message: string): void {
     const line = `${new Date().toISOString()} [${this.active ? 'foreground' : 'background'}${UIApplication.sharedApplication.protectedDataAvailable ? '' : ',protected-data-unavailable'}] ${message}`
     console.log(`[ios-ble] ${line}`); this.logLines.push(line)
-    if (this.logLines.length > 1000) this.logLines.shift()
+    if (this.logLines.length > MAX_LOG_LINES) this.logLines.shift()
+    this.unsavedLogLines++
     if (this.logTimer !== null) return
     this.logTimer = setTimeout(() => {
       this.logTimer = null
@@ -1349,15 +1585,47 @@ export class IosPreviewController {
   private flushBluetoothLog(): void {
     if (this.logTimer !== null) clearTimeout(this.logTimer)
     this.logTimer = null
-    try { File.fromPath(path.join(knownFolders.documents().path, 'bluetooth.log')).writeTextSync(this.logLines.join('\n')) }
-    catch (error) { console.warn(`Bluetooth log: ${error}`) }
+    const unsaved = this.unsavedLogLines
+    if (!unsaved && this.appendedLogLines !== null) return
+    this.unsavedLogLines = 0
+    try {
+      const file = File.fromPath(path.join(knownFolders.documents().path, 'bluetooth.log'))
+      const appended = this.appendedLogLines === null ? null : this.appendedLogLines + unsaved
+      if (appended === null || appended > MAX_LOG_LINES) {
+        file.writeTextSync(this.logLines.join('\n'))
+        this.appendedLogLines = 0
+      } else {
+        // Input logs a line each, so rewriting the whole file every time would add up.
+        file.appendTextSync(`\n${this.logLines.slice(-unsaved).join('\n')}`, error => { throw error })
+        this.appendedLogLines = appended
+      }
+    } catch (error) {
+      this.appendedLogLines = null // The next flush writes it whole.
+      console.warn(`Bluetooth log: ${error}`)
+    }
   }
   typeIntoApp(): void {
     if (this.glassesLocked || !this.active) return
     shell.startKeyboardInput()
   }
+  /** Edit a setting picked on the glasses, taking their editor page away once the phone is done with it. */
+  private async editSettingFromGlasses(setting: Parameters<IosPreviewController['editSetting']>[0]): Promise<void> {
+    await this.editSetting(setting)
+    if (this.textEditorHost?.closeTextEditor()) this.textEditorHost.requestRender()
+  }
+  /** True once the phone app is in front; false if the edit is dropped on the glasses, or another one starts, first. */
+  private waitForPhone(): Promise<boolean> {
+    this.settleWaitingEdit(false)
+    return new Promise(resolve => { this.waitingEdit = resolve })
+  }
+  private settleWaitingEdit(proceed: boolean): void {
+    const settle = this.waitingEdit
+    this.waitingEdit = null
+    settle?.(proceed)
+  }
   private async editSetting(setting: { editorTitle: string; inputKind?: string; get(): string; set(value: string): void; validationError?(value?: string): string | null }): Promise<boolean> {
-    if (!this.active) { this.logBluetooth('Editing text settings requires opening Faceclaw on the phone'); return false }
+    // The glasses say to look at the phone app: the prompt is there once it opens.
+    if (!this.active && !await this.waitForPhone()) return false
     let draft = setting.get()
     while (true) {
       const result = await Dialogs.prompt({ title: setting.editorTitle, defaultText: draft, inputType: setting.inputKind, okButtonText: 'Save', cancelButtonText: 'Cancel' })

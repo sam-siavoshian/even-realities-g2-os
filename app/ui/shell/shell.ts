@@ -1,6 +1,7 @@
 import { encodeShellScene } from "../../graphics/shell-scene";
 import { GrayImage } from "../../graphics/image";
 import { singlePlane, type Plane } from "../../graphics/plane";
+import { clampLines, truncateText, wrapText } from "../../graphics/textwrap";
 import { getDefaultSmallFont } from "../../graphics/ui-fonts";
 import { EvenAIStatus, EventSourceType, OsEventTypeList, WatchGestureType } from "../../g2/events";
 import { acceptInput } from "../input-monitor";
@@ -9,17 +10,18 @@ import {
   directionalFallback,
   type DirectionalInputEvent,
   GESTURE_SHORT_THEN_LONG_PRESS,
-  gestureHints,
   InputEvent,
   type InputEventPayload,
   type InputSource,
   isDirectionalInput,
+  ArmTaps,
+  isTouchReport,
   isWatchInput,
   makeInputEvent,
 } from "../gestures";
 import type { KeyEvent } from "../../g2/keyboard/keys";
 import { Layer, LayerActions, LayerContext, LayerStack, noopLayerActions } from "../layers";
-import { CONTEXT_MENU_DIM, MenuLayer, type MenuItem } from "../menu";
+import { CONTEXT_MENU_DIM, drawRightValueMenuItem, MenuLayer, type MenuItem } from "../menu";
 import { VoiceInputLayer, type VoiceSendTarget } from "./voice-input";
 import { KeyboardInputLayer, type KeyboardInputSession, type KeyboardInputVisibility } from "./keyboard-input";
 import { voiceActivity } from "./voice-activity";
@@ -30,6 +32,7 @@ import { AssistantConversations, type ReasoningLevel } from "../../assistant/con
 import { getStringSetting, setStringSetting } from "../../native/settings-store";
 import type { AssistantContext } from "../../assistant/types";
 import { SingleNotificationLayer } from "../notifications";
+import { groupIdOf } from "../notification-groups";
 import {
   anthropicApiKeySetting,
   assistantHermesKeySetting,
@@ -51,10 +54,12 @@ import {
   onAnySettingChanged,
   openAiApiKeySetting,
   shouldPopUpNewNotification,
+  statusBarNotificationIconsSetting,
   statusBarPositionSetting,
   statusBarVisibilitySetting,
   timeFormatSetting,
   wakeWordActionSetting,
+  armTapsSleepSetting,
   wakeToLastAppSetting,
   windowBorderSetting,
 } from "../dashboard-settings";
@@ -68,6 +73,8 @@ import {
   type StatusItem,
 } from "./chrome-layer";
 import { ShellModalLayer } from "./modal-layer";
+import { SILENT_NOTICE_MS, silentNoticePlanes } from "./silent-notice";
+import { IncomingNotices } from "./incoming-notices";
 import { NotificationModalQueue } from "./notification-modal-queue";
 import { NotificationPopupTimeout } from "./notification-popup-timeout";
 import { ALL_NOTIFICATIONS, readActiveNotifications } from "../../native/notification-icons";
@@ -81,6 +88,7 @@ import {
   minWindowTop,
   sidebarWidth,
   switcherPosition,
+  switcherRect,
   switcherRowHeight,
   uiDepth,
   windowBandHeight,
@@ -102,7 +110,7 @@ import type { Viewport } from "../viewport";
  * Input flow: every event enters via receiveInput. The shell consumes
  * everything while the sidebar or a shell overlay has focus and forwards the
  * rest to the focused window. Long-press opens the shell-owned system menu
- * (Focus app switcher, Voice input, Brightness, Close window, Debug) without reaching the
+ * (Switch app, Voice input, Brightness, Close window, App menu, Debug) without reaching the
  * app, so the shell keeps working when a window's handler hangs; a window
  * that claims long-press for a move of its own gets it forwarded instead, and
  * holding the press past the escape threshold still opens the system menu.
@@ -110,6 +118,9 @@ import type { Viewport } from "../viewport";
  * sidebar it focuses the window first); by convention apps answer it with
  * their own context menu, or ask for the system menu when they have none.
  */
+
+/** What becomes of the words from a hold-to-talk window (see ShellWindow.longPressVoice). */
+export type LongPressVoice = "send" | "review";
 
 export type ShellWindow = {
   appId: string;
@@ -132,6 +143,13 @@ export type ShellWindow = {
    * system menu; holding the press past the escape threshold still opens it.
    */
   claimsLongPress?: () => boolean;
+  /**
+   * While set, holding the button in this window records speech for it, and
+   * letting go ends it: "send" delivers the text at once, "review" shows the
+   * voice dialog's menu first. The system menu stays on a hold from the
+   * sidebar or the window's own menu.
+   */
+  longPressVoice?: () => LongPressVoice | null;
   /** Chat uses hold-to-talk and tap-then-hold for the system menu, without an escape timer. */
   holdToTalk?: boolean;
   /** A window owns microphone capture outside the shell voice dialog. */
@@ -147,6 +165,10 @@ export type ShellWindow = {
    * input) a meaning; otherwise the shell forwards directionalFallback(event).
    */
   acceptsDirectional?: boolean;
+  /** Whether what is in front in the window right now takes all four directions, for a window whose layers differ. */
+  takesDirections?: () => boolean;
+  /** True while a click only opens something (see Layer.clickOnlyOpens). */
+  clickOnlyOpens?: () => boolean;
   /**
    * Window height: the standard 288px band ("min") or the full screen
    * ("max", terminal views). Decides the surface rect and where the shell
@@ -224,6 +246,19 @@ export type ShellWindow = {
   setInputFocus?: (focused: boolean) => void;
 };
 
+/** A surface's repaint for an input, which the host runs when it chooses (see ShellConfig.deferInputPaint). */
+export type DeferredInputPaint = {
+  /**
+   * Called before another input is applied on top: layers advance as they
+   * paint (the scroll that keeps a selection visible, a text view's clamped
+   * position, where an animation is), so an input that won't be shown still
+   * has to paint, only not to the display. A burst then ends exactly where
+   * painting every input would have.
+   */
+  settle: () => void;
+  paint: () => Promise<void>;
+};
+
 export type ShellConfig = {
   /** Hosts without microphone support hide and reject voice entry points. */
   voiceInputEnabled?: boolean;
@@ -231,6 +266,12 @@ export type ShellConfig = {
   actions: LayerActions;
   getScreenTimeoutMs: () => number | null;
   requestShellRender: () => void;
+  /**
+   * Repaint a window for an input once the inputs already waiting behind it
+   * have been handled, so a burst paints once. Hosts that leave it out paint
+   * every input before the next.
+   */
+  deferInputPaint?: (paint: DeferredInputPaint) => void;
   /**
    * Asked before the voice dialog opens; resolving false swallows the open.
    * Preview-only mode uses it to turn the tap into a mic-permission prompt
@@ -276,11 +317,8 @@ export type TrayWidget = {
   openWindow: () => { window: ShellWindow; opened: boolean } | null;
 };
 
-/**
- * A new-notification popup: the shell modal, and the notification view inside
- * it (null for an app notification, which brings its own layer).
- */
-type NotificationPopup = { modal: ShellModalLayer; content: SingleNotificationLayer | null };
+/** A new-notification popup. */
+type NotificationPopup = { modal: ShellModalLayer };
 
 /**
  * The app switcher's selection while it is on a status bar item rather than
@@ -347,16 +385,9 @@ const LONG_PRESS_ESCAPE_MENU_MS = 4000;
 /** Settings-store key for the keyboard dialog's last-chosen KeyboardInputVisibility. */
 const KEYBOARD_INPUT_VISIBILITY_KEY = "keyboardInput.visibility";
 
-/** Shell-surface overlay menu (the system menu); closing it returns focus to the sidebar. */
+/** Shell-surface overlay menu (the system menu); closing it leaves focus where it was. */
 class ShellOverlayMenuLayer extends MenuLayer {
-  /**
-   * Set before popping to keep focus on the window: an entry that acts on
-   * the window (Voice input aims its transcript at it) must not first hand
-   * focus to the sidebar.
-   */
-  keepWindowFocus = false;
-
-  constructor(items: MenuItem[], footer: string | undefined, private readonly onClosed: () => void) {
+  constructor(items: MenuItem[]) {
     // Aligned to the min-height window band (like the sidebar), wherever the
     // vertical position setting currently puts it; centered over the
     // application area, i.e. the part of the screen beside a side strip
@@ -370,14 +401,9 @@ class ShellOverlayMenuLayer extends MenuLayer {
       width,
       minHeight: 150,
       squareCorners: true,
-      footer,
       dimUnderneath: CONTEXT_MENU_DIM,
       depth: 4,
     });
-  }
-
-  onRemoved(): void {
-    if (!this.keepWindowFocus) this.onClosed();
   }
 }
 
@@ -389,7 +415,16 @@ function alertW(): number {
   return screenWidth() - 2 * ALERT_X;
 }
 const ALERT_Y = 96;
-const ALERT_H = 96;
+/** The box grows from this with its text, down to ALERT_MARGIN_BOTTOM short of the screen's end. */
+const ALERT_MIN_H = 96;
+const ALERT_MARGIN_BOTTOM = 32;
+const ALERT_TEXT_X = 16;
+const ALERT_TITLE_Y = 12;
+/** Between the title's line and the text, and between the text and the box's bottom. */
+const ALERT_TEXT_GAP = 10;
+const ALERT_PADDING_BOTTOM = 12;
+/** Whose popup it is, unless the caller says. */
+const ALERT_DEFAULT_TITLE = "Assistant";
 
 /**
  * A brief text popup on the shell surface (the assistant's show_alert tool and
@@ -399,7 +434,7 @@ const ALERT_H = 96;
 class ShellAlertLayer implements Layer {
   private timer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(private readonly text: string, private readonly onDismiss: () => void) {
+  constructor(private readonly title: string, private readonly text: string, private readonly onDismiss: () => void) {
     this.timer = setTimeout(() => {
       this.timer = null;
       this.onDismiss();
@@ -411,17 +446,16 @@ class ShellAlertLayer implements Layer {
     const font = getDefaultSmallFont();
     // Positioned within the min-height window band, like the other shell overlays.
     const alertY = minWindowTop() + ALERT_Y;
-    image.fillRect(ALERT_X, alertY, alertW(), ALERT_H, 1);
-    image.drawRect(ALERT_X, alertY, alertW(), ALERT_H, 90);
-    image.drawText(font, ALERT_X + 16, alertY + 12, "Assistant", 200);
-    image.drawTextWrapped({
-      font,
-      x: ALERT_X + 16,
-      y: alertY + 18 + font.lineHeight + 4,
-      width: alertW() - 32,
-      text: this.text,
-      value: 235,
-    });
+    const textX = ALERT_X + ALERT_TEXT_X;
+    const textY = alertY + ALERT_TITLE_Y + font.lineHeight + ALERT_TEXT_GAP;
+    const textWidth = alertW() - 2 * ALERT_TEXT_X;
+    const maxLines = Math.floor((screenHeight() - ALERT_MARGIN_BOTTOM - ALERT_PADDING_BOTTOM - textY) / font.lineHeight);
+    const lines = clampLines(font, wrapText(font, this.text, textWidth), Math.max(1, maxLines), textWidth);
+    const height = Math.max(ALERT_MIN_H, textY + lines.length * font.lineHeight + ALERT_PADDING_BOTTOM - alertY);
+    image.fillRect(ALERT_X, alertY, alertW(), height, 1);
+    image.drawRect(ALERT_X, alertY, alertW(), height, 90);
+    image.drawText(font, textX, alertY + ALERT_TITLE_Y, truncateText(font, this.title, textWidth), 200);
+    lines.forEach((line, index) => image.drawText(font, textX, textY + index * font.lineHeight, line, 235));
     return image;
   }
 
@@ -468,8 +502,11 @@ const SWITCHER_SWIPES: Record<
  */
 function chromeSettingsKey(): string {
   return `${batteryIndicatorSettingsKey()}|${timeFormatSetting.get()}|${uiDepth()}|${statusBarPositionSetting.get()}`
-    + `|${statusBarVisibilitySetting.get()}|${windowBorderSetting.get()}`;
+    + `|${statusBarVisibilitySetting.get()}|${windowBorderSetting.get()}|${statusBarNotificationIconsSetting.get()}`;
 }
+
+/** The least time an app in use stays on after the last input, for reading a screenful. */
+const READING_TIMEOUT_MS = 60_000;
 
 class Shell {
   private windows: ShellWindow[] = [];
@@ -480,7 +517,13 @@ class Shell {
   /** The window last told it holds input focus (see syncInputFocus). */
   private inputFocusedWindowId: string | null = null;
   private screenOn = true;
+  /** Silent mode: nothing lights the display until it ends (see setSilentMode). */
+  private silent = false;
+  /** The word that silent mode is on, or just ended, while it shows: alone on the screen. */
+  private silentNotice: { silent: boolean; timer: ReturnType<typeof setTimeout> } | null = null;
   private lastInputAtMs = Date.now();
+  /** Whether anything was done since the display came on; until then it is only being glanced at. */
+  private usedSinceWake = false;
   /** The most recent input event received, for windows gaining focus (see ShellWindow.onFocus). */
   private lastInput: InputEvent | null = null;
   private battery: ShellChromeState["battery"] = {
@@ -509,6 +552,26 @@ class Shell {
     },
     sleep: () => this.sleep(),
   });
+  /** Ringing calls, and banners for new notifications; what they open is a notification modal. */
+  private readonly notices = new IncomingNotices({
+    push: (layer) => this.stack.push(layer),
+    remove: (layer) => { this.stack.remove(layer); },
+    windowArea: () => {
+      const window = this.foregroundWindow();
+      return appViewportRect(window?.heightMode ?? "min", window?.appId);
+    },
+    band: () => appViewportRect("min", this.foregroundWindow()?.appId),
+    isShown: (notification) => {
+      if (this.inputTargetWindow()?.appId === "notifications") return true;
+      const open = readActiveNotifications(ALL_NOTIFICATIONS).find((item) => item.key === this.notificationModals.openKey());
+      return !!open && groupIdOf(open) === groupIdOf(notification);
+    },
+    open: (notificationKey, wokeScreen) => this.notificationModals.post(notificationKey, wokeScreen),
+    endHold: () => this.endHold(),
+    isScreenOn: () => this.screenOn,
+    sleep: () => this.sleep(),
+    requestRender: () => this.config.requestShellRender(),
+  });
   private conversations: AssistantConversations | null = null;
   private get assistantSession(): AssistantSession | null {
     return this.conversations?.current().session ?? null;
@@ -526,16 +589,11 @@ class Shell {
     return this.conversations;
   }
 
-  async prepareChatVoiceCapture(): Promise<boolean> {
-    if (this.activeVoiceLayer || this.activeKeyboardLayer || this.voiceDialogPending) return false;
-    const ready = (await this.config.prepareVoiceCapture?.()) ?? true;
-    return ready && !this.activeVoiceLayer && !this.activeKeyboardLayer &&
-      this.stack.isAtBase() && this.isWindowFocused("ai-chat");
-  }
   private assistantLayer: AssistantLayer | null = null;
   private readonly assistantActivityListeners = new Set<(event: AssistantActivityEvent) => void>();
   private readonly alertListeners = new Set<(text: string) => void>();
   private escapeMenuTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly armTaps = new ArmTaps();
   private readonly actions: LayerActions = { ...noopActions };
   private config: ShellConfig = {
     actions: noopActions,
@@ -767,6 +825,11 @@ class Shell {
     return !this.stack.isAtBase();
   }
 
+  /** Whether what the shell itself draws depends on the phone's notifications: their status bar icons, or a popup. */
+  showsNotifications(): boolean {
+    return statusBarNotificationIconsSetting.get() || this.hasOverlay();
+  }
+
   /** The window whose sidebar icon is at screen (x, y), for mirror touches. */
   windowAtSidebarPoint(x: number, y: number): ShellWindow | null {
     const windows = this.switcherWindows();
@@ -830,8 +893,82 @@ class Shell {
     target?.setInputFocus?.(true);
   }
 
-  /** Turn the screen on (if off) and set focus. Returns whether it was off. */
+  isSilentMode(): boolean {
+    return this.silent;
+  }
+
+  /**
+   * Silent mode keeps the display dark, whatever asks for it: wake() refuses
+   * and input goes nowhere. It says so on the glasses for a moment as it
+   * starts and as it ends; `announce` false (a restart) goes straight to dark.
+   */
+  setSilentMode(silent: boolean, announce = true): void {
+    if (silent === this.silent) return;
+    if (silent) {
+      this.endHold();
+      this.returnFromStatusItem();
+      this.cancelEscapeMenuTimer();
+      this.notices.clear();
+      this.stack.clearToBase();
+      this.syncInputFocus();
+      this.silent = true;
+      if (announce) this.showSilentNotice(true);
+      else this.sleep();
+      return;
+    }
+    this.silent = false;
+    // From dark, so that a notice still up doesn't pass for an awake screen.
+    this.sleep();
+    this.wake(this.userWakeFocus());
+    if (announce) this.showSilentNotice(false);
+  }
+
+  /**
+   * While silent, takes an input and returns true. Trying to wake the display
+   * shows why it stays dark; `byMovement` is a look up, which shows nothing.
+   */
+  takeSilentInput(event: InputEvent, byMovement = false): boolean {
+    if (!this.silent) return false;
+    if (!byMovement && (event.type === "double-click" || event.type === "display-wake")) this.showSilentNotice(true);
+    return true;
+  }
+
+  /** "Silent mode" for a moment, then dark again; or that it ended, over the display it woke. */
+  showSilentNotice(silent: boolean): void {
+    this.clearSilentNotice();
+    this.silentNotice = {
+      silent,
+      timer: setTimeout(() => {
+        this.clearSilentNotice();
+        if (silent) this.sleep();
+        this.config.requestShellRender();
+      }, SILENT_NOTICE_MS),
+    };
+    if (!this.screenOn) {
+      this.screenOn = true;
+      this.config.onScreenStateChanged(true);
+    }
+    this.config.requestShellRender();
+  }
+
+  private clearSilentNotice(): void {
+    if (this.silentNotice) clearTimeout(this.silentNotice.timer);
+    this.silentNotice = null;
+  }
+
+  /**
+   * The first side held down reaches the app as a hold (push to talk) before
+   * the second makes it silent mode, and its release won't: let go for it.
+   */
+  private endHold(): void {
+    const hold = this.lastInput;
+    if (hold?.type !== "long-press" || !this.screenOn || this.focus !== "window" || !this.stack.isAtBase()) return;
+    void this.foregroundWindow()?.handleInput(makeInputEvent({ type: "long-press-release", source: hold.source }), 0);
+  }
+
+  /** Turn the screen on (if off) and set focus. Returns whether it was off. Refused in silent mode. */
   wake(focus: FocusKind, nowMs = Date.now()): boolean {
+    if (this.silent) return false;
     this.lastInputAtMs = nowMs;
     const gaining = focus === "window" ? this.foregroundWindow() : undefined;
     const alreadyFocused = this.isFocusTarget(gaining);
@@ -842,6 +979,7 @@ class Shell {
       return false;
     }
     this.screenOn = true;
+    this.usedSinceWake = false;
     this.config.onScreenStateChanged(true);
     for (const window of this.windows) {
       window.setScreenOn?.(true);
@@ -858,10 +996,12 @@ class Shell {
    * kept, except that one on a status bar item goes back to its window.
    */
   sleep(): void {
+    this.clearSilentNotice();
     if (!this.screenOn) return;
     this.returnFromStatusItem();
     this.cancelEscapeMenuTimer();
     this.screenOn = false;
+    this.notices.clear();
     this.stack.clearToBase();
     for (const window of this.windows) {
       window.setScreenOn?.(false);
@@ -885,9 +1025,17 @@ class Shell {
     this.syncInputFocus();
   }
 
-  /** Idle timeout: sleep if the configured timeout elapsed. Returns whether it slept. */
+  /** How long without input until sleep: longer in an app being used, where one reads what the last input brought up. */
+  private idleTimeoutMs(): number | null {
+    const configured = this.config.getScreenTimeoutMs();
+    if (configured === null) return null;
+    const isAppInUse = this.usedSinceWake && this.focus === "window" && this.getForegroundApp() !== null;
+    return isAppInUse ? Math.max(configured, READING_TIMEOUT_MS) : configured;
+  }
+
+  /** Idle timeout: sleep if it elapsed. Returns whether it slept. */
   applyScreenTimeout(nowMs = Date.now()): boolean {
-    const timeoutMs = this.config.getScreenTimeoutMs();
+    const timeoutMs = this.idleTimeoutMs();
     if (timeoutMs === null || !this.screenOn) return false;
     // An open voice dialog suspends the timeout: a long dictation or refine
     // has no button presses, but the screen must stay on for it. Sliding
@@ -899,7 +1047,7 @@ class Shell {
     // A foreground window that is playing video holds it off the same way.
     const foreground = this.foregroundWindow();
     if (this.activeVoiceLayer || this.activeKeyboardLayer || this.assistantSession?.isTurnActive() ||
-        foreground?.isVoiceCapturing?.() || foreground?.keepsScreenOn?.()) {
+        foreground?.isVoiceCapturing?.() || foreground?.keepsScreenOn?.() || this.notices.isShowing()) {
       this.lastInputAtMs = nowMs;
       return false;
     }
@@ -909,14 +1057,17 @@ class Shell {
   }
 
   /**
-   * Show a new notification in a shell modal over the app viewport, or queue
-   * it behind the one already open (see NotificationModalQueue). If
+   * Show a new notification: a call or a banner (see IncomingNotices), or
+   * else a shell modal over the app viewport, queued behind the one already
+   * open (see NotificationModalQueue). If
    * notifications woke the screen, closing the last modal goes back to sleep
    * (matching the old sleep-popup behavior).
    */
   openNotificationModal(notificationKey: string, wokeScreen: boolean): void {
-    if (!this.screenOn) return;
-    this.notificationModals.post(notificationKey, wokeScreen);
+    if (!this.screenOn || this.silent) return;
+    if (this.appNotifications.has(notificationKey) || !this.notices.post(notificationKey, wokeScreen)) {
+      this.notificationModals.post(notificationKey, wokeScreen);
+    }
     this.config.requestShellRender();
   }
 
@@ -924,15 +1075,11 @@ class Shell {
    * A notification went away on the phone: cancelled by its source (e.g. a
    * placeholder replaced moments later by the real notification under another
    * key), or dismissed. A popup queued for it is dropped, and one showing it
-   * closes so the next one opens, as if the user had closed it -- unless it
-   * is asking to confirm turning off its source, which outlives the
-   * notification it dismissed.
+   * closes so the next one opens, as if the user had closed it.
    */
   notificationRemoved(notificationKey: string): void {
     const popup = this.notificationModals.withdrawn(notificationKey);
-    if (popup && !popup.content?.outlivesNotification()) {
-      this.closeNotificationModal(popup, notificationKey);
-    }
+    if (popup) this.closeNotificationModal(popup, notificationKey);
   }
 
   /**
@@ -940,6 +1087,7 @@ class Shell {
    * shown: in the notification modal, waking the screen for it if it was off.
    */
   postAppNotification(notification: AppNotification): void {
+    if (this.silent) return;
     this.appNotifications.set(notification.key, notification);
     const wokeScreen = this.screenOn ? false : this.wake("sidebar");
     this.openNotificationModal(notification.key, wokeScreen);
@@ -965,13 +1113,13 @@ class Shell {
       },
     );
     const popup: NotificationPopup = {
-      content,
       modal: new ShellModalLayer(
         appNotification ? appNotification.createLayer(close) : content!,
         this.config.actions,
         {
           removed: () => {
             timeout.stop();
+            content?.onRemoved();
             this.appNotifications.delete(notificationKey);
             this.notificationModals.removed(popup, this.screenOn);
           },
@@ -1010,16 +1158,29 @@ class Shell {
    * under a Full Screen or immersive window).
    */
   paintScene(): Uint8Array {
+    if (this.silentNotice) return encodeShellScene(silentNoticePlanes(this.silentNotice.silent), uiDepth());
     return this.screenOn
-      ? encodeShellScene(this.stack.paintUndimmed(), uiDepth(this.foregroundWindow()?.appId))
+      ? encodeShellScene(this.notices.over(this.stack.paintUndimmed()), uiDepth(this.foregroundWindow()?.appId))
       : encodeShellScene([]);
   }
 
+  /** Bring the overlays up to date with the inputs so far (see DeferredInputPaint), without encoding a scene. */
+  settlePaint(): void {
+    if (this.screenOn && !this.silentNotice) this.stack.paintUndimmed();
+  }
+
+  /** See ShellConfig.deferInputPaint; false when the host doesn't defer. */
+  deferInputPaint(paint: DeferredInputPaint): boolean {
+    this.config.deferInputPaint?.(paint);
+    return !!this.config.deferInputPaint;
+  }
+
   paintSurface(): Plane[] {
+    if (this.silentNotice) return silentNoticePlanes(this.silentNotice.silent);
     if (!this.screenOn) {
       return singlePlane(new GrayImage(screenWidth(), screenHeight(), 0));
     }
-    return this.stack.paint();
+    return this.notices.over(this.stack.paint());
   }
 
   /**
@@ -1035,6 +1196,10 @@ class Shell {
 
   async receiveInput(event: InputEvent, frameId = 0): Promise<ShellInputOutcome> {
     if (!acceptInput(event)) return { shell: false, window: false };
+    // The host tells a look up from a wake that was meant, and has had its own word with takeSilentInput.
+    if (this.takeSilentInput(event, event.type === "display-wake")) return { shell: true, window: false };
+    // Fingers coming off after the hold that ended silent mode don't cut its notice short; the next gesture does.
+    if (this.silentNotice && !isTouchReport(event)) this.clearSilentNotice();
     try {
       return await this.routeInput(event, frameId);
     } finally {
@@ -1112,6 +1277,16 @@ class Shell {
       return { shell: false, window: false };
     }
 
+    this.usedSinceWake = true;
+
+    // Before anything on screen gets it: the way to darkness must not depend on what is open.
+    if (this.armTaps.keepComing(event) && armTapsSleepSetting.get()) {
+      this.sleep();
+      return { shell: true, window: false };
+    }
+
+    if (this.notices.takeInput(event)) return { shell: true, window: false };
+
     // Long-press is the shell's own gesture: it opens the system menu
     // directly, never reaching the app — over the app's own context menu
     // too (the window closes that on system-menu-opened), while an already
@@ -1121,11 +1296,19 @@ class Shell {
     // its own: it gets the press forwarded, with the escape timer running
     // so that holding the press long enough still opens the system menu.
     if (event.type === "long-press") {
+      const notice = this.activeVoiceLayer;
+      if (notice?.showsNotice) this.stack.popIfTop((layer) => layer === notice);
       if (this.activeVoiceLayer || !this.stack.isAtBase()) {
         return { shell: true, window: false };
       }
       const window = this.foregroundWindow();
       if (!window) {
+        return { shell: true, window: false };
+      }
+      const voice = this.focus === "window" && this.config.voiceInputEnabled !== false ? window.longPressVoice?.() : null;
+      if (voice) {
+        // Letting go before the dialog is up leaves it listening until a click.
+        this.openVoiceDialog({ finishOnClick: true, defaultTarget: "app", autoSend: voice === "send" });
         return { shell: true, window: false };
       }
       if (!window.holdToTalk && !window.claimsLongPress?.()) {
@@ -1232,7 +1415,7 @@ class Shell {
     const viewport = appViewportRect(heightMode, appId);
     let left = viewport.x, right = viewport.x + viewport.width;
     if (sidebarWidth(appId) > 0) {
-      const strip = sidebarContentSpan(this.windows.length);
+      const strip = sidebarContentSpan(this.windows.length, switcherRect(heightMode, appId));
       left = Math.min(left, strip.left);
       right = Math.max(right, strip.right);
     }
@@ -1269,6 +1452,31 @@ class Shell {
    */
   lastInputEvent(): InputEvent | null {
     return this.lastInput;
+  }
+
+  /**
+   * What a hand tilted one way in the air means to whatever takes input now:
+   * up and down move, left goes back. Right never presses anything that has
+   * an effect, as a tilt is easily made by accident; null when it would.
+   */
+  tiltInput(way: "left" | "right" | "up" | "down"): "swipe-left" | "swipe-right" | "swipe-up" | "swipe-down" | "scroll-up" | "scroll-down" | null {
+    const isOverlay = !this.stack.isAtBase();
+    if (!isOverlay && this.focus === "sidebar") {
+      // Whichever way the switcher lies, up and down go through it.
+      return way === "up" ? "scroll-up" : way === "down" ? "scroll-down" : `swipe-${way}`;
+    }
+    if (way !== "right") return `swipe-${way}`;
+    const window = this.foregroundWindow();
+    const isSafe = isOverlay
+      ? this.stack.acceptsDirectional()
+      : (window?.takesDirections?.() ?? window?.acceptsDirectional) || window?.clickOnlyOpens?.();
+    return isSafe ? "swipe-right" : null;
+  }
+
+  /** Whether a click now would do nothing that going back doesn't undo; in the switcher it enters the window. */
+  clickOnlyOpens(): boolean {
+    if (!this.screenOn || !this.stack.isAtBase()) return false;
+    return this.focus === "sidebar" || this.foregroundWindow()?.clickOnlyOpens?.() === true;
   }
 
   /** Whether the most recent input came from the watch (see lastInputEvent). */
@@ -1519,6 +1727,7 @@ class Shell {
     finishOnClick?: boolean;
     handsFree?: boolean;
     defaultTarget: "assistant" | "app";
+    autoSend?: boolean;
   }): void {
     if (this.config.voiceInputEnabled === false || this.voiceDialogPending) return;
     this.voiceDialogPending = true;
@@ -1533,7 +1742,7 @@ class Shell {
       }
       // Re-checked after the await: another path may have opened a dialog
       // (or torn down the base state) while a permission prompt was up.
-      if (!ready || this.activeVoiceLayer || this.activeKeyboardLayer) return;
+      if (!ready || this.silent || this.activeVoiceLayer || this.activeKeyboardLayer) return;
       this.openVoiceDialogNow(options);
       this.config.requestShellRender();
     })();
@@ -1543,17 +1752,19 @@ class Shell {
     finishOnClick?: boolean;
     handsFree?: boolean;
     defaultTarget: "assistant" | "app";
+    autoSend?: boolean;
   }): void {
     const targets = this.buildVoiceSendTargets();
     let defaultIndex = targets.findIndex((target) => target.id === options.defaultTarget);
     if (defaultIndex < 0) defaultIndex = 0;
-    // Skip the menu only for a hands-free (wakeword) capture aimed at the
-    // assistant, when the user has opted into it.
-    const autoSend =
-      Boolean(options.handsFree) &&
+    // Skip the menu when the caller asks (hold-to-talk in a chat-like window),
+    // or for a hands-free (wakeword) capture aimed at the assistant, when the
+    // user has opted into it.
+    const autoSend = options.autoSend ||
+      (Boolean(options.handsFree) &&
       options.defaultTarget === "assistant" &&
       targets[defaultIndex]?.id === "assistant" &&
-      assistantSkipConfirmationSetting.get();
+      assistantSkipConfirmationSetting.get());
 
     const layer = new VoiceInputLayer({
       actions: this.config.actions,
@@ -1597,7 +1808,7 @@ class Shell {
     if (this.foregroundWindow()?.receiveTextInput) {
       targets.push({
         id: "app",
-        label: "Type Into App",
+        label: "Send",
         onSend: (text) => this.sendTextToForegroundWindow(text),
       });
     }
@@ -1605,7 +1816,7 @@ class Shell {
     if (targets.length === 0) {
       targets.push({
         id: "app",
-        label: "Type Into App",
+        label: "Send",
         onSend: (text) => this.sendTextToForegroundWindow(text),
       });
     }
@@ -1643,11 +1854,11 @@ class Shell {
    */
   startVoiceInput(): boolean {
     if (this.config.voiceInputEnabled === false || this.voiceDialogPending) return false;
-    if (!this.screenOn || this.activeVoiceLayer || !this.stack.isAtBase()) return false;
+    if (!this.screenOn || this.silent || this.activeVoiceLayer || !this.stack.isAtBase()) return false;
     // The transcript is aimed at the window whose menu requested it; the menu
-    // entry point defaults the highlight to Type Into App.
+    // entry point defaults the highlight to Send.
     this.focus = "window";
-    this.openVoiceDialog({ finishOnClick: true, defaultTarget: "app" });
+    this.openVoiceDialog({ finishOnClick: true, defaultTarget: "app", autoSend: this.foregroundWindow()?.longPressVoice?.() === "send" });
     this.config.requestShellRender();
     return true;
   }
@@ -1838,7 +2049,7 @@ class Shell {
       return;
     }
     if (!this.screenOn) this.wake("sidebar");
-    if (!showOverlay || this.foregroundWindow()?.appId === "ai-chat") {
+    if (!showOverlay) {
       this.runAssistantTurn(session, null, text);
       return;
     }
@@ -1935,7 +2146,8 @@ class Shell {
   }
 
   /** Show a brief text popup on the lenses (assistant show_alert / notices). */
-  showAlert(text: string): void {
+  showAlert(text: string, title = ALERT_DEFAULT_TITLE): void {
+    if (this.silent) return;
     if (!this.screenOn) this.wake("sidebar");
     for (const listener of Array.from(this.alertListeners)) {
       try {
@@ -1944,7 +2156,7 @@ class Shell {
         console.warn("alert listener failed", error);
       }
     }
-    const layer = new ShellAlertLayer(text, () => {
+    const layer = new ShellAlertLayer(title, text, () => {
       this.stack.popIfTop((top) => top === layer);
       this.config.requestShellRender();
     });
@@ -1978,12 +2190,15 @@ class Shell {
   }
 
   /**
-   * The system/escape menu: the entries every window shares (Focus app
-   * switcher, Voice input, Brightness, Close window) plus Debug. Shell-owned and
-   * shell-drawn (never the app's), so an unresponsive app can always be
-   * closed. It opens for long-press (over the app's own menu too), after an
-   * extended hold in a window that claims long-press, and on a window's
-   * request when tap-then-hold finds it has no menu of its own.
+   * The system/escape menu: the entries every window shares (Switch app,
+   * Voice input, Brightness, Close window), the way into the app's own menu,
+   * and Debug. Shell-owned and shell-drawn (never the app's), so an
+   * unresponsive app can always be closed. It opens for long-press (over the
+   * app's own menu too), after an extended hold in a window that claims
+   * long-press, and on a window's request when tap-then-hold finds it has no
+   * menu of its own. Backing out of it, or of a dialog it opened, returns to
+   * where it was opened: from the switcher, a second double-tap would turn
+   * the display off.
    */
   private openEscapeMenu(): void {
     if (!this.screenOn || this.activeVoiceLayer || !this.stack.isAtBase()) return;
@@ -1994,32 +2209,27 @@ class Shell {
       items.push({
         label: "Close window",
         onSelect: (ctx) => {
-          // Pop the menu first (its onRemoved returns focus to the sidebar),
-          // then close the window the menu was opened over.
           ctx.stack.pop();
           this.closeForegroundWindow();
         },
       });
     }
-    // Close window sits first but the menu opens on Focus app switcher, so a
+    // Close window sits first but the menu opens on Switch app, so a
     // reflexive tap never closes the window.
     const initialSelection = items.length;
     items.push(
       {
         // Defocus the app (hand focus to the sidebar) without closing it: the
-        // reliable way out of an app that consumes double-click. Closing the
-        // menu is what yields focus, so popping is the whole action.
-        label: "Focus app switcher",
+        // reliable way out of an app that consumes double-click.
+        label: "Switch app",
         onSelect: (ctx) => {
           ctx.stack.pop();
+          this.yieldFocusToSidebar();
         },
       },
       ...(this.config.voiceInputEnabled === false ? [] : [{
         label: "Voice input",
         onSelect: (ctx) => {
-          // The transcript is aimed at the foreground window, so keep focus
-          // there through the pop instead of yielding to the sidebar.
-          layer.keepWindowFocus = true;
           ctx.stack.pop();
           this.startVoiceInput();
         },
@@ -2030,9 +2240,27 @@ class Shell {
         label: "Brightness",
         onSelect: (ctx) => {
           ctx.stack.pop();
-          ctx.stack.push(new BrightnessPickerLayer(() => this.yieldFocusToSidebar()));
+          ctx.stack.push(new BrightnessPickerLayer());
           this.config.requestShellRender();
         },
+      });
+    }
+    // For whoever doesn't know tap-then-hold (the row names it), and for a
+    // watch set to act on each tap at once, which can't send it.
+    if (foreground.hasAppMenu?.() && !foreground.holdToTalk) {
+      const label = "App menu";
+      items.push({
+        label,
+        onSelect: (ctx) => {
+          ctx.stack.pop();
+          if (this.focus === "sidebar") {
+            this.focus = "window";
+            foreground.onFocus?.(this.lastInput);
+          }
+          void foreground.handleInput(makeInputEvent({ type: "short-then-long-press", source: "ring" }), 0);
+        },
+        render: ({ image, x, y, width }) =>
+          drawRightValueMenuItem(image, getDefaultSmallFont(), x, y, width, label, GESTURE_SHORT_THEN_LONG_PRESS),
       });
     }
     items.push({
@@ -2042,13 +2270,7 @@ class Shell {
         this.openToolDebugDialog();
       },
     });
-    // Gesture help: tap-then-hold switches to the app's own context menu,
-    // when the app has one (otherwise it opens this very menu, not worth a
-    // hint).
-    const footer = foreground.hasAppMenu?.()
-      ? (foreground.holdToTalk ? undefined : gestureHints([[GESTURE_SHORT_THEN_LONG_PRESS, "app menu"]]))
-      : undefined;
-    const layer = new ShellOverlayMenuLayer(items, footer, () => this.yieldFocusToSidebar());
+    const layer = new ShellOverlayMenuLayer(items);
     layer.selectItem(initialSelection);
     this.stack.push(layer);
     // Tell the window the system menu opened over it: an app with its own
@@ -2073,7 +2295,7 @@ class Shell {
               entry.spec.name.startsWith(`app.${appId}.`) || entry.windowId === foreground!.windowId,
           )
       : [];
-    this.stack.push(new ToolDebugMenuLayer(appId, entries, () => this.yieldFocusToSidebar()));
+    this.stack.push(new ToolDebugMenuLayer(appId, entries));
     this.config.requestShellRender();
   }
 

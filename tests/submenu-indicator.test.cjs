@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 
 function load(file, modules) {
   const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
@@ -16,14 +17,14 @@ function load(file, modules) {
 
 const graphics = require('../.test-build/app/graphics/image.js');
 const { GrayImage } = graphics;
-const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {} });
+const { BdfFont } = load('app/graphics/bdffont.ts', { '@nativescript/core': {}, ...rtlModules });
 const terminus12 = BdfFont.parse(fs.readFileSync(path.join(__dirname, '../app/fonts/terminus/ter-u12n.bdf'), 'utf8'));
 /** Stands in for the default TTF (Roboto Light 16), which needs the native renderer. */
 const largeFont = { lineHeight: 19 };
 const { drawSubmenuIndicator, submenuItem } = load('app/ui/menu.ts', {
   './menu-animation-pref': require('../.test-build/app/ui/menu-animation-pref.js'), './animation-speed': require('../.test-build/app/ui/animation-speed.js'),
   '../native/settings-store': { getStringSetting: (_key, fallback) => fallback }, '../graphics/screen-size': { screenWidth: () => 640, screenHeight: () => 480 },
-  '../graphics/image': graphics, '../graphics/textwrap': load('app/graphics/textwrap.ts', {}), '../graphics/ui-fonts': { getDefaultSmallFont: () => terminus12 },
+  '../graphics/image': graphics, '../graphics/textwrap': load('app/graphics/textwrap.ts', rtlModules), '../graphics/ui-fonts': { getDefaultSmallFont: () => terminus12 },
   '../util/numeric-util': { clamp: (n, lo, hi) => Math.max(lo, Math.min(hi, n)) }, './gestures': {},
   './metrics': require('../.test-build/app/ui/metrics.js'), './menu-core': require('../.test-build/app/ui/menu-core.js'),
 });

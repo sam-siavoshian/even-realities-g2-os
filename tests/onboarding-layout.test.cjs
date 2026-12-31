@@ -60,7 +60,7 @@ test('the layout page fits four 40%-wide diagrams with captions on the immersive
   const areas = image.calls.filter((call) => call.kind === 'outline' && call.w === 256);
   assert.equal(areas.length, 4);
   assert.deepEqual(areas.map((area) => area.h), [130, 130, 130, 130]);
-  // A 2x2 grid, the layouts with depth on top, captioned under each diagram.
+  // A 2x2 grid, captioned under each diagram.
   const text = (label) => image.calls.filter((call) => call.kind === 'text' && call.text === label);
   const [bottom, popup, left, right] = ['Bottom (Recommended)', 'Popup', 'Left', 'Right'].map((label) => text(label)[0]);
   assert.equal(bottom.y, popup.y);
@@ -70,13 +70,6 @@ test('the layout page fits four 40%-wide diagrams with captions on the immersive
   for (const [caption, area] of [[bottom, areas[0]], [popup, areas[1]], [left, areas[2]], [right, areas[3]]]) {
     assert.ok(caption.y >= area.y + area.h, `${caption.text} sits under its diagram`);
     assert.ok(caption.x > area.x && caption.x + caption.text.length * 8 < area.x + area.w, `${caption.text} sits under its diagram`);
-  }
-  // Customizable Depth under Bottom and Popup only.
-  const depth = text('Customizable Depth');
-  assert.equal(depth.length, 2);
-  for (const [subtitle, title] of [[depth[0], bottom], [depth[1], popup]]) {
-    assert.equal(subtitle.y, title.y + FONTS.body);
-    assert.ok(Math.abs(subtitle.x + 'Customizable Depth'.length * 4 - (title.x + title.text.length * 4)) <= 1, 'centred together');
   }
   // Bottom, recommended, is the selected cell at first, filled while focused.
   const box = image.calls.find((call) => call.kind === 'fill' && call.value === 15);
@@ -128,7 +121,7 @@ test('the text size page offers 12 to 18px, starts on the recommended 16px, and 
     '../../graphics/ttf-font': { TtfFont: { load: (path, size) => font(size === 12 ? 'title' : 'detail') } },
     '../../graphics/ui-fonts': { defaultUiFontSize: () => 16, fontSelectionLabel: () => 'Terminus', getDefaultSmallFont: () => font('detail'),
       getUiFontSelection: () => selection, setUiFontSelection: (value) => { selection = value; saved.push(value.size); },
-      uiFontSizeAllowed: (path, size) => size !== 13 },
+      uiFontSizeAllowed: (path, size) => size !== 13, scaledTtfSize: (path, size) => size },
     '../../ui/font-picker': { FONT_SIZE_CHOICES: [8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 24] },
     '../../ui/menu-core': { Menu: class { constructor(options) { menuOptions = options; return menu; } } },
     '../../ui/metrics': { LIST_ROW_TEXT_INSET: 4, listRowHeight: (f) => f.lineHeight + 8 },
@@ -185,7 +178,7 @@ test('on a RayNeo iO the text size page recommends and starts on 14px, its defau
     '../../graphics/ttf-font': { TtfFont: { load: () => font('detail') } },
     '../../graphics/ui-fonts': { defaultUiFontSize: () => 14, fontSelectionLabel: () => 'Terminus', getDefaultSmallFont: () => font('detail'),
       getUiFontSelection: () => ({ kind: 'ttf', file: 'Roboto-Light.ttf', size: 14 }), setUiFontSelection: () => assert.fail('nothing to save'),
-      uiFontSizeAllowed: () => true },
+      uiFontSizeAllowed: () => true, scaledTtfSize: (path, size) => size },
     '../../ui/font-picker': { FONT_SIZE_CHOICES: [8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 24] },
     '../../ui/menu-core': { Menu: class { constructor(options) { menuOptions = options; return menu; } } },
     '../../ui/metrics': { LIST_ROW_TEXT_INSET: 4, listRowHeight: (f) => f.lineHeight + 8 },
@@ -214,13 +207,17 @@ test('on a RayNeo iO the layout page recommends and starts on Left, and fits the
   const captions = image.calls.filter((call) => call.kind === 'text').map((call) => call.text);
   assert.ok(captions.includes('Left (Recommended)'));
   assert.ok(captions.includes('Bottom'));
+  // Small diagrams or not, each caption stays inside its cell: the selected one's box holds it.
+  const box = image.calls.find((call) => call.kind === 'fill' && call.value === 15);
+  const caption = image.calls.find((call) => call.text === 'Left (Recommended)');
+  assert.ok(caption.x >= box.x && caption.x + caption.text.length * 8 <= box.x + box.w);
   page.handleInput({ type: 'click' }, { next() {} });
   assert.deepEqual(settings.appSwitcherPositionSetting.writes, ['left']);
   // The G2 still recommends Bottom.
   assert.equal(harness().load('app/apps/onboarding/layout-page.ts').recommendedLayout(), 'bottom');
 });
 
-test('the depth page follows layouts that have depth, sits in the layout, and applies depth as it scrolls', () => {
+test('the depth page sits in the layout, and applies depth as it scrolls', () => {
   const { load, settings } = harness();
   const menu = { selected: 0, items: [], select(index) { this.selected = index; },
     get selectedItem() { return this.items[this.selected] ?? null; }, paint() {},
@@ -230,15 +227,10 @@ test('the depth page follows layouts that have depth, sits in the layout, and ap
     '../../ui/dashboard-settings': settings,
     '../../ui/menu-core': { Menu: class { constructor(options) { menu.items = options.items; return menu; } } },
     '../../ui/metrics': { LIST_ROW_TEXT_INSET: 4, listRowHeight: (f) => f.lineHeight + 8 },
-    './layout-page': { layoutHasDepth: (position) => position === 'bottom' || position === 'popup' },
   });
   const { DepthPage } = mocks('app/apps/onboarding/depth-page.ts');
   const page = new DepthPage();
   assert.equal(page.immersive, undefined);
-  for (const [position, applies] of [['left', false], ['right', false], ['bottom', true], ['popup', true]]) {
-    settings.appSwitcherPositionSetting.value = position;
-    assert.equal(page.applies(), applies, position);
-  }
   page.enter();
   assert.equal(menu.selectedItem, '48');
   let next = 0;
@@ -250,16 +242,15 @@ test('the depth page follows layouts that have depth, sits in the layout, and ap
   assert.equal(next, 1);
 });
 
-test('the flow switches immersive mode per page and skips pages that do not apply, both ways', async () => {
+test('the flow switches immersive mode per page, going forward and back', async () => {
   const shell = { yields: 0, yieldFocusToSidebar() { this.yields++; } };
   const load = loader({}, {
     '../../graphics/image': { GrayImage: class {} },
     '../../ui/shell/in-process-window': {}, '../../ui/shell/shell': { shell }, '../../ui/sound-effects': {},
-    './data-collection-page': {}, './depth-page': {}, './display-mode-page': {}, './layout-page': {},
+    './depth-page': {}, './display-mode-page': {}, './layout-page': {},
     './onboarding-progress': {}, './text-size-page': {}, './welcome-page': {},
   });
   const { OnboardingLayer } = load('app/apps/onboarding/onboarding-app.ts');
-  let depthApplies = false;
   const entered = [];
   const page = (name, extra) => ({ ...extra, enter: () => entered.push(name),
     handleInput: (event, nav) => { if (event.type === 'click') nav.next(); } });
@@ -267,29 +258,26 @@ test('the flow switches immersive mode per page and skips pages that do not appl
   let finished = 0;
   const layer = new OnboardingLayer([
     page('welcome', { immersive: true }), page('layout', { immersive: true }),
-    page('depth', { applies: () => depthApplies }), page('voice', {}),
+    page('depth', {}),
   ], (value) => immersive.push(value), () => finished++);
   const input = (type) => layer.handleInput({ type });
   await input('click');
   await input('click');
-  assert.deepEqual(entered, ['welcome', 'layout', 'voice'], 'depth skipped going forward');
+  assert.deepEqual(entered, ['welcome', 'layout', 'depth']);
   assert.deepEqual(immersive, [true, false]);
   await input('double-click');
-  assert.deepEqual(entered.at(-1), 'layout', 'and going back');
-  depthApplies = true;
+  assert.equal(entered.at(-1), 'layout');
+  assert.deepEqual(immersive, [true, false, true]);
   await input('click');
-  await input('click');
-  assert.deepEqual(entered.slice(-2), ['depth', 'voice']);
-  assert.deepEqual(immersive, [true, false, true, false, false]);
   await input('click');
   assert.equal(finished, 1);
-  for (let i = 0; i < 4; i++) await input('double-click');
+  for (let i = 0; i < 3; i++) await input('double-click');
   assert.equal(entered.at(-1), 'welcome');
   assert.equal(shell.yields, 1, 'double-click on the first page leaves the app');
 });
 
 test('the display mode page offers Full Screen only where the layout allows it, and applies the mode as it scrolls', () => {
-  const values = ['band-top', 'band-high', 'band-middle', 'band-low', 'band-bottom', 'tall', 'fullscreen'];
+  const values = ['band-top', 'band-high', 'band-middle', 'band-low', 'band-bottom', 'tall', 'fullscreen', 'immersive'];
   const settings = {
     appSwitcherPositionSetting: setting('bottom', ['left', 'right', 'bottom', 'popup']),
     displayLayoutSetting: { ...setting('fullscreen', values), displayValue: (v) => v,
@@ -315,7 +303,7 @@ test('the display mode page offers Full Screen only where the layout allows it, 
   const image = recorder(576, 260);
   page.paint(image, true, bordered(576, 260).padding);
   const description = image.calls.filter((call) => call.kind === 'text' && call.x >= menu.box.x + menu.box.width);
-  assert.match(description.map((call) => call.text).join(' '), /Depth is turned off/);
+  assert.match(description.map((call) => call.text).join(' '), /whole width/);
   // Beside border lines: the title at the UI-wide (18, 10), the list's rows from the padding, the list to the bottom edge.
   const title = (calls) => calls.find((call) => call.kind === 'text' && call.text === 'Display mode');
   assert.deepEqual([title(image.calls).x, title(image.calls).y], [18, 10]);
@@ -338,7 +326,7 @@ test('the display mode page offers Full Screen only where the layout allows it, 
   settings.displayLayoutSetting.value = 'fullscreen';
   settings.appSwitcherPositionSetting.value = 'left';
   page.enter();
-  assert.deepEqual(Array.from(menu.items), values.slice(0, 6));
+  assert.deepEqual(Array.from(menu.items), values.filter((value) => value !== 'fullscreen'));
   assert.equal(menu.selectedItem, 'tall');
   page.handleInput({ type: 'click' }, nav);
   assert.equal(settings.displayLayoutSetting.value, 'tall');

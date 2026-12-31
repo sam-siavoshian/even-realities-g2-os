@@ -85,6 +85,62 @@ export function isWatchInput(event: InputEvent): boolean {
   return "source" in event && event.source === "watch";
 }
 
+/** True for a touch on the glasses' own arms. */
+export function isArmInput(event: InputEvent): boolean {
+  return "source" in event && (event.source === "left-arm" || event.source === "right-arm");
+}
+
+/** A third tap reaches the app as a tap this soon after the double tap the first two made; one meant for what came up takes longer. */
+const THIRD_TAP_MS = 900;
+/** Double taps closer together than this are one run of taps. */
+const DOUBLE_TAP_RUN_MS = 1500;
+/** Two in a row may well be going back twice. */
+const DOUBLE_TAPS_IN_A_RUN = 3;
+
+/** Tells taps on the glasses' arms that keep coming, to be rid of the display, from the ones that go back. */
+export class ArmTaps {
+  private lastDoubleAtMs = Number.NEGATIVE_INFINITY;
+  private doubles = 0;
+
+  /** Whether this input makes it three taps at once, or double taps again and again. */
+  keepComing(event: InputEvent): boolean {
+    if (event.type === "ring-press") return false;
+    const sinceDouble = event.timestampMs - this.lastDoubleAtMs;
+    const isArmTap = isArmInput(event) && (event.type === "click" || event.type === "double-click");
+    if (!isArmTap) {
+      this.forget();
+      return false;
+    }
+    if (event.type === "click") {
+      this.forget();
+      return sinceDouble <= THIRD_TAP_MS;
+    }
+    this.doubles = sinceDouble <= DOUBLE_TAP_RUN_MS ? this.doubles + 1 : 1;
+    this.lastDoubleAtMs = event.timestampMs;
+    if (this.doubles < DOUBLE_TAPS_IN_A_RUN) return false;
+    this.forget();
+    return true;
+  }
+
+  private forget(): void {
+    this.lastDoubleAtMs = Number.NEGATIVE_INFINITY;
+    this.doubles = 0;
+  }
+}
+
+/**
+ * True for the raw finger-down and finger-up reports that surround a gesture.
+ * Few layers give them a meaning (see Layer.handleInput).
+ */
+export function isTouchReport(event: InputEvent): boolean {
+  return event.type === "ring-press" || event.type === "long-press-release";
+}
+
+/** True for a move up or down a list, from any source. */
+export function isScroll(event: InputEvent): boolean {
+  return event.type === "scroll-up" || event.type === "scroll-down" || event.type === "swipe-up" || event.type === "swipe-down";
+}
+
 /**
  * Pairs each gesture with the ring-press that began it, for components that
  * act on touch-down (a flap, a flip) and must not act a second time on the

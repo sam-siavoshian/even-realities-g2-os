@@ -1,5 +1,6 @@
 import { DrawExpression as E } from "../graphics/draw-expression";
 import { GrayImage } from "../graphics/image";
+import { type RowReplay } from "../graphics/menu-selection-list";
 import { menuScrollList, slidingHighlightY, type MenuScrollHighlight } from "../graphics/menu-scroll-list";
 import type { InputEvent } from "./gestures";
 import { MenuHighlightMotion } from "./menu-highlight-motion";
@@ -8,15 +9,29 @@ import { MenuScrollMotion, scrollOffsetExpression, type MenuScrollAnimation } fr
 /** Selected-row fill while the menu owns input; the outline alone marks an unfocused menu's selection. */
 export const MENU_HIGHLIGHT_FILL = 15;
 export const MENU_HIGHLIGHT_STROKE = 45;
+/** The highlight's outline, in pixels; a replayed row's ink keeps inside it. */
+const HIGHLIGHT_BORDER = 1;
 const SCROLLBAR_TRACK_VALUE = 30;
 const SCROLLBAR_THUMB_VALUE = 120;
 const SCROLLBAR_WIDTH = 3;
 const SCROLLBAR_MIN_THUMB = 8;
+/** Dimmer gray8 values pack to display level 0. */
+const MIN_VISIBLE_GRAY = 8;
 /** Largest packed scroll strip, in bytes: the firmware's per-resource limit. */
 const MAX_SCROLL_STRIP_BYTES = 65536;
 /** A bounce overshoots by this fraction of the end row's pitch, as if starting to reveal another row. */
 export const BOUNCE_FRACTION = 0.4;
 export const MAX_BOUNCE = 24;
+
+/** Whether any raster pixel in the rect (as far as it lies in the image) shows on the glasses. */
+function hasInk(image: GrayImage, x: number, y: number, width: number, height: number): boolean {
+  for (let row = Math.max(0, y); row < Math.min(image.height, y + height); row++) {
+    for (let col = Math.max(0, x); col < Math.min(image.width, x + width); col++) {
+      if (image.pixels[row * image.width + col]! >= MIN_VISIBLE_GRAY) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * A rectangle in image coordinates. padTop and padBottom are blank rows
@@ -287,7 +302,7 @@ export class Menu<T> {
         const row = new GrayImage(box.width, height, 0);
         this.options.draw({ image: row, item, index, x: 0, y: 0, width: box.width, height, selected, focused });
         image.drawMenuSelection(row, box.x, rowY, background, MENU_HIGHLIGHT_STROKE,
-          highlight?.radius ?? 8, highlight?.depth ?? 0, animation);
+          highlight?.radius ?? 8, highlight?.depth ?? 0, animation, this.replaySelected(image, row, index, box, rowY, focused));
       } else {
         this.drawRow(image, index, box.x, rowY, box.width, height, focused, box.y, box.y + box.height);
       }
@@ -336,6 +351,29 @@ export class Menu<T> {
   }
 
   /**
+   * The selected row's draws for the glasses to replay over its unselected look, which this
+   * leaves in the image: a menu's pixels then stay the same wherever the highlight goes, and
+   * no row image is uploaded. Undefined (nothing drawn) unless both looks are all glyphs and
+   * icons inside the row, which must be wholly visible, on black, and at the menu's own depth.
+   */
+  private replaySelected(image: GrayImage, row: GrayImage, index: number, box: MenuBox, rowY: number,
+      focused: boolean): RowReplay | undefined {
+    const { width, height } = row;
+    const { highlight } = this.options;
+    // At another depth than the menu's, the black box would not land on the unselected row.
+    if (highlight && highlight.depth) return undefined;
+    if (rowY < box.y || rowY + height > box.y + box.height || !row.holdsOnlyDrawsWithin(HIGHLIGHT_BORDER) ||
+        hasInk(image, box.x, rowY, width, height)) return undefined;
+    const replay = row.replay();
+    if (!replay) return undefined;
+    const unselected = new GrayImage(width, height, 0);
+    this.options.draw({ image: unselected, item: this.itemList[index]!, index, x: 0, y: 0, width, height, selected: false, focused });
+    if (!unselected.holdsOnlyDrawsWithin(0)) return undefined;
+    unselected.copyDrawsInto(image, box.x, rowY);
+    return replay;
+  }
+
+  /**
    * Render every row visible at any point of the motion into one strip, or
    * return null to snap. Its first and last frames must match the static
    * paints on either side, which clip rows at the viewport's edges the same
@@ -365,18 +403,14 @@ export class Menu<T> {
     let left = baked.width, right = -1;
     for (let y = 0; y < baked.height; y++) {
       const row = y * baked.width;
-      for (let x = 0; x < left; x++) if (baked.pixels[row + x]! >= 8) { left = x; break; }
-      for (let x = baked.width - 1; x > right; x--) if (baked.pixels[row + x]! >= 8) { right = x; break; }
+      for (let x = 0; x < left; x++) if (baked.pixels[row + x]! >= MIN_VISIBLE_GRAY) { left = x; break; }
+      for (let x = baked.width - 1; x > right; x--) if (baked.pixels[row + x]! >= MIN_VISIBLE_GRAY) { right = x; break; }
     }
     if (right < left) return null;
     const width = right - left + 1;
     if (5 + Math.ceil(width / 2) * baked.height > MAX_SCROLL_STRIP_BYTES) return null;
     // Whatever the host drew under the copied columns would be covered.
-    for (let y = box.y; y < box.y + box.height; y++) {
-      for (let x = box.x + left; x <= box.x + right; x++) {
-        if (x >= 0 && y >= 0 && x < image.width && y < image.height && image.pixels[y * image.width + x]! >= 8) return null;
-      }
-    }
+    if (hasInk(image, box.x + left, box.y, width, box.height)) return null;
     const cropped = new GrayImage(width, baked.height, 0);
     cropped.bitBlt(baked, -left, 0);
     return { image: cropped, x: left, top };

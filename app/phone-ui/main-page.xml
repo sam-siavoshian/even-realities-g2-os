@@ -4,7 +4,7 @@
              the warning-triangle indicator right-aligned beside the overflow
              menu. -->
         <GridLayout columns="auto,*,auto,auto" width="100%" verticalAlignment="center">
-            <Label col="0" text="Faceclaw" class="action-bar-title" />
+            <Label col="0" text="{{ appName }}" class="action-bar-title" />
             <Label col="2" text="{{ connectionStatusLabel }}" tap="{{ onConnectionStatusTap }}" class="action-bar-status" />
             <Label col="3" text="&#x26A0;&#xFE0F;" tap="{{ onWarningIconTap }}" visibility="{{ warningIconVisibility }}" class="action-bar-warning" />
         </GridLayout>
@@ -91,7 +91,7 @@
                     <Button text="Install custom firmware" tap="{{ onInstallFirmwareTap }}" class="-primary" />
                 </StackLayout>
                 <StackLayout visibility="{{ batteryOptimizationWarningVisibility }}" class="warnings-modal-item">
-                    <Label text="Android will slow Faceclaw to a crawl when the phone screen is off unless it is exempt from battery optimization." textWrap="true" />
+                    <Label text="{{ batteryOptimizationWarningMessage }}" textWrap="true" />
                     <Button text="Allow unrestricted background usage" tap="{{ onAllowBackgroundUsageTap }}" class="-primary" />
                 </StackLayout>
                 <StackLayout visibility="{{ fontsMissingWarningVisibility }}" class="warnings-modal-item">

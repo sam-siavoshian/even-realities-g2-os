@@ -3,13 +3,14 @@ import { singlePlane, type Plane } from "../graphics/plane";
 import { GESTURE_LONG_PRESS, GESTURE_SHORT_THEN_LONG_PRESS, gestureHints, type InputEvent } from "./gestures";
 import { type Layer, type LayerActions, LayerStack, noopLayerActions } from "./layers";
 import { CONTEXT_MENU_DIM, MenuLayer, type MenuItem, type MenuLayout } from "./menu";
+import type { LongPressVoice } from "./shell/shell";
 import type { WorkerAppReply } from "./shell/worker-window";
 import type { Viewport, ViewportSize } from "./viewport";
 
 /**
  * The window context menu, opened by tap-then-hold: an app's own menu,
  * holding its app-specific actions. The shell's system menu (long-press)
- * carries the entries every window shares — Focus app switcher, Voice input,
+ * carries the entries every window shares — Switch app, Voice input,
  * Close window — so an app with nothing of its own to offer has no menu of
  * its own: tap-then-hold then opens the system menu in its place, so both
  * gestures land on the same menu. The system menu is also the safety net:
@@ -29,8 +30,9 @@ export const WINDOW_MENU_LAYOUT: MenuLayout = {
 };
 
 export class WindowMenuLayer extends MenuLayer {
-  constructor(title: string | null, items: MenuItem[], holdToTalk = false) {
-    super(title, items, holdToTalk
+  /** `footer` stands in for the hint at the system menu. */
+  constructor(title: string | null, items: MenuItem[], holdToTalk = false, footer?: MenuLayout["footer"]) {
+    super(title, items, footer !== undefined ? { ...WINDOW_MENU_LAYOUT, footer } : holdToTalk
       ? { ...WINDOW_MENU_LAYOUT, footer: gestureHints([[GESTURE_SHORT_THEN_LONG_PRESS, "system menu"]]) }
       : WINDOW_MENU_LAYOUT);
   }
@@ -64,6 +66,10 @@ export type WindowMenuOptions = {
    * still reaches the system menu. Default: never.
    */
   claimsLongPress?: () => boolean;
+  /** Hold-to-talk in the window itself (see ShellWindow.longPressVoice); over the open menu a hold opens the system menu. */
+  longPressVoice?: () => LongPressVoice | null;
+  /** Whether the window itself takes all four directions right now (see ShellWindow.takesDirections); its open menu doesn't. */
+  takesDirections?: () => boolean;
   /** Paint the window content the menu draws over (a fresh, mutable image). */
   paintBase: () => GrayImage;
   /** The window's viewport; a bare size will do, as the menu itself floats clear of the edges. */
@@ -88,7 +94,7 @@ export type WindowMenuOptions = {
  */
 export class WindowMenu {
   private stack: LayerStack | null = null;
-  private reported: { hasAppMenu: boolean; claimsLongPress: boolean } | null = null;
+  private reported: { hasAppMenu: boolean; claimsLongPress: boolean; longPressVoice: LongPressVoice | null; takesDirections?: boolean } | null = null;
   /** A text-setting row opened the phone editor and nothing has closed it yet. */
   private textEditOpen = false;
 
@@ -174,13 +180,18 @@ export class WindowMenu {
   private syncGestures(): void {
     const hasAppMenu = this.isAvailable();
     const claimsLongPress = this.options.claimsLongPress?.() ?? false;
-    if (this.reported?.hasAppMenu === hasAppMenu && this.reported.claimsLongPress === claimsLongPress) return;
-    this.reported = { hasAppMenu, claimsLongPress };
+    const longPressVoice = this.stack ? null : this.options.longPressVoice?.() ?? null;
+    const takesDirections = this.options.takesDirections && !this.stack && this.options.takesDirections();
+    if (this.reported?.hasAppMenu === hasAppMenu && this.reported.claimsLongPress === claimsLongPress
+      && this.reported.longPressVoice === longPressVoice && this.reported.takesDirections === takesDirections) return;
+    this.reported = { hasAppMenu, claimsLongPress, longPressVoice, takesDirections };
     this.options.post({
       type: "set-window-gestures",
       windowId: this.options.windowId,
       hasAppMenu,
       claimsLongPress,
+      longPressVoice,
+      takesDirections,
     });
   }
 

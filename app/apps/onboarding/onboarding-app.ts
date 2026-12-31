@@ -4,7 +4,6 @@ import type { Layer, LayerActions, LayerContext } from "../../ui/layers";
 import { createInProcessWindow, type InProcessAppOptions, type InProcessWindow } from "../../ui/shell/in-process-window";
 import { shell } from "../../ui/shell/shell";
 import { findSoundEffect, playSoundEffect } from "../../ui/sound-effects";
-import { DataCollectionPage } from "./data-collection-page";
 import { DepthPage } from "./depth-page";
 import { DisplayModePage } from "./display-mode-page";
 import { LayoutPage } from "./layout-page";
@@ -25,7 +24,7 @@ export const ONBOARDING_SURFACE_ID = "window:onboarding";
  */
 export function createOnboardingAppWindow(options: InProcessAppOptions): InProcessWindow {
   const pages: OnboardingPage[] = [
-    new WelcomePage(), new TextSizePage(), new DataCollectionPage(), new LayoutPage(), new DepthPage(), new DisplayModePage(),
+    new WelcomePage(), new TextSizePage(), new LayoutPage(), new DepthPage(), new DisplayModePage(),
   ];
   const app = createInProcessWindow({
     appId: ONBOARDING_APP_ID,
@@ -69,8 +68,7 @@ function playWelcomeSound(actions: LayerActions): void {
 /**
  * Hosts the current page, immersive or not as it asks. Double-click steps
  * back a page, or leaves the app from the first one (the standard yield to
- * the app switcher); every other gesture goes to the page. Pages that don't
- * apply (Depth beside a side-strip app switcher) are skipped either way.
+ * the app switcher); every other gesture goes to the page.
  */
 export class OnboardingLayer implements Layer {
   private index = 0;
@@ -92,26 +90,16 @@ export class OnboardingLayer implements Layer {
 
   async handleInput(event: InputEvent): Promise<void> {
     if (event.type === "double-click") {
-      const previous = this.applicableIndex(this.index - 1, -1);
-      if (previous === null) shell.yieldFocusToSidebar();
-      else this.show(previous);
+      if (this.index === 0) shell.yieldFocusToSidebar();
+      else this.show(this.index - 1);
       return;
     }
     await this.pages[this.index]!.handleInput(event, { next: () => this.next() });
   }
 
   private next(): void {
-    const next = this.applicableIndex(this.index + 1, 1);
-    if (next === null) this.finish();
-    else this.show(next);
-  }
-
-  /** The first page from `index` on in direction `step` that applies, if any. */
-  private applicableIndex(index: number, step: 1 | -1): number | null {
-    for (; index >= 0 && index < this.pages.length; index += step) {
-      if (this.pages[index]!.applies?.() ?? true) return index;
-    }
-    return null;
+    if (this.index === this.pages.length - 1) this.finish();
+    else this.show(this.index + 1);
   }
 
   private show(index: number): void {

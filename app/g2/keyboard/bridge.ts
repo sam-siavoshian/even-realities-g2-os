@@ -20,6 +20,7 @@ import {
   parseKeyboardAddress,
   type KeyboardAdvert,
 } from "./protocol";
+import { APP_NAME } from "../../version";
 
 export type SavedKeyboard = { address: string; addressType: number; name: string };
 
@@ -304,7 +305,7 @@ export class KeyboardBridge {
   // ---------- Internals ----------
 
   private beginUserOperation(): KeyboardClient {
-    if (!this.available) throw new KeyboardClientError("Connect to G2 glasses running Faceclaw firmware first");
+    if (!this.available) throw new KeyboardClientError(`Connect to G2 glasses running ${APP_NAME} firmware first`);
     if (this.busy) throw new KeyboardClientError("Another keyboard operation is in progress");
     // An automatic attempt may be mid-flight (a sleeping keyboard holds one
     // for up to 30 s): a fresh client fails it at once and takes over.

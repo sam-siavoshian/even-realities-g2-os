@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const ts = require('typescript');
 const images = require('../.test-build/app/graphics/image.js');
 const events = require('../.test-build/app/g2/events.js');
+const version = require('../.test-build/app/version.js');
 
 function load(file, modules, globals = {}) {
   const context = { exports: {}, require: id => {
@@ -27,19 +28,23 @@ function fixture() {
   const relay = { available: true, starts: 0, client: null, message: undefined };
   const observers = new Map(), phoneState = { protectedDataAvailable: true };
   let settingsChanged, remoteHost, controller, bridge = null;
-  let now = 1000, nextTask = 0, screenOn = true, shellOptions;
+  let now = 1000, nextTask = 0, screenOn = true, lastInputAt = now, shellOptions;
   const agentBridge = [];
   const battery = {};
+  const logFile = { text: '', writes: 0, appends: 0, failing: false,
+    writeTextSync(text) { this.writes++; this.text = text; },
+    appendTextSync(text, onError) { this.appends++; if (this.failing) onError(new Error('disk full')); else this.text += text; } };
   const tasks = new Map(), sent = [], previews = [], received = [], errors = [];
   // The keyboard bridge's service, as the controller sees it: what it was told, and the host it was given.
   const keyboard = { host: null, calls: [], setHost(host) { this.host = host; }, linkReady() { this.calls.push('ready'); },
     linkLost(release) { this.calls.push(release ? 'lost+release' : 'lost'); }, retryNow() { this.calls.push('retry'); }, handleUnhandledKey() {} };
-  const boardStats = { starts: 0, stops: 0, paints: 0 };
+  const boardStats = { starts: 0, stops: 0, paints: 0, standby: null, requestRender: null };
   const registered = [], inProcessApps = [];
-  const settings = { lock: true, enabled: true, tap: true, hold: true, tilt: true, duration: 3000, depth: 0 };
+  const settings = { silent: false, lock: true, enabled: true, tap: true, hold: true, tilt: true, duration: 3000, depth: 0, screenTimeoutMs: null };
   const clock = { Date: class extends Date { static now() { return now; } },
     setTimeout: (fn, ms) => { tasks.set(++nextTask, { fn, at: now + ms }); return nextTask; },
-    clearTimeout: id => tasks.delete(id), setInterval: () => ++nextTask, clearInterval() {} };
+    clearTimeout: id => tasks.delete(id), setInterval: (fn, ms) => { tasks.set(++nextTask, { fn, at: now + ms, every: ms }); return nextTask; },
+    clearInterval: id => tasks.delete(id) };
   const { GlanceHost } = load('app/g2/glance-host.ts', {
     '../graphics/image': images, '../graphics/plane': planes,
     '../graphics/glyph-wire': { prepareFrameDraws: () => null }, '../native/frame-timings': timings,
@@ -53,17 +58,30 @@ function fixture() {
     requestRender() { void controller?.displayReady.then(() => controller.display?.submitSurfaceFrame('launcher', launcherPixels, fullRect, 'launcher')); }, setScreenOn() {} };
   const shell = {
     configure: options => { shellOptions = options; }, registerWindow: window => registered.push(window), focusWindow() {},
-    wake: () => { screenOn = true; shellOptions.onScreenStateChanged(true); },
+    wake: () => { if (shell.silent) return; screenOn = true; lastInputAt = now; shellOptions.onScreenStateChanged(true); },
     sleep: () => { screenOn = false; shellOptions.onScreenStateChanged(false); },
+    // The real shell's idle rule, without the dialogs that hold it off.
+    applyScreenTimeout: () => {
+      const timeoutMs = shellOptions.getScreenTimeoutMs();
+      if (timeoutMs === null || !screenOn || now - lastInputAt < timeoutMs) return false;
+      shell.sleep();
+      return true;
+    },
+    // The real shell's silent mode, without its notice.
+    silent: false, isSilentMode() { return this.silent; }, takeSilentInput() { return this.silent; },
+    setSilentMode(silent) { this.silent = silent; if (silent) this.sleep(); else this.wake(); },
     isScreenOn: () => screenOn, getWindows: () => [window], foregroundWindow: () => window,
     // Only the launcher is open, which counts as no app.
     getForegroundApp: () => null, getBatteryLevels: () => battery,
     setBatteryLevels: levels => Object.assign(battery, levels), underlayDim: () => 1, getFocus: () => 'app', hasOverlay: () => false,
     describeInputTarget: () => 'test app',
-    paintScene: () => new Uint8Array([0, 0]), paintSurface: () => [{ image: new images.GrayImage(640, 480, 0), x: 0, y: 0 }],
+    inputChangesShell: false, scenes: 0, settles: 0, settlePaint() { this.settles++; },
+    paintScene() { this.scenes++; return new Uint8Array([0, 0]); }, paintSurface: () => [{ image: new images.GrayImage(640, 480, 0), x: 0, y: 0 }],
     receiveInput: async input => {
       received.push(input);
+      lastInputAt = now;
       if (input.type === 'display-wake' || !screenOn && input.type === 'double-click') shell.wake();
+      return { shell: shell.inputChangesShell, window: false };
     },
   };
   // Both display targets share a minimal compositor (z-ordered opaque and
@@ -83,9 +101,13 @@ function fixture() {
     async setSurfaceDepth(id, depth) { this.depths.push([id, depth]); }
     async setUnderlayDim() { this.changed(); }
     async setScreenBlanked(blanked) { this.blanked = blanked; this.changed(); }
-    async submitSurfaceFrame(id, pixels, rect) {
+    preloads = 0;
+    async preloadSurface(id) { assert.equal(id, 'glance'); assert.equal(this.surfaces.get(id).visible, false); this.preloads++; }
+    isSurfaceCurrent(id, fingerprint) { return this.surfaces.get(id)?.fingerprint === fingerprint; }
+    async submitSurfaceFrame(id, pixels, rect, fingerprint) {
       const surface = this.surfaces.get(id);
       if (!surface) throw new Error(`Unknown surface: ${id}`);
+      surface.fingerprint = fingerprint; this.frames = (this.frames ?? 0) + 1;
       for (let y = 0; y < rect.height; y++) {
         surface.pixels.set(pixels.subarray(y * rect.width, (y + 1) * rect.width), (rect.y + y) * surface.width + rect.x);
       }
@@ -116,15 +138,17 @@ function fixture() {
     constructor(addresses) { super(); bridge = this; this.addresses = addresses; }
     on(kind, fn) { this.listeners[kind] = fn; return () => { if (this.listeners[kind] === fn) delete this.listeners[kind]; }; }
     onStateChange(fn) { return this.on('state', fn); } onRingEvent(fn) { return this.on('ring', fn); }
-    onWearState(fn) { return this.on('wear', fn); } onBatteryState(fn) { return this.on('battery', fn); } onCaseState(fn) { return this.on('case', fn); } onFirmwareInfo(fn) { return this.on('firmware', fn); }
-    onFrameMetrics() { return noop(); } onPreviewAnimationFrame() { return noop(); } addCompassListener() { return noop(); } onAncsRelayFrame() { return noop(); }
+    onWearState(fn) { return this.on('wear', fn); } onSilentMode(fn) { return this.on('silent', fn); } onBatteryState(fn) { return this.on('battery', fn); } onCaseState(fn) { return this.on('case', fn); } onFirmwareInfo(fn) { return this.on('firmware', fn); }
+    onFrameMetrics(fn) { return this.on('metrics', fn); } onPreviewAnimationFrame() { return noop(); } addCompassListener() { return noop(); } onAncsRelayFrame() { return noop(); }
     onAncsAuthorization() { return noop(); } setRequiresAncs() {} ancsRelayAvailable() { return relay.available; } rightWriteLimit() { return 20; } onPhoneLockSignal() {}
-    async writeRawToRight() {} async configureBrightness() {} async setBrightness() {} async enableWearDetectionAndRequestState() {} async playBuzzerSequence() {} async close() {}
+    async writeRawToRight() {} async configureBrightness() {} async setBrightness() {} async enableWearDetectionAndRequestState() {} silentAsked = 0; async setSilentMode() { this.silentAsked++; } async playBuzzerSequence() {} async close() {}
     emitState(phase, status = phase) { if (phase === 'connected' || phase === 'disconnected') this.phase = phase; this.listeners.state?.({ phase, status }); }
     emitRing(input) { this.listeners.ring?.(input); }
     emitWear(wearing) { this.listeners.wear?.(wearing); }
     emitBattery(state) { this.listeners.battery?.(state); }
     emitCase(state) { this.listeners.case?.(state); }
+    wakeLease = [];
+    async setFaceclawWakeLeaseEnabled(enabled) { this.wakeLease.push([enabled, this.phase]); return false; }
     async start() { this.emitState('connected', 'Connected.'); }
     async disconnect() { this.emitState('disconnected', 'Disconnected.'); }
     waitForFrameFinished() { return Promise.resolve('sent'); }
@@ -133,13 +157,18 @@ function fixture() {
   const provider = {
     isEnabled: () => settings.enabled, showOnTap: () => settings.tap,
     showOnLongPress: () => settings.hold, showOnHeadTilt: () => settings.tilt,
-    tapTimeoutMs: () => settings.duration, depth: () => settings.depth,
-    createBoard: () => ({ start: () => boardStats.starts++, stop: () => boardStats.stops++,
+    tapTimeoutMs: () => settings.duration, tiltTimeoutMs: () => 60_000, depth: () => settings.depth,
+    createBoard: requestRender => ({ stop: () => boardStats.stops++,
+      start: (standby = false) => { boardStats.starts++; boardStats.standby = standby; boardStats.requestRender = requestRender; },
+      setStandby: standby => { boardStats.standby = standby; },
       paint: () => { boardStats.paints++; return new images.GrayImage(100, 80, 200); } }),
   };
   const inputMonitor = load("app/ui/input-monitor.ts", {});
   const modules = {
     "../ui/input-monitor": inputMonitor,
+    '../version': version,
+    '../apps/launcher/removed-apps': { isAppRemoved: () => false },
+    '../ui/notification-groups': { isQuietNotification: () => false },
     '../remote/service': { startRemoteInput(host) { remoteHost = host; } },
     '../assistant/system-tools': { registerSystemTools() {} },
     '../assistant/window-tools': { registerWindowTools() {} },
@@ -147,13 +176,13 @@ function fixture() {
     '../assistant/roam-tools': { registerRoamTools() {} },
     '../assistant/bridge-sync': { syncAssistantBridge: () => agentBridge.push('sync'), stopAssistantBridge: () => agentBridge.push('stop') },
     "../native/ios-navigation-sensors": {},
-    '../native/notification-icons.ios': { bindIosNotifications() {}, iosNotificationsChanged() {}, onIosNotificationPopup: () => () => {}, readActiveNotifications: () => [] },
+    '../native/notification-icons.ios': { bindIosNotifications() {}, iosNotificationsChanged() {}, onAndroidNotificationsChanged: () => () => {}, onIosNotificationPopup: () => () => {}, readActiveNotifications: () => [] },
     '../native/notification-sources': { shouldShowNotificationOnGlasses: () => true },
     "../native/compass.ios": { bindCompassSession() {}, receiveCompassEvent() {} },
     '../native/bandwidth-benchmark.ios': { bindBandwidthBenchmarkSession() {} },
-    '@nativescript/core': { File: { fromPath: () => ({ writeTextSync() {} }) },
+    '@nativescript/core': { File: { fromPath: () => logFile },
       knownFolders: { documents: () => ({ path: '/tmp' }) }, path },
-    '../native/ios-voice-input': { iosVoiceInput: { handleSessionEnded() {}, stopPhoneCapture() {}, setRawSession() {}, recordTo() {}, onSpeechEnd: () => () => {} } },
+    '../native/ios-voice-input': { iosVoiceInput: { handleSessionEnded() {}, stopPhoneCapture() {}, setRawSession() {}, recordTo() {}, onSpeechEnd: () => () => {}, onTranscript: () => () => {}, warmUp() {} } },
     '../native/cloud-stt-provider': { transcriptionKey: voice => voice.provider },
     '../ui/shell/voice-activity': { voiceActivity: { setActive() {}, isActive: () => false, subscribe: () => () => {} } },
     '../native/faceclaw-communicator.ios': { FaceclawCommunicatorBridge, resolveIosPeripherals: async addresses => addresses },
@@ -161,19 +190,23 @@ function fixture() {
     '../g1/firmware/g1v0-image': { G1V0_IMAGE: { version: '0.5.65' } },
     './ancs-client': { ANCS_FIRMWARE_VERSION: 16, AncsClient: class { state = 'disconnected'; constructor() { relay.client = this; }
       start() { this.state = 'starting'; relay.starts++; } stop(message) { this.state = 'disconnected'; relay.message = message; }
-      stopCommand() { return new Uint8Array(); } receive() { return false; } } },
+      stopCommand() { return new Uint8Array(); } resume() {} receive() { return false; } } },
     '../native/nightscout-bridge': { nightscoutBridge: { async start() {}, async stop() {} } },
     '../native/weather': { weatherBridge: { setSessionActive() {} } },
     './glance-host': { GlanceHost }, './events': events,
+    './silent-mode': load('app/g2/silent-mode.ts', { '../ui/shell/shell': { shell },
+      '../ui/dashboard-settings': { onAnySettingChanged() {}, silentModeSetting: { get: () => settings.silent, set: value => { settings.silent = value; } } } }, clock),
     // Whole-panel mirror: the pixel assertions below index the full 640x480 preview.
     './phone-preview-crop': { phonePreviewCrop: () => null, mirrorToPanelFraction: (_crop, nx, ny) => ({ nx, ny }) },
-    './lock-screen': { LOCK_SCREEN_SURFACE_ID: 'lock-screen', createLockScreenImage: () => new images.GrayImage(640, 480, 123) },
+    './lock-screen': { LOCK_SCREEN_SURFACE_ID: 'lock-screen', LOCK_SCREEN_TIMEOUT_MS: 15_000, createLockScreenImage: () => new images.GrayImage(640, 480, 123) },
     './glasses-presence': load('app/g2/glasses-presence.ts', {}),
     './glasses-display-state': require('../.test-build/app/g2/glasses-display-state.js'),
     './device-addresses': { loadDeviceAddresses: () => ({ right: 'AA', left: 'BB', ring: '' }) }, './ios-peripheral-identity': { deviceAddressError: () => null },
-    './wear-remote': { WearRemote: class { schedulePublish() {} } },
-    './firmware-compat': load('app/g2/firmware-compat.ts', {}), './reconnect-policy': load('app/g2/reconnect-policy.ts', {}),
+    './ring-connection': { directRingRole: () => 'glasses', handRingBackToGlassesIfNeeded: () => false, noteRingSessionMode() {} },
+    './wear-remote': { WearRemote: class { schedulePublish() {} noteInput() {} noteTouch() {} } },
+    './firmware-compat': load('app/g2/firmware-compat.ts', { '../version': version }), './reconnect-policy': load('app/g2/reconnect-policy.ts', {}),
     './keyboard/service': { keyboardService: keyboard },
+    './ring-connection': { directRingRole: () => 'phone', noteRingSessionMode() {}, handRingBackToGlassesIfNeeded: () => false },
     '../apps/launcher': { launcherEntries: () => [] },
     '../apps/evenhub/installed-apps': {}, '../apps/evenhub/manager': { onPhoneShownChanged: () => () => {}, phoneUiButton: () => null },
     '../apps/evenhub/updates': {}, '../apps/evenhub': {},
@@ -187,12 +220,12 @@ function fixture() {
     '../apps/all-apps': { ALL_APPS: [{ appId: 'glanceboard', glanceboard: provider }] },
     '../apps/onboarding/onboarding-progress': { claimGlassesOnboardingAutoLaunch: () => false },
     '../ui/shell/worker-window': {}, '../ui/shell/in-process-window': {},
-    '../ui/dashboard-settings': { glassesTypeSetting: { get: () => glassesType }, glassesModelName: () => glassesType.toUpperCase(), brightnessSetting: { get: () => 'auto' }, brightnessSettingToLevel: () => null, getBrightnessPreferences: () => ({ auto: true, level: 50, minimum: 2, maximum: 100, curve: '0:0,1000:100', fadeMs: 280 }), lockScreenEnabledSetting: { get: () => settings.lock }, ringConnectionModeSetting: { get: () => 'glasses' }, onAnySettingChanged: fn => { settingsChanged = fn; return () => {}; }, previewColorSetting: { get: () => 'white' }, saveRecordingSetting: { get: () => false } },
+    '../ui/dashboard-settings': new Proxy({ glassesTypeSetting: { get: () => glassesType }, glassesModelName: () => glassesType.toUpperCase(), brightnessSetting: { get: () => 'auto' }, brightnessSettingToLevel: () => null, getBrightnessPreferences: () => ({ auto: true, level: 50, minimum: 2, maximum: 100, curve: '0:0,1000:100', fadeMs: 280 }), lockScreenEnabledSetting: { get: () => settings.lock }, screenTimeoutSetting: { get: () => settings.screenTimeoutMs }, screenTimeoutSettingToMs: ms => ms, effectiveRingConnectionMode: () => 'glasses', ringConnectionModeSetting: { get: () => 'glasses' }, onAnySettingChanged: fn => { settingsChanged = fn; return () => {}; }, previewColorSetting: { get: () => 'white' }, saveRecordingSetting: { get: () => false }, voiceProviderSetting: { get: () => 'moonshine' } }, { get: (known, name) => known[name] ?? { get: () => '' } }),
     '../native/phone-battery': { readPhoneBatteryState: () => ({ battery: 80, charging: false }) },
     '../apps/ios-availability': { iosAppUnavailableReason: () => null },
     '../graphics/glyph-wire': { prepareFrameDraws: () => null },
     '../graphics/plane': planes, '../graphics/image': images,
-    '../ui/gestures': { makeInputEvent: event => event }, '../ui/layers': { noopLayerActions: {} },
+    '../ui/gestures': { ...load('app/ui/gestures.ts', {}), makeInputEvent: event => event }, '../ui/layers': { noopLayerActions: {} },
     '../apps/files/text-viewer': {},
     '../ui/shell/shell': { shell, rawInputEventToInputEvent: event => ({
       ringInput: event.ringInput, timestampMs: now,
@@ -219,7 +252,12 @@ function fixture() {
   async function drain() { await controller.inputQueue; await controller.glance.queue; }
   async function advance(ms) {
     now += ms;
-    for (const [id, task] of [...tasks]) if (task.at <= now && tasks.delete(id)) task.fn();
+    for (const [id, task] of [...tasks]) {
+      if (task.at > now || !tasks.has(id)) continue;
+      if (task.every) task.at = now + task.every;
+      else tasks.delete(id);
+      task.fn();
+    }
     await drain();
   }
   async function render() { await drain(); await advance(33); await drain(); assert.deepEqual(errors, []); }
@@ -232,9 +270,10 @@ function fixture() {
   }
   async function phone(type, origin = 'ring') { controller.gesture(type, origin); await render(); }
   async function connect() { await controller.connect(); await render(); }
-  return { relay, controller, shell, battery, remoteHost, keyboard, keyboardChanged: session => shellOptions.onKeyboardInputChanged(session), settings, phoneState, observers,
+  return { relay, controller, shell, battery, logFile, errors, remoteHost, keyboard, keyboardChanged: session => shellOptions.onKeyboardInputChanged(session), settings, phoneState, observers,
     get shellOptions() { return shellOptions; }, registered, inProcessApps, agentBridge,
-    get bridge() { return bridge; }, connect, wear: wearing => bridge.emitWear(wearing), settingsChanged: () => settingsChanged(), sent, previews, received, boardStats, hardware, phone, advance, render };
+    get bridge() { return bridge; }, connect, wear: wearing => bridge.emitWear(wearing), settingsChanged: () => settingsChanged(), sent, previews, received, boardStats, hardware, phone, advance, render,
+    now: () => now, pendingTimers: () => [...tasks.values()].map(task => task.at - now) };
 }
 test('the session is told which glasses it drives, as a G2 session gets nowhere on a G1', async () => {
   for (const type of ['g1', 'g2']) {
@@ -243,6 +282,17 @@ test('the session is told which glasses it drives, as a G2 session gets nowhere 
     await f.connect();
     assert.equal(f.bridge.addresses.glassesType, type);
     assert.ok('right' in f.bridge.addresses && 'left' in f.bridge.addresses, 'the arms still come with it');
+  }
+  glassesType = 'g2';
+});
+
+test('a G2 session asks for the wake lease before it starts, so Even AI and the dashboard stay away; a G1 has none', async () => {
+  for (const [type, expected] of [['g2', [[true, 'disconnected']]], ['g1', []]]) {
+    glassesType = type;
+    const f = fixture();
+    await f.connect();
+    assert.deepEqual(f.bridge.wakeLease, expected);
+    assert.equal(f.controller.state.phase, 'connected', 'the reply of a session that has not started is no failure');
   }
   glassesType = 'g2';
 });
@@ -273,6 +323,165 @@ const assertBoard = pixels => {
   assert.equal(pixels[0], 0, 'opaque Glanceboard hides the retained app and shell');
 };
 
+test('an untouched display turns off after the Screen timeout setting, and any input restarts the wait', async () => {
+  const f = fixture(); await f.connect();
+  f.settings.screenTimeoutMs = 30_000;
+  await f.advance(29_000); assert.equal(f.shell.isScreenOn(), true);
+  await f.hardware(1);
+  await f.advance(29_000); assert.equal(f.shell.isScreenOn(), true, 'the swipe counted as activity');
+  await f.advance(2_000); await f.render();
+  assert.equal(f.shell.isScreenOn(), false);
+  assert.equal(f.bridge.blanked, true, 'the lenses go dark, not only the shell state');
+  await f.hardware(3); assert.equal(f.shell.isScreenOn(), true, 'a double tap still wakes it');
+  f.settings.screenTimeoutMs = null;
+  await f.advance(600_000); assert.equal(f.shell.isScreenOn(), true, '"Never" keeps it on');
+});
+
+test('silent mode reaches the pad and the watch remote, outlives the link and ends with the same hold', async () => {
+  const f = fixture(); await f.connect();
+  f.bridge.listeners.silent(true); await f.render();
+  assert.equal(f.previews.at(-1).pad.label, 'Silent mode');
+  assert.equal(f.bridge.silentAsked, 1, 'the glasses are told to leave their own');
+  f.bridge.listeners.silent(false); await f.advance(2_000); await f.render();
+  assert.equal(f.previews.at(-1).pad.label, 'Silent mode');
+  assert.equal(f.bridge.blanked, true);
+  f.bridge.emitState('retrying'); f.bridge.emitState('connected'); await f.render();
+  assert.equal(f.previews.at(-1).pad.label, 'Silent mode');
+  f.wear(false); f.wear(true); await f.render();
+  assert.equal(f.shell.isScreenOn(), false, 'putting them on');
+  f.bridge.listeners.silent(false); f.bridge.listeners.silent(true); await f.render();
+  assert.equal(f.shell.isScreenOn(), true);
+  assert.equal(f.previews.at(-1).pad.label, 'Launcher');
+});
+
+test('the lock notice turns itself off, even with the Screen timeout set to Never', async () => {
+  const f = fixture(); await f.connect();
+  f.wear(false); f.observers.get('lock')(); await f.render();
+  f.wear(true); await f.render();
+  assert.equal(f.shell.isScreenOn(), true);
+  await f.advance(16_000);
+  assert.equal(f.shell.isScreenOn(), false);
+});
+
+test('while the screen is off the board is kept ready, painted and uploaded, and a head tilt only reveals it', async () => {
+  const f = fixture(); await f.connect();
+  assert.equal(f.boardStats.starts, 0, 'nothing is kept while the regular UI shows');
+  f.shell.sleep(); await f.render();
+  assert.deepEqual([f.boardStats.starts, f.boardStats.standby, f.bridge.preloads], [1, true, 1]);
+  assertBlank(f.sent.at(-1));
+
+  await f.hardware(12); assertBoard(f.sent.at(-1));
+  assert.deepEqual([f.boardStats.starts, f.boardStats.standby], [1, false], 'the same board shows, with nothing to start');
+  await f.hardware(15); assertBlank(f.sent.at(-1));
+  assert.deepEqual([f.boardStats.stops, f.boardStats.standby], [0, true], 'it goes back to being ready');
+
+  // Whatever changes in the dark is gathered: one repaint soon, then one per ten seconds.
+  const paints = f.boardStats.paints;
+  for (let i = 0; i < 60; i++) { f.boardStats.requestRender(); await f.advance(500); }
+  assert.ok(f.boardStats.paints - paints >= 3 && f.boardStats.paints - paints <= 5, `${f.boardStats.paints - paints} repaints in 30 s`);
+  assertBlank(f.sent.at(-1));
+
+  await f.hardware(3); assert.equal(f.shell.isScreenOn(), true);
+  assert.equal(f.boardStats.stops, 1, 'the regular UI woke, so the board stops');
+  const after = f.boardStats.paints;
+  await f.advance(60_000); assert.equal(f.boardStats.paints, after);
+});
+
+test('a board is not kept ready while the glasses are locked or the Glanceboard is off', async () => {
+  const f = fixture(); await f.connect(); f.shell.sleep(); await f.render();
+  f.wear(false); f.observers.get('lock')(); await f.render();
+  assert.equal(f.boardStats.starts, f.boardStats.stops, 'locked');
+  f.observers.get('unlock')(); await f.render();
+  if (f.shell.isScreenOn()) { f.shell.sleep(); await f.render(); }
+  assert.equal(f.boardStats.starts, f.boardStats.stops + 1, 'ready again once unlocked');
+  f.settings.enabled = false; f.settingsChanged(); await f.render();
+  assert.equal(f.boardStats.starts, f.boardStats.stops, 'turned off');
+});
+
+test('waking before the board got ready leaves none running', async () => {
+  const f = fixture(); await f.connect();
+  f.shell.sleep(); f.shell.wake(); await f.render();
+  assert.equal(f.boardStats.starts, f.boardStats.stops);
+});
+
+test('a lit display left alone repaints only as the clock turns, on the minute', async () => {
+  const f = fixture(); await f.connect();
+  await f.advance(120_000 - f.now() % 60_000); await f.render(); // Just past a minute.
+  const before = f.shell.scenes;
+  for (let second = 0; second < 58; second++) await f.advance(1000);
+  assert.equal(f.shell.scenes, before);
+  await f.advance(2000); await f.render();
+  assert.equal(f.shell.scenes, before + 1);
+});
+
+test('with the display off nothing runs or repaints until it wakes', async () => {
+  const f = fixture(); await f.connect();
+  f.shell.sleep(); await f.render();
+  assert.equal(f.bridge.blanked, true);
+  await f.advance(60_000); // The log is written a moment later.
+  const scenes = f.shell.scenes;
+  assert.deepEqual(f.pendingTimers(), [], 'no clock and no screen timeout to wake the phone for');
+  f.shellOptions.requestShellRender();
+  f.bridge.emitBattery({ battery: 55, chargingStatus: 0 });
+  f.observers.get('level')();
+  await f.render();
+  assert.equal(f.shell.scenes, scenes);
+  f.bridge.emitState('retrying'); await f.render();
+  assert.equal(f.previews.at(-1).pad.label, 'Glasses disconnected', 'the phone still follows the session');
+  f.bridge.emitState('connected'); await f.render();
+  assert.equal(f.shell.scenes, scenes);
+  await f.hardware(3);
+  assert.equal(f.shell.scenes > scenes, true); assert.equal(f.bridge.blanked, false);
+  assert.ok(f.pendingTimers().includes(1000 - 33), 'the screen timeout runs again');
+});
+
+test('a session that starts with the display off still gets its empty scene', async () => {
+  const f = fixture(); await f.render();
+  f.shell.sleep(); await f.render();
+  const scenes = f.shell.scenes;
+  await f.connect();
+  assert.equal(f.shell.scenes, scenes + 1);
+});
+
+test('a battery poll that reads the same levels again repaints nothing', async () => {
+  const f = fixture(); await f.connect();
+  const reading = { battery: 70, chargingStatus: 0, ringBattery: 40, ringChargingStatus: 0 };
+  f.bridge.emitBattery(reading); await f.render();
+  const scenes = f.shell.scenes, previews = f.previews.length;
+  f.bridge.emitBattery({ ...reading }); await f.render();
+  assert.deepEqual([f.shell.scenes, f.previews.length], [scenes, previews]);
+  f.bridge.emitBattery({ ...reading, battery: 69 }); await f.render();
+  assert.equal(f.shell.scenes, scenes + 1);
+});
+
+test('the glasses confirming a frame does not redraw the phone preview', async () => {
+  const f = fixture(); await f.connect();
+  f.bridge.listeners.metrics(); await f.render(); // The first traffic paints the clock.
+  const previews = f.previews.length, frames = f.controller.state.frames;
+  f.bridge.listeners.metrics(); await f.render();
+  assert.equal(f.controller.state.frames, frames + 1);
+  assert.equal(f.previews.length, previews);
+});
+
+test('a window that repaints to the same picture submits nothing', async () => {
+  const f = fixture(); await f.connect();
+  f.shellOptions.openNotificationsWindow(); await f.render();
+  const [app] = f.inProcessApps, planes = value => [{ image: new images.GrayImage(640, 480, value), x: 0, y: 0 }];
+  await app.options.submitFrame(planes(90));
+  const frames = f.bridge.frames;
+  await app.options.submitFrame(planes(90));
+  assert.equal(f.bridge.frames, frames);
+  await app.options.submitFrame(planes(91));
+  assert.equal(f.bridge.frames, frames + 1);
+});
+
+test('the screen timeout stops with the runtime', async () => {
+  const f = fixture(); await f.render();
+  f.settings.screenTimeoutMs = 30_000;
+  f.controller.pause(); await f.advance(60_000);
+  assert.equal(f.shell.isScreenOn(), true);
+});
+
 test('phone preview gestures use Glanceboard; losing runtime cleans up holds and timers', async () => {
   const f = fixture(); f.shell.sleep();
   await f.phone('tap', 'mirror'); assertBoard(f.previews.at(-1).pixels);
@@ -281,8 +490,9 @@ test('phone preview gestures use Glanceboard; losing runtime cleans up holds and
   await f.phone('long-press-release', 'ring'); assertBlank(f.previews.at(-1).pixels);
   await f.phone('short-then-long-press', 'ring'); assert.equal(f.controller.glance.isVisible(), true);
   f.controller.pause(); await f.render(); assert.equal(f.controller.glance.isVisible(), false);
-  f.controller.resume(); await f.render(); assertBlank(f.previews.at(-1).pixels);
   assert.equal(f.boardStats.starts, f.boardStats.stops);
+  f.controller.resume(); await f.render(); assertBlank(f.previews.at(-1).pixels);
+  assert.deepEqual([f.boardStats.starts, f.boardStats.standby], [f.boardStats.stops + 1, true], 'still asleep, so a board is ready');
 });
 
 test('the watch pad names what the next gesture lands on, and reads "Display off" while the display sleeps', async () => {
@@ -445,4 +655,109 @@ test('a keyboard needs a G2: other glasses never bring the bridge up', async () 
     f.bridge.listeners.firmware({ leftVersion: 'g1v0 0.5.66', rightVersion: 'g1v0 0.5.66', extension: 'Faceclaw/40' });
     assert.ok(!f.keyboard.calls.includes('ready'), f.keyboard.calls.join());
   } finally { glassesType = 'g2'; }
+});
+
+/** One raw ring event, as the session reports it; nothing runs until the clock moves. */
+const RING_TICKS_APART = 200; // Far enough that the input filter doesn't take one for a repeat of the last.
+let ringTick = 0;
+const ringEvent = type => ({ kind: 'sys-event', containerName: '', eventType: type, eventSource: 2,
+  systemExitReasonCode: 0, frameId: 0, ringInput: { type: 1, tick: ringTick += RING_TICKS_APART, aux: 0, speed: 0 } });
+const CLICK = 0, SCROLL_UP = 1, SCROLL_DOWN = 2, RELEASE = 10;
+
+test('inputs that arrive together are all applied in order, then share one paint', async () => {
+  const f = fixture(); await f.connect();
+  const log = [];
+  const receive = f.shell.receiveInput;
+  const paint = { settle: () => log.push('settle'), paint: async () => { log.push('paint'); } };
+  f.shell.receiveInput = async input => {
+    log.push(input.type); f.shellOptions.deferInputPaint(paint);
+    return receive(input);
+  };
+  f.bridge.emitRing(ringEvent(SCROLL_DOWN)); f.bridge.emitRing(ringEvent(SCROLL_UP)); f.bridge.emitRing(ringEvent(CLICK));
+  await f.advance(0); await f.advance(0);
+  assert.deepEqual(log, ['scroll-down', 'settle', 'scroll-up', 'settle', 'click', 'paint']);
+  // Settled once per input, however many inputs that paint nothing follow.
+  log.length = 0;
+  f.shell.receiveInput = async input => {
+    log.push(input.type); if (input.type === 'scroll-down') f.shellOptions.deferInputPaint(paint);
+    return receive(input);
+  };
+  f.bridge.emitRing(ringEvent(SCROLL_DOWN)); f.bridge.emitRing(ringEvent(SCROLL_UP)); f.bridge.emitRing(ringEvent(SCROLL_UP));
+  await f.advance(0); await f.advance(0);
+  assert.deepEqual(log, ['scroll-down', 'settle', 'scroll-up', 'scroll-up', 'paint']);
+  assert.deepEqual(f.errors, []);
+});
+
+test('a paint that fails is reported and does not hold up the others or later inputs', async () => {
+  const f = fixture(); await f.connect();
+  const painted = [];
+  f.shellOptions.deferInputPaint({ settle() {}, paint: async () => { throw new Error('bad paint'); } });
+  f.shellOptions.deferInputPaint({ settle() {}, paint: async () => { painted.push('other'); } });
+  await f.advance(0);
+  assert.deepEqual(painted, ['other']);
+  assert.match(f.errors.join(), /bad paint/);
+  f.received.length = 0;
+  f.bridge.emitRing(ringEvent(CLICK)); await f.advance(0); await f.advance(0);
+  assert.equal(f.received.length, 1);
+});
+
+test('the shell repaints once for a burst, and not at all for scrolls and touch reports that leave it alone', async () => {
+  const f = fixture(); await f.connect();
+  const scenes = async (types, changesShell) => {
+    f.shell.inputChangesShell = changesShell; f.shell.scenes = 0;
+    for (const type of types) f.bridge.emitRing(ringEvent(type));
+    await f.advance(0); await f.advance(0); await f.render();
+    return f.shell.scenes;
+  };
+  await scenes([SCROLL_DOWN], false); // The first input since connecting also refreshes the clock.
+  assert.equal(await scenes([SCROLL_DOWN, RELEASE, SCROLL_DOWN], false), 0);
+  assert.equal(await scenes([SCROLL_DOWN], true), 1);
+  assert.equal(await scenes([SCROLL_DOWN, SCROLL_DOWN, SCROLL_DOWN], true), 1);
+  assert.equal(await scenes([CLICK, RELEASE], false), 1, 'a click may have changed what the shell shows');
+  assert.ok(f.shell.settles >= 2, 'overlays still advance for the inputs that were not shown');
+});
+
+test('an input\'s shell paint does not wait for the ACK of the frame before it; other renders still do', async () => {
+  const f = fixture(); await f.connect();
+  f.shell.inputChangesShell = true;
+  await f.hardware(SCROLL_DOWN); // The first input since connecting also refreshes the clock.
+  const waiting = [];
+  f.bridge.waitForFrameFinished = () => new Promise(resolve => waiting.push(resolve));
+  const requestRender = () => f.controller.requestShellRender();
+  const settle = async () => { await f.advance(0); await f.advance(0); };
+  f.shell.scenes = 0;
+  requestRender(); await settle();
+  assert.equal(f.shell.scenes, 1); assert.equal(waiting.length, 1);
+  requestRender(); await settle();
+  assert.equal(f.shell.scenes, 1, 'a render nobody asked for by hand waits its turn');
+  for (const expected of [2, 3]) {
+    f.bridge.emitRing(ringEvent(SCROLL_DOWN)); await settle();
+    assert.equal(f.shell.scenes, expected, 'each swipe is on its way at once');
+  }
+  waiting.shift()('sent'); await settle();
+  assert.equal(f.shell.scenes, 3, 'the swipes\' paints already showed what the queued render was for');
+  requestRender(); await settle();
+  assert.equal(f.shell.scenes, 4, 'renders go on after the wait');
+  assert.deepEqual(f.errors, []);
+});
+
+test('the Bluetooth log is appended to, and written whole only when it must be', async () => {
+  const f = fixture();
+  const LOG_FLUSH_MS = 500, LOG_LINES = 1000;
+  const write = async (from, to) => { for (let i = from; i < to; i++) f.controller.logBluetooth(`line ${i}`); await f.advance(LOG_FLUSH_MS); };
+  const lines = () => f.logFile.text.split('\n').filter(line => line.includes('line ')).map(line => Number(line.split('line ')[1]));
+  const range = (from, to) => Array.from({ length: to - from }, (_, i) => from + i);
+  await write(0, 3);
+  const writes = f.logFile.writes;
+  await write(3, 5); await write(5, 6);
+  assert.deepEqual(lines(), range(0, 6)); assert.equal(f.logFile.writes, writes); assert.ok(f.logFile.appends >= 2);
+  // A failed append loses nothing: the next flush writes the file whole.
+  f.logFile.failing = true; await write(6, 8); f.logFile.failing = false; await write(8, 9);
+  assert.deepEqual(lines(), range(0, 9));
+  // The file stays bounded, and always holds the newest lines.
+  for (let i = 9; i < 3009; i += 250) await write(i, i + 250);
+  assert.ok(lines().length <= 2 * LOG_LINES);
+  assert.deepEqual(lines().slice(-LOG_LINES), range(2009, 3009));
+  await write(3009, 5009);
+  assert.deepEqual(lines(), range(4009, 5009));
 });

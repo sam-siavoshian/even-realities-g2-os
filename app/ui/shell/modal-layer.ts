@@ -3,6 +3,7 @@ import { flattenPlanes } from "../../graphics/plane";
 import { InputEvent } from "../gestures";
 import { Layer, LayerActions, LayerContext, LayerStack, PaintBelow } from "../layers";
 import { appViewportRect, appViewportSize, SHELL_OPAQUE_BLACK } from "./geometry";
+import { maxSurfaceHeight } from "./surface-size";
 import { uniformEdges, type Viewport, viewportWith } from "../viewport";
 
 // The modal covers most of the min-height app viewport, leaving a little of
@@ -20,7 +21,7 @@ function modalInterior(): Viewport {
   const viewport = appViewportSize("min");
   return viewportWith({
     width: viewport.width - 2 * MODAL_MARGIN - 2 * MODAL_PADDING,
-    height: Math.min(viewport.height - 2 * MODAL_MARGIN, Math.floor(65530 / Math.ceil((viewport.width - 2 * MODAL_MARGIN) / 2))) - 2 * MODAL_PADDING,
+    height: Math.min(viewport.height - 2 * MODAL_MARGIN, maxSurfaceHeight(viewport.width - 2 * MODAL_MARGIN)) - 2 * MODAL_PADDING,
   }, uniformEdges("border"));
 }
 
@@ -31,7 +32,7 @@ export function modalRect(): { x: number; y: number; width: number; height: numb
     x: viewport.x + MODAL_MARGIN,
     y: viewport.y + MODAL_MARGIN,
     width: viewport.width - 2 * MODAL_MARGIN,
-    height: Math.min(viewport.height - 2 * MODAL_MARGIN, Math.floor(65530 / Math.ceil((viewport.width - 2 * MODAL_MARGIN) / 2))),
+    height: Math.min(viewport.height - 2 * MODAL_MARGIN, maxSurfaceHeight(viewport.width - 2 * MODAL_MARGIN)),
   };
 }
 

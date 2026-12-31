@@ -6,20 +6,26 @@ import { Menu, type MenuDrawArgs } from "../../ui/menu-core";
 import { LIST_ROW_TEXT_INSET, listRowHeight } from "../../ui/metrics";
 import type { Edges } from "../../ui/viewport";
 import { onboardingFont } from "./onboarding-fonts";
-import { drawPageHeading, PAGE_TEXT_INSET, type OnboardingNav, type OnboardingPage } from "./onboarding-page";
+import { drawPageHeading, PAGE_TEXT_INSET, type OnboardingNav, type OnboardingPage, type PagePlace } from "./onboarding-page";
 
 const CONTENT_GAP = 10;
 const COLUMN_GAP = 16;
 
+const EXPLANATIONS: Record<PagePlace, string> = {
+  onboarding: "Swipe to choose how much of the display windows use; it changes as you go. Tap to continue.",
+  settings: "Swipe to choose how much of the display windows use.",
+};
+
 const DESCRIPTIONS = {
-  band: "The stock 288px band, at this height in your view, leaving the rest of it clear.",
+  band: "A shorter window at this height in your view, leaving the rest of it clear.",
   tall: "Windows use the display's full height.",
-  fullscreen: "Full height, and the display's whole width. Depth is turned off, since windows reach its edges.",
+  fullscreen: "Full height, and the display's whole width.",
+  immersive: "As much of the display as possible, with larger text and icons, at full brightness.",
 };
 
 /**
  * The display mode: how much of the display windows use (a band at one of
- * five heights, Tall, or Full Screen where the layout allows it), with a
+ * five heights, Tall, Full Screen where the layout allows it, or Immersive), with a
  * line about the selected one. Not immersive, and the mode is saved as the
  * selection moves, so this window itself shows each mode as it really is
  * (the dashboard controller moves or resizes it, and every other window).
@@ -32,6 +38,8 @@ export class DisplayModePage implements OnboardingPage {
     getHeight: () => listRowHeight(onboardingFont("body")),
     draw: (args) => this.drawRow(args),
   });
+
+  constructor(private readonly place: PagePlace = "onboarding") {}
 
   enter(): void {
     // Full Screen comes and goes with the layout; where the layout doesn't
@@ -46,7 +54,7 @@ export class DisplayModePage implements OnboardingPage {
       image,
       padding,
       "Display mode",
-      "Swipe to choose how much of the display windows use; it changes as you go. Tap to continue.",
+      EXPLANATIONS[this.place],
     ) + CONTENT_GAP;
     const body = onboardingFont("body");
     // TTF widths are fractional; the menu's row images need whole pixels.
@@ -96,5 +104,5 @@ export class DisplayModePage implements OnboardingPage {
 }
 
 function description(layout: DisplayLayout): string {
-  return layout === "tall" || layout === "fullscreen" ? DESCRIPTIONS[layout] : DESCRIPTIONS.band;
+  return layout === "tall" || layout === "fullscreen" || layout === "immersive" ? DESCRIPTIONS[layout] : DESCRIPTIONS.band;
 }

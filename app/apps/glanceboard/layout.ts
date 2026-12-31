@@ -43,6 +43,15 @@ export const SIX_SLOT_LAYOUT: GlanceLayout = {
   ],
 };
 
+/**
+ * Whether the board shows, and what is in its first four slots, until the
+ * wearer chooses otherwise. Here so that workers, which can't load the
+ * settings, read the same defaults. In QUADRANT_LAYOUT's order; Calendar in
+ * both right slots merges into one double-height region.
+ */
+export const GLANCEBOARD_ENABLED_DEFAULT = true;
+export const DEFAULT_QUADRANT_CHOICES = ["system-card", "calendar", "music", "calendar"] as const;
+
 /** Whether two slots stack vertically with matching width (one region if merged). */
 export function slotsVerticallyAdjacent(layout: GlanceLayout, a: number, b: number): boolean {
   const first = layout.slots[a]?.rect;

@@ -141,12 +141,22 @@ export interface Layer {
    */
   readonly dimUnderneath?: false | number;
   paint(ctx: LayerContext, paintBelow: PaintBelow): GrayImage;
+  /**
+   * The host repaints after a gesture. After a touch report (isTouchReport),
+   * which accompanies every gesture and means nothing to most layers, a layer
+   * that acted on it asks for its own render.
+   */
   handleInput(event: InputEvent, ctx: LayerContext): Promise<void> | void;
   /**
    * True when handleInput gives swipe-left / swipe-right a meaning of its own.
    * Otherwise the stack hands the layer directionalFallback(event) instead.
    */
   readonly acceptsDirectional?: boolean;
+  /**
+   * True while a click here only opens something that a double-click closes
+   * again, so it needn't wait in case it's the first half of one.
+   */
+  readonly clickOnlyOpens?: boolean;
   /**
    * A touch at (x, y) in this layer's own canvas coordinates, from the phone's
    * mirror view. Return true if the layer acted on it (selected / opened what
@@ -213,6 +223,11 @@ export class LayerStack {
     if (this.layers.length > 1) {
       notifyRemoved(this.layers.pop());
     }
+  }
+
+  /** The layer input goes to. */
+  get top(): Layer {
+    return this.layers[this.layers.length - 1]!;
   }
 
   /** Whether the top layer matches (without popping it). */
@@ -310,6 +325,16 @@ export class LayerStack {
 
   baseDim(): number | false {
     return this.lastBaseDim;
+  }
+
+  /** Whether the top layer takes all four directions (see Layer.acceptsDirectional). */
+  acceptsDirectional(): boolean {
+    return this.layers[this.layers.length - 1]!.acceptsDirectional === true;
+  }
+
+
+  clickOnlyOpens(): boolean {
+    return this.layers[this.layers.length - 1]!.clickOnlyOpens === true;
   }
 
   async handleInput(event: InputEvent): Promise<void> {

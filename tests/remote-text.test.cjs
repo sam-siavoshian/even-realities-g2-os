@@ -24,7 +24,7 @@ test('CLI text and text -n reach the real terminal client with exactly one Enter
   const source = ts.createSourceFile('worker.ts', fs.readFileSync('app/apps/terminal/terminal-app.worker.ts', 'utf8'), ts.ScriptTarget.Latest, true);
   const handler = source.statements.find(node => ts.isExpressionStatement(node) && ts.isBinaryExpression(node.expression) && node.expression.left.getText(source) === 'global.onmessage');
   assert.ok(handler);
-  const worker = { global: {}, windows: new Map([['terminal', { kind: 'view', client }]]) };
+  const worker = { global: {}, followLiveScreen() {}, windows: new Map([['terminal', { kind: 'view', client }]]) };
   evaluate(handler.getText(source), worker);
   let stored = '[]';
   const tokens = new TokenStore(() => stored, value => { stored = value; }, () => 'a'.repeat(64),

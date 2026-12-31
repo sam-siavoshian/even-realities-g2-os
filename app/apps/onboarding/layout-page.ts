@@ -1,4 +1,4 @@
-import type { GrayImage, UiFont } from "../../graphics/image";
+import type { GrayImage } from "../../graphics/image";
 import { appSwitcherPositionSetting, glassesTypeSetting, type AppSwitcherPosition } from "../../ui/dashboard-settings";
 import type { InputEvent } from "../../ui/gestures";
 import { MENU_HIGHLIGHT_FILL, MENU_HIGHLIGHT_STROKE } from "../../ui/menu-core";
@@ -6,7 +6,7 @@ import { screenWidth } from "../../ui/shell/geometry";
 import type { Edges } from "../../ui/viewport";
 import { AREA_OUTLINE, Diagram, diagramBandHeight, drawLayout, layoutAreaHeight } from "./layout-diagram";
 import { onboardingFont } from "./onboarding-fonts";
-import { centredX, drawPageHeading, type OnboardingNav, type OnboardingPage } from "./onboarding-page";
+import { centredX, drawPageHeading, type OnboardingNav, type OnboardingPage, type PagePlace } from "./onboarding-page";
 
 const CONTENT_GAP = 10;
 /** Diagram width as a fraction of the display's: the most a diagram is drawn at. */
@@ -16,8 +16,11 @@ const CELL_PADDING = 8;
 const CAPTION_GAP = 4;
 const COLUMN_GAP = 16;
 const ROW_GAP = 6;
-const DEPTH_SUBTITLE = "Customizable Depth";
-/** Grid order, in rows of two: the layouts with depth on top. */
+const EXPLANATIONS: Record<PagePlace, string> = {
+  onboarding: "Swipe to choose where the app switcher goes, then tap to continue.",
+  settings: "Swipe to choose where the app switcher goes, then tap to save.",
+};
+/** Grid order, in rows of two. */
 const LAYOUT_ORDER: readonly AppSwitcherPosition[] = ["bottom", "popup", "left", "right"];
 /**
  * Selected on the first visit, and marked: Bottom on the G2, whose 480 rows
@@ -25,11 +28,6 @@ const LAYOUT_ORDER: readonly AppSwitcherPosition[] = ["bottom", "popup", "left",
  */
 export function recommendedLayout(): AppSwitcherPosition {
   return glassesTypeSetting.get() === "rayneo-io" ? "left" : "bottom";
-}
-
-/** Whether a layout leaves the side margins the display's stereo depth shifts into (geometry.ts uiDepth). */
-export function layoutHasDepth(position: AppSwitcherPosition): boolean {
-  return position === "bottom" || position === "popup";
 }
 
 /**
@@ -46,16 +44,21 @@ export class LayoutPage implements OnboardingPage {
   /** Kept across visits, so going back returns to the last choice. */
   private selected = LAYOUT_ORDER.indexOf(recommendedLayout());
 
+  constructor(private readonly place: PagePlace = "onboarding") {}
+
+  selectCurrent(): void {
+    this.selected = LAYOUT_ORDER.indexOf(appSwitcherPositionSetting.get());
+  }
+
   paint(image: GrayImage, focused: boolean, padding: Edges<number>): void {
     const top = drawPageHeading(
       image,
       padding,
       "Layout",
-      "Swipe to choose where the app switcher goes, then tap to continue.",
+      EXPLANATIONS[this.place],
     ) + CONTENT_GAP;
     const title = onboardingFont("body");
-    const subtitle = onboardingFont("detail");
-    const captionHeight = CAPTION_GAP + title.lineHeight + subtitle.lineHeight;
+    const captionHeight = CAPTION_GAP + title.lineHeight;
     const available = image.height - top - padding.bottom;
     const availableWidth = image.width - padding.left - padding.right;
     // The most a diagram can take for two rows and two columns of cells to
@@ -67,7 +70,9 @@ export class LayoutPage implements OnboardingPage {
     const scale = Math.max(0, Math.min(DIAGRAM_SCALE, maxDiagramHeight / layoutAreaHeight(), maxDiagramWidth / screenWidth()));
     const diagramWidth = Math.round(screenWidth() * scale);
     const diagramHeight = Math.round(layoutAreaHeight() * scale);
-    const cellWidth = diagramWidth + 2 * CELL_PADDING;
+    // Where diagrams are drawn small, captions are the wider.
+    const captionWidth = Math.ceil(Math.max(...LAYOUT_ORDER.map((position) => title.measureText(layoutCaption(position)))));
+    const cellWidth = Math.max(diagramWidth, captionWidth) + 2 * CELL_PADDING;
     const cellHeight = diagramHeight + 2 * CELL_PADDING + captionHeight;
     const left = centredX(image, padding, 2 * cellWidth + COLUMN_GAP);
     const gridTop = top + Math.max(0, Math.round((available - 2 * cellHeight - ROW_GAP) / 2));
@@ -79,16 +84,10 @@ export class LayoutPage implements OnboardingPage {
         if (focused) image.fillRoundedRect(x, y, cellWidth, cellHeight, MENU_HIGHLIGHT_FILL, 8);
         image.drawRoundedRect(x, y, cellWidth, cellHeight, MENU_HIGHLIGHT_STROKE, 8);
       }
-      drawLayoutDiagram(new Diagram(image, x + CELL_PADDING, y + CELL_PADDING, scale), position);
-      const centre = (text: string, font: UiFont, textY: number, value: number) =>
-        image.drawText(font, x + Math.round((cellWidth - font.measureText(text)) / 2), textY, text, value);
-      const captionTop = y + CELL_PADDING + diagramHeight + CAPTION_GAP;
-      const name = appSwitcherPositionSetting.displayValue(position);
-      const caption = position === recommendedLayout() ? `${name} (Recommended)` : name;
-      centre(caption, title, captionTop, selected ? 255 : 190);
-      if (layoutHasDepth(position)) {
-        centre(DEPTH_SUBTITLE, subtitle, captionTop + title.lineHeight, selected ? 210 : 150);
-      }
+      drawLayoutDiagram(new Diagram(image, x + Math.round((cellWidth - diagramWidth) / 2), y + CELL_PADDING, scale), position);
+      const caption = layoutCaption(position);
+      const captionX = x + Math.round((cellWidth - title.measureText(caption)) / 2);
+      image.drawText(title, captionX, y + CELL_PADDING + diagramHeight + CAPTION_GAP, caption, selected ? 255 : 190);
     });
   }
 
@@ -109,6 +108,11 @@ export class LayoutPage implements OnboardingPage {
         return;
     }
   }
+}
+
+function layoutCaption(position: AppSwitcherPosition): string {
+  const name = appSwitcherPositionSetting.displayValue(position);
+  return position === recommendedLayout() ? `${name} (Recommended)` : name;
 }
 
 /**

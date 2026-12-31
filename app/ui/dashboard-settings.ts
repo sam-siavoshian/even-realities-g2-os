@@ -10,6 +10,7 @@ import {
 } from "~/native/settings-store";
 import { getDefaultSmallFont } from "~/graphics/ui-fonts";
 import { wrapText } from "~/graphics/textwrap";
+import { DISPLAY_LAYOUT_KEY } from "../graphics/ui-scale";
 import {
   ASSISTANT_MODEL_CHOICES,
   assistantModelLabel,
@@ -29,6 +30,7 @@ import { Layer, type LayerContext } from "./layers";
 import { GrayImage } from "~/graphics/image";
 import type { DataCollectionLevel } from "../analytics/analytics-store";
 import { ANDROID_PRIVACY_SUMMARY, IOS_PRIVACY_SUMMARY } from "../analytics/privacy-disclosure";
+import { APP_NAME } from "../version";
 
 export type NightscoutSettings = {
   siteUrl: string;
@@ -40,7 +42,7 @@ export type BatteryIndicatorVisibility = "always" | "low" | "never";
 export type TimeFormat = "24h" | "12h";
 export type TemperatureUnit = "fahrenheit" | "celsius";
 export type DistanceUnit = "miles" | "kilometers";
-export type ScreenTimeoutSetting = "15s" | "30s" | "1m" | "3m" | "never";
+export type ScreenTimeoutSetting = "10s" | "15s" | "30s" | "1m" | "3m" | "never";
 /** Whether new phone notifications pop up on the glasses, and for how long without interaction. */
 export type NewNotificationDisplay = "off" | "until-dismissed" | "5s" | "15s" | "1m";
 // Auto runs Faceclaw's light curve. Numeric values use the calibrated firmware
@@ -78,7 +80,20 @@ export function onAnySettingChanged(listener: () => void): () => void {
   };
 }
 
-onSettingsStoreChanged(() => {
+/**
+ * What modules keep in the settings store between runs, by their keys there. These are written as
+ * things happen (a chat turn, a weather refresh, a timer), and whatever shows them listens to their
+ * module, so they don't count as setting changes, which repaint everything.
+ */
+const RECORD_KEYS: ReadonlySet<string> = new Set([
+  "assistant.conversations", // ui/shell/shell.ts
+  "timers.state", // apps/timer/timer-engine.ts
+  "weather.cache", // native/weather.ts
+  "integrations.nightscout.missedBolusLastAlertMs", // apps/nightscout/missed-bolus-monitor.ts
+]);
+
+onSettingsStoreChanged((changedKey) => {
+  if (RECORD_KEYS.has(changedKey)) return;
   // Font/cache invalidation listeners may register after this relay. Let the
   // entire store notification finish before observers synchronously repaint.
   // Otherwise Save updates the label but paints the previous typeface once.
@@ -432,7 +447,7 @@ export const appSwitcherPositionSetting = new ConfigSettingEnum<AppSwitcherPosit
   dynamicDefault: () => (glassesTypeSetting.get() === "rayneo-io" ? "left" : undefined),
   formatValue: (value) => APP_SWITCHER_POSITION_LABELS[value] ?? value,
   description:
-    "Where the open-app icons go. Left and right take a column beside windows; bottom puts a row beneath the window, which makes full-height windows a little shorter; popup shows them only while you're in the app switcher, in a box over the dimmed window. Bottom and popup leave room at the sides to set the display's depth. Open apps reopen at their new size when a change resizes windows.",
+    "Where the open-app icons go. Left and right take a column beside windows; bottom puts a row beneath the window, which makes full-height windows a little shorter; popup shows them only while you're in the app switcher, in a box over the dimmed window. Open apps reopen at their new size when a change resizes windows.",
 });
 
 /**
@@ -452,14 +467,16 @@ class ConfigSettingEnumWithLegacy<TValue extends string> extends ConfigSettingEn
 /**
  * How much of the 640x480 panel windows use, and where: the stock
  * 288px-tall band, at one of five heights in the field of view; Tall, every
- * window the full height; or Full Screen, Tall at the panel's whole 640px
- * width. The app switcher keeps its own room in every mode. Full Screen
- * needs a bottom row or popup app switcher (a side strip leaves no width to
- * spare; there it is Tall), has no window frame, and plays at depth 0,
- * since its windows reach the panel's edges (geometry.ts).
+ * window the full height; Full Screen, Tall at the panel's whole 640px
+ * width; or Immersive, as much of the panel as the app switcher leaves
+ * (Full Screen, or beside a side strip Tall), with the UI drawn larger
+ * (graphics/ui-scale.ts) and at full brightness. Full Screen needs a bottom
+ * row or popup app switcher (a side strip leaves no width to spare; there it
+ * is Tall) and has no window frame. Both give up at the sides what a depth
+ * other than 0 needs (geometry.ts depthInset).
  */
 export const DISPLAY_LAYOUT_VALUES = [
-  "band-top", "band-high", "band-middle", "band-low", "band-bottom", "tall", "fullscreen",
+  "band-top", "band-high", "band-middle", "band-low", "band-bottom", "tall", "fullscreen", "immersive",
 ] as const;
 export type DisplayLayout = (typeof DISPLAY_LAYOUT_VALUES)[number];
 
@@ -471,6 +488,7 @@ const DISPLAY_LAYOUT_LABELS: Record<DisplayLayout, string> = {
   "band-bottom": "Band · Bottom",
   tall: "Tall",
   fullscreen: "Full Screen",
+  immersive: "Immersive",
 };
 
 export function displayLayoutLabel(value: DisplayLayout): string {
@@ -481,6 +499,12 @@ export function displayLayoutLabel(value: DisplayLayout): string {
 export function fullScreenAvailable(): boolean {
   const position = appSwitcherPositionSetting.get();
   return position === "bottom" || position === "popup";
+}
+
+/** Whether depth costs windows some width: they, or a side strip, reach the display's edges (geometry.ts depthInset). */
+export function depthTakesWidth(): boolean {
+  const layout = displayLayoutSetting.get();
+  return !fullScreenAvailable() || layout === "fullscreen" || layout === "immersive";
 }
 
 // Until 2026-10-10 the display mode ("576x288" band, "576x480" tall,
@@ -500,16 +524,36 @@ function legacyDisplayLayout(): DisplayLayout {
   return LEGACY_MODE_LAYOUTS[mode] ?? legacyBand(getStringSetting("display.verticalPosition", "middle"));
 }
 
-export const displayLayoutSetting = new ConfigSettingEnumWithLegacy<DisplayLayout>({
+const IMMERSIVE_BRIGHTNESS: BrightnessSetting = "100";
+/** The brightness to go back to after Immersive. */
+const BRIGHTNESS_BEFORE_IMMERSIVE_KEY = "display.brightnessBeforeImmersive";
+
+/** Immersive starts at full brightness, and leaving it brings the old one back unless it was changed meanwhile. */
+class DisplayLayoutSetting extends ConfigSettingEnumWithLegacy<DisplayLayout> {
+  set(value: DisplayLayout): DisplayLayout {
+    const before = this.get();
+    const after = super.set(value);
+    if (after === before) return after;
+    if (after === "immersive") {
+      setStringSetting(BRIGHTNESS_BEFORE_IMMERSIVE_KEY, brightnessSetting.get());
+      brightnessSetting.set(IMMERSIVE_BRIGHTNESS);
+    } else if (before === "immersive" && brightnessSetting.get() === IMMERSIVE_BRIGHTNESS) {
+      brightnessSetting.set(getStringSetting(BRIGHTNESS_BEFORE_IMMERSIVE_KEY, IMMERSIVE_BRIGHTNESS) as BrightnessSetting);
+    }
+    return after;
+  }
+}
+
+export const displayLayoutSetting = new DisplayLayoutSetting({
   id: "display-mode",
   label: "Display mode",
-  storageKey: "display.layout",
+  storageKey: DISPLAY_LAYOUT_KEY,
   defaultValue: "band-middle",
   values: DISPLAY_LAYOUT_VALUES,
   formatValue: displayLayoutLabel,
   isDisabled: (value) => value === "fullscreen" && !fullScreenAvailable(),
   description:
-    "Band: the stock 288px-tall window, at the height in your field of view you choose. Tall: full-height windows. Full Screen: full-height windows across the display's whole width; it needs the app switcher at the bottom or as a popup, and turns depth off, since windows reach the display's edges. Navigate and Terminal can override this. Open apps reopen in the new size.",
+    "Band: the stock 288px-tall window, at the height in your field of view you choose. Tall: full-height windows. Full Screen: full-height windows across the display's whole width; it needs the app switcher at the bottom or as a popup. Immersive: as much of the display as possible, with larger text and icons, at full brightness. Navigate and Terminal can override this. Open apps reopen in the new size.",
 }, legacyDisplayLayout);
 
 const UI_DEPTH_VALUES = ["-62", "-48", "-32", "-16", "0", "16", "32", "48", "62"] as const;
@@ -518,12 +562,13 @@ export type UiDepth = (typeof UI_DEPTH_VALUES)[number];
 /**
  * Stereo depth of the whole display, in the firmware's depth units: the
  * lenses shift everything by half this many pixels each, in opposite
- * directions. Only applies with the app switcher at the bottom or a popup,
- * where the windows' 576px width leaves 32px at each side: one for the side
- * of the window's frame and 31 to shift into, hence ±62 (see geometry.ts
- * uiDepth and windowFramed); not to Full Screen windows, which have no such
- * margins. Values stay even so the per-lens halves of nested depths add
- * exactly.
+ * directions. With the app switcher at the bottom or a popup, windows'
+ * 576px width leaves 32px at each side: one for the side of the window's
+ * frame and 31 to shift into, hence ±62 (see geometry.ts uiDepth and
+ * windowFramed). Where windows or a side strip reach the display's edges,
+ * they narrow to leave that room (geometry.ts depthInset), so there the
+ * depth is 0 until one is chosen. Values stay even so the per-lens halves
+ * of nested depths add exactly.
  */
 export const uiDepthSetting = new ConfigSettingEnum<UiDepth>({
   id: "ui-depth",
@@ -531,12 +576,13 @@ export const uiDepthSetting = new ConfigSettingEnum<UiDepth>({
   storageKey: "display.uiDepth",
   defaultValue: "48",
   values: UI_DEPTH_VALUES,
+  dynamicDefault: () => (depthTakesWidth() ? "0" : undefined),
   formatValue: (value) => {
     const depth = Number(value);
     return depth === 0 ? "0" : depth > 0 ? `+${depth} (nearer)` : `${depth} (farther)`;
   },
   description:
-    "Moves the whole display nearer (positive) or farther away (negative) by shifting it in opposite directions on the two lenses. Available with the app switcher at the bottom or as a popup; not applied in the Full Screen display mode, whose windows reach the display's edges.",
+    "Moves the whole display nearer (positive) or farther away (negative) by shifting it in opposite directions on the two lenses. In the Immersive and Full Screen display modes, and with the app switcher at a side, windows get a little narrower the further it is from 0.",
 });
 
 /**
@@ -560,6 +606,15 @@ export const statusBarPositionSetting = new ConfigSettingEnum<StatusBarPosition>
     : appSwitcherPositionSetting.get() === "bottom" ? "With app switcher" : "Bottom",
   description:
     "Where the clock, notification icons, app widgets and battery indicators go. With the app switcher at the bottom, With app switcher puts them at the right end of its row, and windows grow into the top bar's space; with a popup app switcher, Bottom puts them under the window. Available with the app switcher at the bottom or as a popup. Changing it reopens open apps in the new size.",
+});
+
+export const statusBarNotificationIconsSetting = new ConfigSettingBoolean({
+  id: "status-bar-notification-icons",
+  label: "Icons in status bar",
+  storageKey: "display.statusBarNotificationIcons",
+  defaultValue: true,
+  description:
+    "Show an icon in the status bar for each app with notifications. Off, the glasses only fetch new notifications, and the rest when the Notifications app is opened.",
 });
 
 /**
@@ -620,7 +675,7 @@ export const brightnessSetting = new ConfigSettingEnum<BrightnessSetting>({
   values: BRIGHTNESS_VALUES,
   normalize: (value) => value === "0" ? "2" : BRIGHTNESS_VALUES.includes(value as BrightnessSetting) ? value as BrightnessSetting : "auto",
   formatValue: brightnessLabel,
-  description: "Auto uses Faceclaw's ambient-light curve; numbers set a fixed level. 2 is the dimmest level.",
+  description: `Auto uses ${APP_NAME}'s ambient-light curve; numbers set a fixed level. 2 is the dimmest level.`,
 });
 
 const AUTO_BRIGHTNESS_LEVELS = ["2", "5", "10", "20", "25", "30", "40", "50", "60", "70", "80", "90", "100"] as const;
@@ -650,7 +705,7 @@ export const menuAnimationSetting = new ConfigSettingEnum<AnimationSpeed>({
   id: "menu-animation",
   label: "Menu animation",
   storageKey: MENU_ANIMATION_KEY,
-  defaultValue: "normal",
+  defaultValue: "fast",
   values: ANIMATION_SPEEDS,
   formatValue: animationSpeedLabel,
   description: "How fast the highlight slides, lists scroll, and the ends bounce in menus, lists, and the launcher and Files icon grids. Disabled moves them instantly.",
@@ -681,14 +736,32 @@ export const wakeToLastAppSetting = new ConfigSettingBoolean({
   description: "Waking the display with a double tap returns to the app you were using. Off: wake into the app switcher.",
 });
 
+/** Kept so that a restart or a reconnect doesn't end it. SilentModeLink (g2/silent-mode.ts) carries it to the shell. */
+export const silentModeSetting = new ConfigSettingBoolean({
+  id: "silent-mode",
+  label: "Silent mode",
+  storageKey: "display.silentMode",
+  defaultValue: false,
+  reportInAnalytics: false,
+  description: "The display stays dark: no notifications, no waking. Holding both sides of the glasses turns it on and off.",
+});
+
+export const armTapsSleepSetting = new ConfigSettingBoolean({
+  id: "arm-taps-sleep",
+  label: "Triple tap glasses to sleep",
+  storageKey: "display.armTapsSleep",
+  defaultValue: true,
+  description: "Three or more quick taps on the glasses turn the display off, whatever is open. Two go back one step.",
+});
+
 export const screenTimeoutSetting = new ConfigSettingEnum<ScreenTimeoutSetting>({
   id: "screen-timeout",
   label: "Screen timeout",
   storageKey: "display.screenTimeout",
-  defaultValue: "30s",
-  values: ["15s", "30s", "1m", "3m", "never"],
+  defaultValue: global.isIOS ? "10s" : "30s",
+  values: ["10s", "15s", "30s", "1m", "3m", "never"],
   formatValue: screenTimeoutLabel,
-  description: "How long the display stays on after the last input before turning itself off. \"Never\" keeps it on until turned off manually.",
+  description: "How long the display stays on after the last input. While an app is in use it stays on for at least a minute, and as long as it listens, plays or guides you. \"Never\" keeps it on until turned off manually.",
 });
 
 export const newNotificationDisplaySetting = new ConfigSettingEnum<NewNotificationDisplay>({
@@ -699,8 +772,8 @@ export const newNotificationDisplaySetting = new ConfigSettingEnum<NewNotificati
   values: ["off", "until-dismissed", "5s", "15s", "1m"],
   formatValue: newNotificationDisplayLabel,
   description:
-    "Pop up new phone notifications on the glasses. A timed popup closes once left untouched that long; " +
-    "the notification stays on the phone and in the status bar.",
+    "Pop up new phone notifications on the glasses. A timed popup closes once left untouched that long, " +
+    "or as long as it takes to read; the notification stays on the phone and in the status bar.",
 });
 
 /** Whether a newly posted phone notification from this app pops up on the glasses (the global setting, then the app's filter toggle). */
@@ -791,7 +864,7 @@ export const watchRemoteEnabledSetting = new ConfigSettingBoolean({
   storageKey: "watch.remoteEnabled",
   defaultValue: true,
   description:
-    "Accept input from the Faceclaw watch app: spatial swipes, taps, holds, crown, voice queries and app commands. The ring's scheme is unaffected. Turn off to ignore the watch.",
+    `Accept input from the ${APP_NAME} watch app: spatial swipes, taps, holds, crown, voice queries and app commands. The ring's scheme is unaffected. Turn off to ignore the watch.`,
 });
 
 export const watchCanUnlockSetting = new ConfigSettingBoolean({
@@ -803,7 +876,7 @@ export const watchCanUnlockSetting = new ConfigSettingBoolean({
     "Let the watch unlock the glasses' lock screen (which otherwise waits for the phone to be unlocked). Your watch is on your wrist; turn this off if you would rather it stay a phone-only unlock.",
 });
 
-// Wear OS only: the Apple Watch's crown doesn't reach the app, so iOS doesn't offer this.
+// Wear OS only: the Apple Watch app doesn't read this, so iOS doesn't offer it.
 export const watchCrownClockwiseNextSetting = new ConfigSettingBoolean({
   id: "watch-crown-clockwise-next",
   label: "Clockwise crown = next",
@@ -888,20 +961,10 @@ const DATA_COLLECTION_LABELS: Record<DataCollectionLevel, string> = {
   full: "Full",
 };
 
-// What each level collects is set out in app/analytics/analytics-store.ts and
-// the privacy policy (PRIVACY); keep these in step with both.
-const DATA_COLLECTION_SUMMARIES: Record<DataCollectionLevel, string> = {
-  none: "No Faceclaw statistics",
-  minimal: "Version, devices, and connection reliability statistics",
-  full: "More detailed usage data",
-};
-
-/** One-line summary of what a data-collection level sends (onboarding, settings). */
-export function dataCollectionSummary(level: DataCollectionLevel): string {
-  return DATA_COLLECTION_SUMMARIES[level];
-}
-
-/** Chosen in the on-glasses onboarding; changeable in Settings > Privacy. */
+/**
+ * What the app may report to Faceclaw's developers: nothing, as nothing offers to change it. What
+ * each level would collect is set out in app/analytics/analytics-store.ts and the privacy policy (PRIVACY).
+ */
 export const dataCollectionSetting = new ConfigSettingEnum<DataCollectionLevel>({
   id: "data-collection",
   label: "Faceclaw statistics",
@@ -911,7 +974,7 @@ export const dataCollectionSetting = new ConfigSettingEnum<DataCollectionLevel>(
   formatValue: (value) => DATA_COLLECTION_LABELS[value],
   description:
     (global.isIOS ? IOS_PRIVACY_SUMMARY : ANDROID_PRIVACY_SUMMARY) + " " +
-    "Optional statistics Faceclaw may send its developers once a day, to help fix problems and improve the " +
+    `Optional statistics ${APP_NAME} may send to Faceclaw's developers once a day, to help fix problems and improve the ` +
     "app. None: no Faceclaw statistics are stored or sent. Minimal: the app version, which devices are " +
     "paired and in use, and how reliable the connection to them is. Full: also settings chosen from fixed " +
     "options, and which kinds of API key are set (never the keys themselves).",
@@ -1335,7 +1398,7 @@ export const spotifyClientIdSetting = new ConfigSettingString({
   validate: (value) => (!value || isValidSpotifyClientId(value) ? null
     : "A Spotify client ID is 32 letters and digits, shown on your app's page in the Spotify Developer Dashboard."),
   formatValue: (value) => (value ? `${value.slice(0, 6)}...` : "(not set)"),
-  description: "The client ID of your own Spotify developer app, which Faceclaw signs in with.",
+  description: `The client ID of your own Spotify developer app, which ${APP_NAME} signs in with.`,
 });
 
 /**
@@ -1423,6 +1486,15 @@ export const terminalLaunchPresetsSetting = new ConfigSettingString({
   glassesEditTitle: "Edit launch presets",
   description:
     "Comma-separated names of g2mirror launch presets that can be started from the glasses. Presets are defined in the server's config; the wire protocol has no way to list them, so name them here. The default server config defines \"shell\".",
+});
+
+export const terminalClaudeSkipPermissionsSetting = new ConfigSettingBoolean({
+  id: "terminal-claude-skip-permissions",
+  label: "Skip permission prompts",
+  storageKey: "terminal.claudeSkipPermissions",
+  defaultValue: false,
+  description:
+    "Start Claude Code with --dangerously-skip-permissions. It then runs any command and changes any file on the host as your user, without asking first. A misheard request or text it reads on a web page can cost you data. Only for hosts you can afford to lose.",
 });
 
 export const terminalAutoReconnectSetting = new ConfigSettingBoolean({
@@ -1643,6 +1715,8 @@ export const navigateDestinationAddressDraftSetting = new ConfigSettingString({
 
 export function screenTimeoutSettingToMs(value: ScreenTimeoutSetting): number | null {
   switch (value) {
+    case "10s":
+      return 10_000;
     case "15s":
       return 15_000;
     case "30s":
@@ -1752,6 +1826,8 @@ type SettingsMenuOptions<T> = {
 }
 
 type EnumSettingMenuOptions<T> = SettingsMenuOptions<T> & {
+  /** Whether the setting has no effect now: its row is dim and doesn't open. */
+  disabled?: () => boolean
   /**
    * A live line under the picker's values, such as a sensor reading to pick
    * by. open() runs as the picker opens, with a function that repaints it,
@@ -1768,6 +1844,7 @@ export function enumSettingMenuItem<TValue extends string, TId extends string = 
   return {
     label,
     description: setting.description,
+    disabled: opts?.disabled,
     onSelect: (ctx) => {
       const current = setting.get();
       const items = setting.values.map((value): MenuItem => ({
@@ -1796,8 +1873,8 @@ export function enumSettingMenuItem<TValue extends string, TId extends string = 
         onClosed: footer?.open(() => ctx.actions.requestRender()),
       });
     },
-    render: ({ image, x, y, width }) => {
-      drawRightValueMenuItem(image, getDefaultSmallFont(), x, y, width, label, setting.displayValue(setting.get()));
+    render: ({ image, x, y, width, disabled }) => {
+      drawRightValueMenuItem(image, getDefaultSmallFont(), x, y, width, label, setting.displayValue(setting.get()), disabled);
     },
   };
 }
