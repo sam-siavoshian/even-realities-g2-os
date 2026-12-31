@@ -272,6 +272,54 @@ test('ungroup and rename, from the folder and from inside it, keep the place', a
   assert.deepEqual(env.cells().slice(0, 3), ['Bravo', 'Box', 'Alpha']);
 });
 
+test('renaming a folder to the name it has keeps its place, and the case of its letters can be corrected', async () => {
+  const order = ['bravo', 'folder:Road trip', 'alpha'];
+  const env = launcher({ folders: { golf: 'Road trip', echo: 'Work' }, order });
+  await env.edit();
+  const rename = async (name) => {
+    await env.tap(env.cells().find((label) => label.toLowerCase() === 'road trip'));
+    await env.pick('Rename');
+    env.launcher.receiveTextInput(name);
+  };
+  await rename('road trip');
+  assert.deepEqual(env.stored(ORDER), order);
+  assert.equal(env.controls().find((control) => control.label === 'Undo').disabled, true, 'nothing changed');
+  await rename('road Trip');
+  assert.deepEqual(env.stored(ORDER), ['bravo', 'folder:Road Trip', 'alpha']);
+  assert.deepEqual(env.stored(FOLDERS), { golf: 'Road Trip', echo: 'Work' });
+  assert.equal(env.selected(), 'Road Trip');
+  await rename('work');
+  assert.deepEqual(env.stored(FOLDERS), { golf: 'Work', echo: 'Work' }, 'the name of another folder still means that one');
+});
+
+test('a move ends as soon as input goes to the app switcher or the screen goes off', async () => {
+  const env = launcher();
+  for (const leave of [() => env.shell.yieldFocusToSidebar(), () => env.shell.sleep()]) {
+    env.goTo('Bravo');
+    env.layer.menuItems().find((item) => item.label === 'Move').onSelect({ stack: env.stack() });
+    await env.watch('swipe-right');
+    assert.equal(env.layer.header().title, 'Move Bravo');
+    leave();
+    assert.equal(env.layer.header(), null);
+    assert.deepEqual(env.cells(), LETTERS);
+    env.shell.wake('window');
+  }
+  assert.equal(env.stored(ORDER), undefined);
+});
+
+test('tap-then-hold over a page of apps does not offer to move what is under it', async () => {
+  const env = launcher({ folders: { golf: 'Box' }, removed: ['echo'] });
+  await env.edit();
+  for (const open of [async () => { await env.tap('Box'); await env.pick('Add apps'); }, () => env.tap('Add apps')]) {
+    await open();
+    assert.ok(!env.isAtGrid());
+    assert.deepEqual(Array.from(env.layer.menuItems()), [], 'the system menu opens instead');
+    await env.watch('double-click');
+    assert.ok(env.isAtGrid());
+    assert.ok(env.layer.menuItems().length > 0);
+  }
+});
+
 test('a name can be spoken or typed only while one is asked for', async () => {
   const env = launcher({ folders: { golf: 'Box' } });
   await env.edit();

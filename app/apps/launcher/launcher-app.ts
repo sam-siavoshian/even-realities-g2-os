@@ -331,8 +331,9 @@ class LauncherGridLayer implements Layer {
 
   /** The window's context menu. */
   menuItems(): MenuItem[] {
+    if (this.isChoosingApps) return [];
     // What is carried has to be put down first.
-    if (this.carry) return [sheetItem("Place here", () => this.putDown()), sheetItem("Cancel", () => this.cancelCarry())];
+    if (this.carry) return [sheetItem("Place here", () => this.putDown()), sheetItem("Cancel", () => { this.cancelCarry(); })];
     const entry = this.grid.selectedItem;
     const items = entry && entry.kind !== "control" ? this.cellItems(entry) : [];
     if (this.isEditing) return [...items, sheetItem("Done", () => this.finishEditing())];
@@ -386,7 +387,8 @@ class LauncherGridLayer implements Layer {
 
   /** Name a new folder, then choose what goes in it; `appId`, if given, is in it from the start. */
   private askNewFolder(ctx: LayerContext, appId: string | null): void {
-    this.askName(ctx, appId ? [appId] : [], (name) => {
+    this.askName(ctx, appId ? [appId] : [], (typedName) => {
+      const name = resolveFolderName(typedName);
       const group = {};
       if (appId) {
         change(() => {
@@ -400,7 +402,9 @@ class LauncherGridLayer implements Layer {
   }
 
   private askRename(ctx: LayerContext, name: string): void {
-    this.askName(ctx, getFolders().get(name) ?? [], (newName) => {
+    this.askName(ctx, getFolders().get(name) ?? [], (typedName) => {
+      const newName = resolveFolderName(typedName, name);
+      if (newName === name) return;
       change(() => {
         renameFolder(name, newName);
         renameInOrder(folderKey(name), folderKey(newName));
@@ -414,7 +418,7 @@ class LauncherGridLayer implements Layer {
     const suggestions = suggestedFolderNames(appIds, this.shownFolders().map((folder) => folder.name));
     this.nameLayer = new FolderNameLayer(suggestions, (name) => {
       ctx.stack.clearToBase();
-      onNamed(resolveFolderName(name));
+      onNamed(name);
     }, () => { this.nameLayer = null; });
     ctx.stack.push(this.nameLayer);
   }
@@ -431,6 +435,9 @@ class LauncherGridLayer implements Layer {
     if (name) this.nameLayer?.onNamed(name);
   }
 
+  /** Whether a page of apps with switches is up: the context menu would be about the grid under it. */
+  private isChoosingApps = false;
+
   /** A page of all apps to choose a folder's from: its own first, then the ones in no folder. */
   private openFolderApps(ctx: LayerContext, name: string, group: object = {}): void {
     const homes = getFolderAssignments();
@@ -441,6 +448,7 @@ class LauncherGridLayer implements Layer {
       .map(({ app }) => ({ ...app, label: `${app.label} (${homes[app.appId]})` }));
     const apps = [...[...cells.filter(isMember), ...loose].map((cell) => cell.app), ...elsewhere];
     ctx.stack.clearToBase();
+    this.isChoosingApps = true;
     ctx.stack.push(new AppSwitchesLayer(name, apps, {
       isOn: (appId) => getFolderAssignments()[appId] === name,
       set: (appId, isOn) => change(() => {
@@ -449,16 +457,21 @@ class LauncherGridLayer implements Layer {
         // Switched off, an app from another folder goes back to it.
         setAppFolder(appId, isOn ? name : home && home !== name ? home : null);
       }, group),
-      onClosed: () => this.select(folderKey(name)),
+      onClosed: () => {
+        this.isChoosingApps = false;
+        this.select(folderKey(name));
+      },
     }));
   }
 
   /** Switches for the apps that were removed. */
   private openRemovedApps(ctx: LayerContext): void {
     const group = {};
+    this.isChoosingApps = true;
     ctx.stack.push(new AppSwitchesLayer("Add apps", this.removedApps(), {
       isOn: (appId) => !getRemovedApps().has(appId),
       set: (appId, isOn) => change(() => setAppRemoved(appId, !isOn), group),
+      onClosed: () => { this.isChoosingApps = false; },
     }));
   }
 
@@ -507,7 +520,8 @@ class LauncherGridLayer implements Layer {
       case "click":
         return this.putDown();
       case "double-click":
-        return this.cancelCarry();
+        this.cancelCarry();
+        return;
       default:
     }
   }
@@ -519,7 +533,7 @@ class LauncherGridLayer implements Layer {
     const last = cells.length - 1;
     const own = cells.findIndex((cell) => cell.key === carry.key);
     // Gone from this grid meanwhile: the assistant can move apps too.
-    if (own < 0) return this.cancelCarry();
+    if (own < 0) { this.cancelCarry(); return; }
     const over = carry.into ? cells.findIndex((cell) => cell.key === carry.into!.key) : -1;
     const at = over >= 0 ? over : own;
     let target = at + step;
@@ -558,12 +572,14 @@ class LauncherGridLayer implements Layer {
     if (carry.isOneOff) this.finishEditing();
   }
 
-  private cancelCarry(): void {
+  /** Put what is being moved back where it was; whether anything was. */
+  cancelCarry(): boolean {
     const { carry } = this;
-    if (!carry) return;
+    if (!carry) return false;
     this.carry = null;
     this.select(carry.key);
     if (carry.isOneOff) this.finishEditing();
+    return true;
   }
 
   // ---- Layer ----
@@ -654,6 +670,12 @@ export function createLauncherWindow(options: LauncherOptions): ShellWindow {
     get: () => gridLayer.isAskingName ? (text: string) => { gridLayer.receiveName(text); created.requestRender(); } : undefined,
   });
   created.window.longPressVoice = () => gridLayer.isAskingName ? "send" : null;
+  // The app switcher taking the input, or the screen going off, ends a move
+  // now: a click would no longer put it down. Something the shell shows over
+  // the launcher for a while (a notification) takes the input too, but gives it back.
+  created.window.setInputFocus = (focused) => {
+    if (!focused && !created.stack.isFocused() && gridLayer.cancelCarry()) created.requestRender();
+  };
   // The assistant's folder tools and a config import change the grid from outside the window;
   // the settings broadcast is the change signal, and the fingerprint check
   // keeps every unrelated setting change from repainting the launcher. The
