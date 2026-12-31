@@ -451,6 +451,19 @@ test('a session in its own window keeps its plain menu and double-tap yields foc
   assert.deepEqual(t.repliesOf('yield-focus').map((reply) => reply.windowId), [windowId]);
 });
 
+test('waking on a bell leaves the highlight where the session that rang now is', () => {
+  const t = hubShowingList();
+  const highlighted = () => {
+    t.send({ type: 'render', windowId: HUB, focused: true });
+    return t.lastFrame().texts.find((text) => text.startsWith('['));
+  };
+  assert.equal(highlighted(), '[vim]');
+  t.send({ type: 'screen', on: false });
+  t.clients[0].listeners.bell.forEach((listener) => listener('top', Date.now() + 1000));
+  t.send({ type: 'screen', on: true });
+  assert.equal(highlighted(), '[top]');
+});
+
 test('a bell still finds the window while the hub is showing a session', () => {
   const t = hubShowingSession();
   // A session with no view of its own wakes to the hub's window.

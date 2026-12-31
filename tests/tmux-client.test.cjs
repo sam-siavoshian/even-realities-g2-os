@@ -445,3 +445,35 @@ test('connecting to a pane that never shows up gives up', { skip: !haveTmux && '
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Claude Code starts from every kind of login shell', { skip: !haveTmux && 'tmux >= 3.2 not installed' }, async () => {
+  for (const shell of ['/bin/sh', '/bin/bash', '/bin/zsh', '/bin/csh', '/bin/tcsh', '/opt/homebrew/bin/fish'].filter((candidate) => fs.existsSync(candidate))) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc claude-'));
+    fs.mkdirSync(path.join(dir, 'bin'));
+    fs.writeFileSync(path.join(dir, 'bin/claude'), '#!/bin/sh\necho "arguments:[$*]"\nread line\n', { mode: 0o755 });
+    // On the PATH of the login shell alone.
+    fs.writeFileSync(path.join(dir, '.cshrc'), `set path = ("${dir}/bin" $path)\n`);
+    for (const file of ['.zshrc', '.bash_profile', '.profile']) fs.writeFileSync(path.join(dir, file), `PATH="${dir}/bin:$PATH"\n`);
+    fs.mkdirSync(path.join(dir, '.config/fish'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.config/fish/config.fish'), `set -gx PATH "${dir}/bin" $PATH\n`);
+    const tools = path.dirname(spawnSync('/bin/sh', ['-c', 'command -v tmux'], { encoding: 'utf8' }).stdout.trim());
+    fs.symlinkSync(path.join(tools, 'tmux'), path.join(dir, 'tmux'));
+    const env = { ...sshLikeEnv(dir), HOME: dir, ZDOTDIR: dir, SHELL: shell, PATH: `${dir}:/usr/bin:/bin` };
+    delete env.XDG_CONFIG_HOME;
+    const openChannel = localChannel(env);
+    // Never the one installed on this computer.
+    const control = new tmux.TmuxClient({ label: 'test', cols: 80, rows: 20, stateKey: '', openChannel: (command, listener) =>
+      openChannel(command.replace(/"\$HOME\/.local\/bin\/claude".*?\/usr\/local\/bin\/claude/, 'none'), listener) });
+    const tm = (...args) => spawnSync('tmux', args, { env, encoding: 'utf8' });
+    try {
+      control.start();
+      await waitFor(() => control.state().phase === 'connected', 'connected');
+      const pane = await control.launchClaude({ skipPermissions: false }).catch((error) => assert.fail(`${shell}: ${error.message}`));
+      await waitFor(() => tm('capture-pane', '-p', '-t', pane).stdout.includes('arguments:['), `Claude Code from ${shell}`);
+    } finally {
+      control.stop();
+      tm('kill-server');
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

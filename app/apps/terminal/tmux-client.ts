@@ -235,13 +235,15 @@ const CLAUDE_WINDOW_NAME = "claude";
 /**
  * Sets C to the quoted path of the Claude Code binary: PATH as the exec shell sees it, then the
  * usual install locations (its installer leaves PATH to the user, so no shell
- * need have it), then PATH as an interactive login shell sees it.
+ * need have it), then PATH as an interactive login shell sees it. Sets I to the
+ * options that make $SHELL one, which csh won't take together.
  */
 function locateClaude(): string {
   return [
+    'case "$SHELL" in *csh) I=-ic; W="which claude";; *) I=-lic; W="command -v claude";; esac',
     "C=$(command -v claude 2>/dev/null)",
     `for c in ${CLAUDE_CANDIDATES.join(" ")}; do [ -x "$C" ] && break; C=$c; done`,
-    '[ -x "$C" ] || C=$("${SHELL:-/bin/sh}" -lic "command -v claude" 2>/dev/null </dev/null | tail -n 1)',
+    '[ -x "$C" ] || C=$("${SHELL:-/bin/sh}" $I "$W" 2>/dev/null </dev/null | tail -n 1)',
     '[ -x "$C" ] || { echo FACECLAW-NO-CLAUDE; exit 127; }',
     // Single quotes, for the login shell that runs it: the path may have a space in it.
     'C=$(printf "\\047%s\\047" "$C")',
@@ -255,7 +257,7 @@ function locateClaude(): string {
  */
 export function claudeCommand({ skipPermissions }: ClaudeOptions): string {
   const claude = skipPermissions ? "$C --dangerously-skip-permissions" : "$C";
-  const command = `exec \\$SHELL -lic \\"${claude} ${CLAUDE_FAILURE_WAIT}\\"`;
+  const command = `exec \\$SHELL $I \\"${claude} ${CLAUDE_FAILURE_WAIT}\\"`;
   const prepare = `${locateClaude()}; D=${CLAUDE_FOLDER}; mkdir -p "$D" 2>/dev/null || D=$HOME`;
   return newSessionCommand(` -c "$D" -n ${CLAUDE_WINDOW_NAME} "${command}"`, prepare);
 }
@@ -291,7 +293,7 @@ const CLOUD_PROMPT = [
 
 /** New detached session with the helper for cloud sessions. */
 export function cloudCommand(): string {
-  const command = `exec \\$SHELL -lic \\"$C ${CLOUD_ARGUMENTS} || sleep ${CLAUDE_FAILURE_SHOWN_S}\\"`;
+  const command = `exec \\$SHELL $I \\"$C ${CLOUD_ARGUMENTS} || sleep ${CLAUDE_FAILURE_SHOWN_S}\\"`;
   const prepare = `${locateClaude()}; D=${CLAUDE_FOLDER}; mkdir -p "$D" 2>/dev/null || D=$HOME; ` +
     `printf "%s" "${CLOUD_PROMPT}" > "$D/${CLOUD_PROMPT_FILE}"`;
   return newSessionCommand(` -c "$D" -n ${CLOUD_WINDOW_NAME} "${command}"`, prepare);

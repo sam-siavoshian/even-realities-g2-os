@@ -547,7 +547,7 @@ global.onmessage = (event: { data: WorkerAppMessage }) => {
         activeViewId = window.windowId;
         maybeReconnectView(window);
       }
-      if (window.foreground && window.kind === "hub") window.sessionOrder = [];
+      if (window.foreground && window.kind === "hub") resortSessions(window);
       if (window.foreground) renderAndSubmit(window, 0);
       updateHubAnimation();
       break;
@@ -558,7 +558,7 @@ global.onmessage = (event: { data: WorkerAppMessage }) => {
         for (const window of windows.values()) {
           if (!window.foreground) continue;
           // Waking counts as becoming visible: let the session list re-sort.
-          if (window.kind === "hub") window.sessionOrder = [];
+          if (window.kind === "hub") resortSessions(window);
           if (window.kind === "view") maybeReconnectView(window);
           renderAndSubmit(window, 0);
         }
@@ -1862,6 +1862,12 @@ function syncHubMenu(window: HubWindow): Menu<HubItem> {
   return list;
 }
 
+/** Sort the sessions anew, as the list is about to be seen. The highlight keeps its place, not its row: a session that rang moves up to it. */
+function resortSessions(window: HubWindow): void {
+  window.sessionOrder = [];
+  hubMenu(window).setItems(hubItems(window));
+}
+
 function isSameHubRow(a: HubItem, b: HubItem): boolean {
   if (a.host || b.host) return a.host?.config.id === b.host?.config.id;
   if (!a.sessionRow || !b.sessionRow) return !a.sessionRow && !b.sessionRow && a.label === b.label;
@@ -2221,7 +2227,9 @@ function disconnectedHostAction(window: HubWindow, control: ControlConnection): 
   const unfixable = enabled && control.state?.retryable === false;
   return {
     detail: unfixable ? control.state!.status : controlStatusWord(control),
-    onSelect: !connecting && clientOptionsFor(control.config) ? () => connectControl(control) : undefined,
+    // While connecting there is nothing to do but wait. It can be selected all the
+    // same, or the highlight would move on to the next host after a tap.
+    onSelect: clientOptionsFor(control.config) ? () => { if (!connecting) connectControl(control); } : undefined,
   };
 }
 

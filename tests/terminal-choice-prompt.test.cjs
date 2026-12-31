@@ -174,3 +174,13 @@ test('the words of a question are the same wherever the pointer is and whatever 
   assert.equal(text(boxed.replace('❯ 1.', '  1.').replace('  2.', '❯ 2.').replace('Working', 'Thinking')), text(boxed), 'in a box');
   assert.match(text(boxed), /Proceed\?/);
 });
+
+test('a question is the same whatever moves above it and whichever choice is highlighted, and another once its command changes', () => {
+  const screen = (spinner, command, highlighted) => [spinner, '─'.repeat(40), ' Bash command', `   ${command}`,
+    ...['Yes', 'No'].map((choice, i) => ` ${i === highlighted ? '❯' : ' '} ${i + 1}. ${choice}`), highlighted ? ' enter to confirm' : ' space to toggle · esc to cancel'];
+  const asked = questionText(screen('✻ Working', 'make', 0));
+  assert.equal(questionText(screen('✶ Working', 'make', 1)), asked);
+  assert.notEqual(questionText(screen('✻ Working', 'make install', 0)), asked);
+  // Without the line over it, all of the screen counts.
+  assert.notEqual(questionText(['Remove a?', '❯ Yes', 'enter to confirm']), questionText(['Remove b?', '❯ Yes', 'enter to confirm']));
+});

@@ -52,7 +52,7 @@ test('every configured host gets one row in stored order, whatever its state', (
   h.add('delta', { enabled: false });
   h.add('epsilon', { url: 'bad' });
   assert.deepEqual(rows(h.items()), [
-    '# alpha: connecting [x]',
+    '# alpha: connecting',
     '# beta [x]',
     'vim',
     '# gamma: retrying',
@@ -69,7 +69,9 @@ test('a lone host still shows its row; connected hosts launch when presets exist
   assert.deepEqual(rows(h.items()), ['# solo', '(no live sessions; run g2mirror <command>)']);
   const lone = hub();
   lone.add('solo', { phase: 'connecting' });
-  assert.deepEqual(rows(lone.items()), ['# solo: connecting [x]']);
+  assert.deepEqual(rows(lone.items()), ['# solo: connecting'], 'keeps the highlight of the tap that connected it');
+  lone.items()[0].onSelect();
+  assert.deepEqual(lone.connected, []);
 });
 
 test('a tap on a host that needs the user opens what it needs', () => {
