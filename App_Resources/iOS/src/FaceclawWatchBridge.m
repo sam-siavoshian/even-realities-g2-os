@@ -34,7 +34,7 @@ static NSString *const kEmbeddedWatchDirectory = @"Watch";
 static const NSUInteger kPendingLimit = 16;
 static const NSTimeInterval kPendingMaxAge = 30;
 /** Inputs remembered to recognize the second copy of each, one by either way. */
-static const NSUInteger kSeenLimit = 64;
+static const NSUInteger kSeenLimit = 1024;
 
 static long long NowMs(void) {
     return (long long)(NSDate.date.timeIntervalSince1970 * 1000);
@@ -198,7 +198,8 @@ static double ReadNumber(NSString *json, NSString *key) {
         // The watch needs the key.
         if (self.lastState) [self publishState:self.lastState force:YES];
     }
-    [self.radio setActive:wanted];
+    // Always to be found while wanted: with the wrist down WatchConnectivity calls the watch unreachable, but its hand still counts.
+    [self.radio setActive:wanted findable:wanted];
 }
 
 - (void)sendAck:(double)seq ok:(BOOL)ok jsReady:(BOOL)jsReady message:(NSString *)message {
@@ -263,7 +264,10 @@ static double ReadNumber(NSString *json, NSString *key) {
     NSNumber *copyId = @(ReadNumber(json, @"id"));
     if (copyId.doubleValue > 0) {
         [self.radio heardElsewhere:copyId.unsignedLongLongValue];
-        if ([self.seen containsObject:copyId]) return;
+        if ([self.seen containsObject:copyId]) {
+            [self.seen removeObject:copyId];
+            return;
+        }
         [self.seen addObject:copyId];
         if (self.seen.count > kSeenLimit) [self.seen removeObjectAtIndex:0];
     }

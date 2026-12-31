@@ -29,8 +29,6 @@ final class PhoneLink: NSObject {
     private(set) var link = LinkStatus()
     private(set) var assistant = AssistantMirror()
     private(set) var notice: Notice?
-    /** The direct Bluetooth link works, which it may do while WatchConnectivity calls the phone unreachable. */
-    private(set) var radioConnected = false
 
     @ObservationIgnored private let log = Logger(subsystem: "com.faceclaw.watch", category: "PhoneLink")
     @ObservationIgnored private var nextSeq: Int64 = 1
@@ -59,7 +57,6 @@ final class PhoneLink: NSObject {
 
     /** Activate the session. Called during launch, including a background launch. */
     func start() {
-        radio.onConnection = { [weak self] connected in Task { @MainActor in self?.radioConnected = connected } }
         guard WCSession.isSupported() else { return }
         session.delegate = self
         session.activate()
@@ -160,10 +157,6 @@ final class PhoneLink: NSObject {
         let message = Outgoing(path: path, body: body, seq: seq, quiet: quiet)
         if session.activationState == .activated && session.isReachable {
             transmit(message)
-        } else if PhoneRadio.code(for: path) != nil, radio.isConnected {
-            let counter = InputCounter.next()
-            body["id"] = counter
-            if let json = encodeJSON(body) { radio.send(path: path, json: json, counter: counter) }
         } else if quiet {
             // Only state requests are quiet, and reachability returning sends a fresh one.
         } else {
@@ -172,15 +165,32 @@ final class PhoneLink: NSObject {
     }
 
     private func hold(_ message: Outgoing) {
-        log.debug("hold \(message.path, privacy: .public) seq=\(message.seq) (not reachable)")
         held.append(message)
+        sendHeldByRadio()
+        guard !held.isEmpty else { return }
+        log.debug("hold \(message.path, privacy: .public) seq=\(message.seq) (not reachable)")
         if held.count > Self.heldLimit { held.removeFirst() }
         guard heldExpiry == nil else { return }
         heldExpiry = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.holdNanos)
             guard !Task.isCancelled else { return }
+            self?.sendHeldByRadio()
             self?.expireHeld()
         }
+    }
+
+    /**
+     What the direct link can take goes there alone, in order: the end of a hold mustn't overtake its
+     start. The phone's ack would come over WatchConnectivity, so there's none to wait for.
+     */
+    private func sendHeldByRadio() {
+        while let next = held.first, PhoneRadio.code(for: next.path) != nil, let (json, id) = numbered(next.body),
+              radio.sendAlone(path: next.path, json: json, counter: id) {
+            held.removeFirst()
+        }
+        guard held.isEmpty else { return }
+        heldExpiry?.cancel()
+        heldExpiry = nil
     }
 
     private func flushHeld() {
@@ -213,12 +223,19 @@ final class PhoneLink: NSObject {
     }
 
     private func transmit(path: String, body: [String: Any], onError: (@MainActor (Error) -> Void)? = nil) {
-        let isInput = PhoneRadio.code(for: path) != nil, counter = InputCounter.next()
-        var body = body
-        if isInput { body["id"] = counter }
-        guard let json = encodeJSON(body) else { return }
-        if isInput { radio.send(path: path, json: json, counter: counter) }
-        transmit(path: path, json: json, onError: onError)
+        if PhoneRadio.code(for: path) == nil {
+            guard let json = encodeJSON(body) else { return }
+            transmit(path: path, json: json, onError: onError)
+        } else if let (json, id) = numbered(body) {
+            radio.send(path: path, json: json, counter: id)
+            transmit(path: path, json: json, onError: onError)
+        }
+    }
+
+    /** An input with the `id` that tells the phone its two copies are one. */
+    private func numbered(_ body: [String: Any]) -> (json: String, id: Int64)? {
+        let id = InputCounter.next()
+        return encodeJSON(body.merging(["id": id]) { $1 }).map { ($0, id) }
     }
 
     private func updateRadio() {

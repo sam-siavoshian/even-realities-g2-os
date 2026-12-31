@@ -14,12 +14,13 @@ import WatchKit
 final class StayOpen: NSObject, WKExtendedRuntimeSessionDelegate {
     private var session: WKExtendedRuntimeSession?
     private var wanted = false
+    /** Sessions that ended before their time: the system may start one and end it at once, again and again. */
     private var failures = 0
 
     private static let maxFailures = 3
     private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "watchremote", category: "stay-open")
 
-    /** Call whenever the app becomes active or the setting changes. */
+    /** Call whenever the app becomes active or the setting changes, which is when it tries again after giving up. */
     func update(enabled: Bool) {
         wanted = enabled
         failures = 0
@@ -50,7 +51,6 @@ final class StayOpen: NSObject, WKExtendedRuntimeSessionDelegate {
 
     nonisolated func extendedRuntimeSessionDidStart(_ extendedRuntimeSession: WKExtendedRuntimeSession) {
         Task { @MainActor in
-            failures = 0
             Self.log.notice("started, until \(extendedRuntimeSession.expirationDate?.description ?? "unknown", privacy: .public)")
         }
     }
@@ -64,7 +64,7 @@ final class StayOpen: NSObject, WKExtendedRuntimeSessionDelegate {
     ) {
         Task { @MainActor in
             Self.log.notice("ended, reason \(reason.rawValue, privacy: .public) \(error?.localizedDescription ?? "", privacy: .public)")
-            ended(extendedRuntimeSession, failed: reason == .error)
+            ended(extendedRuntimeSession, failed: reason != .expired)
         }
     }
 }
