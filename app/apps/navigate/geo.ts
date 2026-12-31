@@ -1,4 +1,4 @@
-import type { Point } from "./route-types";
+import type { Point, Ring } from "./route-types";
 
 export const EARTH_RADIUS_M = 6_371_000;
 const RADIANS = Math.PI / 180;
@@ -88,6 +88,46 @@ export function snapToLine(
     };
   }
   return best;
+}
+
+/** Sampled this finely, and found to have left a roundabout once it runs straight for this long. */
+const RING_STEP_M = 4;
+const RING_STRAIGHT_M = 24;
+/** Straight is each of so many pieces heading the same way: where a ring meets its exit the halves of an S cancel out. */
+const RING_STRAIGHT_PIECES = 3;
+const RING_STRAIGHT_DEG = 6;
+/** Nobody drives around one for longer than this, nor leaves it sooner than this. */
+const RING_MAX_M = 260;
+const RING_MIN_M = 8;
+/** The way around bulges out by at least this, or can't be told: then it is the short way. */
+const RING_BULGE_M = 1.5;
+
+/** How a line goes around the roundabout it enters at a point; null when its shape doesn't show. */
+export function ringAt(line: readonly Point[], cumulative: readonly number[], atMeters: number): Ring | null {
+  const total = cumulative[cumulative.length - 1]!;
+  const enter = pointAlong(line, cumulative, atMeters);
+  const before = pointAlong(line, cumulative, atMeters - RING_STRAIGHT_M);
+  if (haversineMeters(before, enter) < 1) return null;
+  const last = Math.min(total - RING_STRAIGHT_M, atMeters + RING_MAX_M);
+  for (let at = atMeters + RING_MIN_M; at <= last; at += RING_STEP_M) {
+    const here = pointAlong(line, cumulative, at);
+    const out = bearingDegrees(here, pointAlong(line, cumulative, at + RING_STRAIGHT_M));
+    const ahead = Array.from({ length: RING_STRAIGHT_PIECES + 1 }, (_, i) => pointAlong(line, cumulative, at + (i * RING_STRAIGHT_M) / RING_STRAIGHT_PIECES));
+    if (ahead.slice(1).some((point, i) => Math.abs(turnDegrees(out, bearingDegrees(ahead[i]!, point))) > RING_STRAIGHT_DEG)) continue;
+    // Which side of the straight line from way in to way out the road goes by.
+    // The last step may be on the exit road already.
+    const ringEnd = at - RING_STEP_M;
+    const chord = bearingDegrees(enter, pointAlong(line, cumulative, ringEnd));
+    let bulge = 0;
+    for (let on = atMeters + RING_STEP_M; on < ringEnd; on += RING_STEP_M) {
+      const point = pointAlong(line, cumulative, on);
+      const side = haversineMeters(enter, point) * Math.sin(turnDegrees(chord, bearingDegrees(enter, point)) * RADIANS);
+      if (Math.abs(side) > Math.abs(bulge)) bulge = side;
+    }
+    const exitDeg = Math.round(turnDegrees(bearingDegrees(before, enter), out));
+    return { exitDeg, clockwise: Math.abs(bulge) < RING_BULGE_M ? exitDeg < 0 : bulge < 0 };
+  }
+  return null;
 }
 
 /** How sharply a line bends at a point along it, from the direction just before to just after. */

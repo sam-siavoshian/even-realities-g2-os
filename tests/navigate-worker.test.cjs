@@ -10,7 +10,7 @@ const END = CITY.at(-1).at(-1);
 /** The real worker with the phone's sensors and the map services stood in for. */
 async function app({ settings = {}, configured = true } = {}) {
   const posts = [];
-  const gps = { starts: [], stops: 0, activities: [] };
+  const gps = { starts: [], stops: 0, activities: [], efforts: [] };
   const compass = { on: false };
   const asked = [];
   const routedFrom = [];
@@ -24,12 +24,18 @@ async function app({ settings = {}, configured = true } = {}) {
     findRoutes: async (from, _to, mode) => routedFrom.push(from) && parse.parseRoutes(JSON.stringify({ routes: [mapsRoute(CITY, { seconds: { walk: 900, bike: 400, drive: 300 }[mode] })] }), mode),
     transitSeconds: async () => 700, roadSeconds: async () => 300,
   };
+  // Everything here happens at the time of this clock; each fix comes some seconds after the one before.
+  const realNow = Date.now; let nowMs = realNow();
+  Date.now = () => nowMs;
+  const settingsPage = { opened: 0 }; let tellAccess = () => {}; let followZone = 0;
   const env = shellEnv({ settings, globals, native: {
+    'native/time-zone': { followTimeZone: () => { followZone++; } },
     'native/active-display': { getActiveDisplay: () => ({ submitSurfaceFrame: (_pixels, _surface, _x, _y, width, height) => { frames.push([width, height]); } }) },
     'apps/navigate/maps-service': maps,
     'apps/navigate/navigation-sensors': {
       COMPASS_CHANGED: 1, addCompassListener: () => () => {}, setCompassEnabled: (on) => { compass.on = on; }, magneticDeclinationDegrees: () => 0, handleNavigationSensorEvent() {},
-      LocationTracker: class { constructor(callbacks) { gps.callbacks = callbacks; } start(_ms, activity) { gps.starts.push(activity); } stop() { gps.stops++; } setActivity(activity) { gps.activities.push(activity); } },
+      watchLocationAccess: (listener) => { tellAccess = listener; }, openLocationSettings: () => { settingsPage.opened++; },
+      LocationTracker: class { constructor(callbacks) { gps.callbacks = callbacks; } start(_ms, activity) { gps.starts.push(activity); } stop() { gps.stops++; } setActivity(activity, effort) { gps.activities.push(activity); gps.efforts.push(effort); } },
     },
     'native/mapbox': { MAPBOX_TOKEN_SETTING_KEY: 'maps.mapboxApiKey', isMapboxConfigured: () => false },
   } });
@@ -44,7 +50,9 @@ async function app({ settings = {}, configured = true } = {}) {
   await send({ type: 'foreground', windowId: WINDOW, foreground: true, focused: true });
   let call = 0;
   const h = {
-    env, posts, gps, compass, maps, asked, routedFrom, frames, errors, transit, send,
+    env, posts, gps, compass, maps, asked, routedFrom, frames, errors, transit, send, settingsPage, zoneFollowers: () => followZone,
+    pass: (ms) => { nowMs += ms; },
+    access: async (access) => { tellAccess(access); await flush(); },
     say: (text) => send({ type: 'text-input', windowId: WINDOW, text }),
     press: async (...types) => { for (const type of types) await send({ type: 'input', windowId: WINDOW, event: { type }, frameId: 1, focused: true }); },
     tool: async (name, args = {}) => {
@@ -52,13 +60,13 @@ async function app({ settings = {}, configured = true } = {}) {
       await send({ type: 'tool-call', callId, windowId: WINDOW, name, args });
       return posts.find((message) => message.type === 'tool-result' && message.callId === callId)?.result;
     },
-    fix: async (fix) => { gps.callbacks.onLocation({ ...fix, timestampMs: Date.now() }); await flush(); },
+    fix: async (fix, afterMs = 10_000) => { nowMs += afterMs; gps.callbacks.onLocation({ ...fix, timestampMs: nowMs }); await flush(); },
     /** Answered later than the call: see `result`. */
     ask: (name, args) => send({ type: 'tool-call', callId: 'late', windowId: WINDOW, name, args }),
     result: () => posts.find((message) => message.type === 'tool-result' && message.callId === 'late')?.result,
     of: (type) => posts.filter((message) => message.type === type),
     status: async () => (await h.tool('route_status')).content,
-    close: () => send({ type: 'close-window', windowId: WINDOW }),
+    close: async () => { await send({ type: 'close-window', windowId: WINDOW }); Date.now = realNow; },
   };
   return h;
 }
@@ -102,10 +110,11 @@ test('a dark display wakes for a turn, once per warning, and a lit one is left a
 test('the display is held near a turn and over a walking map, not over a driving map', async (t) => {
   const holds = (h) => h.of('set-keeps-screen-on').at(-1)?.on ?? false;
   const walk = await app(); t.after(walk.close);
-  await walk.fix(START); await walk.tool('start_route', { query: 'museum', profile: 'walking' }); assert.equal(holds(walk), false);
+  await walk.fix(START); await walk.tool('start_route', { query: 'museum', profile: 'walking' });
+  assert.equal(holds(walk), true, 'the first instruction is read'); await walk.fix(START); assert.equal(holds(walk), false);
   await walk.press('scroll-up'); assert.equal(holds(walk), true); assert.equal(walk.compass.on, true);
   await walk.press('double-click'); assert.equal(holds(walk), false); assert.equal(walk.compass.on, false);
-  await walk.fix(near(20, 1.4)); assert.equal(holds(walk), true);
+  await walk.fix(near(20, 1.4), 340_000); assert.equal(holds(walk), true);
 
   const drive = await app(); t.after(drive.close);
   await drive.fix(START); await drive.tool('start_route', { query: 'museum', profile: 'driving' });
@@ -126,10 +135,8 @@ test('leaving the route finds a new one from where the wearer is', async (t) => 
   const h = await app(); t.after(h.close);
   await h.fix(START); await h.tool('start_route', { query: 'museum', profile: 'walking' });
   const { length } = h.routedFrom;
-  const base = Date.now(); const realNow = Date.now;
-  t.after(() => { Date.now = realNow; });
   const astray = track([[-200, 0], [-400, 0]], 1.4);
-  for (let i = 0; i < 12; i++) { Date.now = () => base + i * 1000; await h.fix(astray[i]); }
+  for (const fix of astray.slice(0, 12)) await h.fix(fix, 1000);
   assert.equal(h.routedFrom.length, length + 1, 'asked again, once');
   assert.ok(Math.abs(h.routedFrom.at(-1)[0] - astray[8].longitude) < 5e-5);
 });
@@ -182,9 +189,9 @@ test('home is a name to go to, in either language', async (t) => {
 
 /** Time only passes by `later`. */
 async function waiting(t) {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_790_000_000_000 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const h = await app(); t.after(h.close);
-  return Object.assign(h, { later: async (seconds) => { t.mock.timers.tick(seconds * 1000); await flush(); } });
+  return Object.assign(h, { later: async (seconds) => { h.pass(seconds * 1000); t.mock.timers.tick(seconds * 1000); await flush(); } });
 }
 
 test('a slow first fix keeps GPS on, and the route still starts by itself', async (t) => {
@@ -258,4 +265,93 @@ test('a lookup that fails is logged without where the wearer is or wants to go',
   h.maps.searchPlaces = async () => { throw new Error('Mapbox search failed (HTTP 422: "Museum" near 37.77,-122.41).'); };
   await h.say('museum'); await h.fix(START);
   assert.deepEqual(log.mock.calls.map((call) => call.arguments.join()), ['navigate lookup failed: Error, HTTP 422']);
+});
+
+const isDark = (h) => h.of('sleep-window').length;
+const drive = async (t, options) => {
+  const h = await app(options); t.after(h.close);
+  await h.fix(START); await h.tool('start_route', { query: 'museum', profile: 'driving' });
+  return h;
+};
+/** A long straight road before the first turn. */
+const LONG = [['', [0, 0], [0, 0]], ['Take exit 12 onto Hill Rd', [0, 0], [0, 16_000]], ['The destination is on your left', [0, 16_000], [300, 16_300]]];
+const longDrive = async (t, options) => {
+  const h = await app(options); t.after(h.close);
+  const parse = h.env.load('apps/navigate/mapkit-parse');
+  h.maps.findRoutes = async () => parse.parseRoutes(JSON.stringify({ routes: [mapsRoute(LONG)] }), 'drive');
+  await h.fix(START); await h.tool('start_route', { query: 'museum', profile: 'driving' });
+  return h;
+};
+const onLong = (meters) => track([[0, meters], [0, meters + 40]], 30)[0];
+
+test('the display belongs to the directions during a trip, and is given back after it', async (t) => {
+  const h = await drive(t);
+  assert.deepEqual(h.of('set-immersive').map((message) => message.on), [true]);
+  assert.deepEqual(h.of('publish-state').map((message) => [message.key, message.state]), [['navigate.trip', WINDOW]]);
+  await h.tool('stop_route');
+  assert.equal(h.of('set-immersive').at(-1).on, false); assert.equal(h.of('publish-state').at(-1).state, null);
+  assert.equal(h.zoneFollowers(), 1, 'arrival times follow the time zone');
+});
+
+test('with ten miles to go it goes dark once the instruction is read, and is back in time for the exit', async (t) => {
+  const h = await longDrive(t);
+  await h.fix(onLong(30), 1000); assert.equal(isDark(h), 0, 'being read');
+  await h.fix(onLong(330)); assert.equal(isDark(h), 1);
+  await h.send({ type: 'screen', on: false });
+  for (let meters = 630; meters < 14_300; meters += 300) await h.fix(onLong(meters));
+  assert.equal(h.of('wake-window').length, 0, 'nothing on the way'); assert.ok(h.gps.efforts.includes('relaxed'));
+  await h.fix(onLong(14_600)); assert.deepEqual(h.of('wake-window').map((message) => message.passing), [true]);
+  assert.equal(h.gps.efforts.at(-1), 'precise');
+  await h.send({ type: 'screen', on: true });
+  for (const meters of [14_900, 15_200, 15_500, 15_800]) await h.fix(onLong(meters));
+  assert.equal(isDark(h), 1, 'never dark with the exit near'); assert.equal(h.of('set-keeps-screen-on').at(-1).on, true);
+});
+
+test('a look at the dark display shows the directions for a moment, even on another page', async (t) => {
+  const h = await longDrive(t); await h.fix(onLong(330));
+  await h.press('scroll-down'); await h.send({ type: 'screen', on: false }); await h.send({ type: 'screen', on: true });
+  await h.fix(onLong(360), 1000); assert.equal(isDark(h), 1);
+  await h.press('double-click'); assert.equal(h.of('yield-focus').length, 1, 'the directions are the first page again');
+  h.pass(20_000); await h.fix(onLong(990)); assert.equal(isDark(h), 2);
+});
+
+test('it does not darken what the wearer is using, nor another app', async (t) => {
+  const h = await longDrive(t); await h.fix(onLong(330)); const before = isDark(h);
+  await h.send({ type: 'screen', on: false }); await h.send({ type: 'screen', on: true });
+  await h.send({ type: 'foreground', windowId: WINDOW, foreground: false, focused: false });
+  await h.fix(onLong(630)); await h.fix(onLong(930)); assert.equal(isDark(h), before, 'another app is in front');
+  await h.send({ type: 'foreground', windowId: WINDOW, foreground: true, focused: true });
+  await h.press('short-then-long-press'); await h.fix(onLong(1230)); assert.equal(isDark(h), before, 'the menu is open');
+});
+
+test('"Keep directions on" holds the display all the way', async (t) => {
+  const h = await longDrive(t, { settings: { 'navigate.keepOn': true } });
+  for (const meters of [330, 630, 930]) await h.fix(onLong(meters));
+  assert.equal(isDark(h), 0); assert.equal(h.of('set-keeps-screen-on').at(-1).on, true);
+});
+
+test('a dark display also comes back off the route, on arrival and when GPS is lost', async (t) => {
+  const wakes = (h) => h.of('wake-window').length;
+  const astray = await longDrive(t); await astray.fix(onLong(330)); await astray.send({ type: 'screen', on: false });
+  for (const fix of track([[0, 700], [900, 700]], 13).slice(0, 12)) await astray.fix(fix, 1000);
+  assert.ok(wakes(astray) >= 1, 'off the route');
+
+  const there = await drive(t); await there.fix(near(300, 13)); await there.send({ type: 'screen', on: false });
+  await there.fix(track([[400, 790], [400, 800]], 3)[0], 60_000); await there.fix(track([[400, 799], [400, 800]], 0.5)[0], 1000);
+  assert.ok(wakes(there) >= 1, 'there');
+
+  const lost = await longDrive(t); await lost.fix(onLong(330)); await lost.send({ type: 'screen', on: false });
+  lost.pass(16_000); await new Promise((resolve) => setTimeout(resolve, 1100)); assert.equal(wakes(lost), 1, 'no GPS');
+});
+
+test('what Settings lack is one quiet row, never a question; the way goes on when it is there', async (t) => {
+  const h = await app(); t.after(h.close);
+  const reach = async () => { for (let i = 0; i < 9; i++) await h.press('scroll-down'); await h.press('click'); };
+  await h.access('in-use'); assert.equal(h.settingsPage.opened, 0, 'nothing is asked');
+  await reach(); assert.equal(h.settingsPage.opened, 1);
+  await h.access('always'); await h.press('double-click'); assert.equal(h.of('yield-focus').length, 1, 'back home by itself');
+
+  await h.say('museum'); await h.access('denied'); h.gps.callbacks.onError('off', 'denied'); await flush();
+  const { length } = h.gps.starts; await h.access('always'); assert.equal(h.gps.starts.length, length + 1, 'looked up again without a press');
+  await h.fix(START); assert.deepEqual(h.asked, ['museum']);
 });

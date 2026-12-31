@@ -1,4 +1,4 @@
-import type { Maneuver, Turn } from "./route-types";
+import type { Maneuver, Side, Turn } from "./route-types";
 
 const ORDINALS = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
 
@@ -7,6 +7,8 @@ const SLIGHT_BEND = 25;
 const PLAIN_BEND = 50;
 const SHARP_BEND = 125;
 const UTURN_BEND = 165;
+/** Bends closer to a full about-turn than this don't say which way around. */
+const UTURN_SIDE_BEND = 175;
 
 /** What Apple Maps calls a way without a name; the turn itself says more. */
 const NAMELESS = /^(?:sidewalk|crosswalk|path|footpath|walkway|road|street|trail|bike path)$/i;
@@ -15,10 +17,25 @@ const NAMELESS = /^(?:sidewalk|crosswalk|path|footpath|walkway|road|street|trail
 export function turnFromBend(bendDeg: number): Turn {
   const size = Math.abs(bendDeg);
   if (size < SLIGHT_BEND) return "straight";
-  if (size >= UTURN_BEND) return "uturn";
+  if (size >= UTURN_BEND) return uturn(bendDeg);
   const side = bendDeg < 0 ? "left" : "right";
   if (size < PLAIN_BEND) return `slight-${side}`;
   return size < SHARP_BEND ? side : `sharp-${side}`;
+}
+
+/** Around to the left, as where traffic keeps right, unless the road says otherwise. */
+function uturn(bendDeg: number): Turn {
+  return bendDeg > 0 && bendDeg < UTURN_SIDE_BEND ? "uturn-right" : "uturn-left";
+}
+
+/** The arrival, from the last instruction: "The destination is on your left". */
+export function readArrival(instruction: string): Turn {
+  const side = sideIn(instruction.toLowerCase());
+  return side ? `arrive-${side}` : "arrive";
+}
+
+function sideIn(lower: string): Side | null {
+  return /\bleft\b/.test(lower) ? "left" : /\bright\b/.test(lower) ? "right" : null;
 }
 
 /**
@@ -33,19 +50,27 @@ export function readInstruction(instruction: string, bendDeg: number): Pick<Mane
   const lower = text.toLowerCase();
   const street = placeName(text);
   const roundabout = /roundabout|rotary|traffic circle/.test(lower);
+  // Its exit was told on the way in.
+  if (/\bexit the (?:roundabout|rotary|traffic circle)/.test(lower)) return null;
   if (roundabout) {
     const exit = ORDINALS.findIndex((word) => lower.includes(`${word} exit`));
     return { turn: "roundabout", street, exit: exit < 0 ? null : exit + 1 };
   }
   if (/\bstairs\b|\bescalator\b|\belevator\b/.test(lower)) return { turn: "stairs", street: capitalize(text), exit: null };
-  if (/turn around|u-turn/.test(lower)) return { turn: "uturn", street, exit: null };
-  const side = /\bleft\b/.test(lower) ? "left" : /\bright\b/.test(lower) ? "right" : null;
+  // A street can be called anything: what to do is said before its name.
+  const action = lower.split(/\b(?:onto|on to|toward|towards)\b/)[0]!;
+  const side = sideIn(action);
+  if (/turn around|u-turn/.test(action)) return { turn: side ? `uturn-${side}` : uturn(bendDeg), street, exit: null };
+  // Joining is from the slow lane, leaving is into it, unless the words or a clear bend say otherwise.
+  const bendSide: Side | null = Math.abs(bendDeg) < SLIGHT_BEND ? null : bendDeg < 0 ? "left" : "right";
+  if (/\bmerge\b/.test(action)) return { turn: `merge-${side ?? bendSide ?? "left"}`, street, exit: null };
+  if (/\bexit\b|\bramp\b/.test(action)) return { turn: `exit-${side ?? bendSide ?? "right"}`, street, exit: null };
   if (side) {
-    const turn: Turn = /\bsharp\b/.test(lower) ? `sharp-${side}`
-      : /\bslight\b|\bkeep\b|\bbear\b|\bexit\b|\bmerge\b/.test(lower) ? `slight-${side}` : side;
+    const turn: Turn = /\bsharp\b/.test(action) ? `sharp-${side}`
+      : /\bkeep\b|\bstay\b|\bfork\b/.test(action) ? `keep-${side}`
+      : /\bslight\b|\bslightly\b|\bbear\b/.test(action) ? `slight-${side}` : side;
     return { turn, street, exit: null };
   }
-  if (/\bexit\b/.test(lower)) return { turn: bendDeg < 0 && Math.abs(bendDeg) >= SLIGHT_BEND ? "slight-left" : "slight-right", street, exit: null };
   const turn = turnFromBend(bendDeg);
   return turn === "straight" ? null : { turn, street, exit: null };
 }
@@ -59,6 +84,10 @@ function placeName(text: string): string {
   return [exit ? `Exit ${exit}` : "", NAMELESS.test(road) ? "" : road].filter(Boolean).join(" · ");
 }
 
+export function isArrival(turn: Turn): boolean {
+  return turn === "arrive" || turn === "arrive-left" || turn === "arrive-right";
+}
+
 function capitalize(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
@@ -66,14 +95,23 @@ function capitalize(text: string): string {
 /** What to say for a turn onto something without a name. */
 export const TURN_LABELS: Record<Turn, string> = {
   straight: "Go straight",
-  "slight-left": "Keep left",
+  "slight-left": "Slight left",
   left: "Turn left",
   "sharp-left": "Sharp left",
-  "slight-right": "Keep right",
+  "slight-right": "Slight right",
   right: "Turn right",
   "sharp-right": "Sharp right",
-  uturn: "Turn around",
+  "uturn-left": "Make a U-turn",
+  "uturn-right": "Make a U-turn",
+  "keep-left": "Keep left",
+  "keep-right": "Keep right",
+  "merge-left": "Merge left",
+  "merge-right": "Merge right",
+  "exit-left": "Exit left",
+  "exit-right": "Exit right",
   roundabout: "Roundabout",
   stairs: "Stairs",
   arrive: "Arrive",
+  "arrive-left": "Arrive, on the left",
+  "arrive-right": "Arrive, on the right",
 };

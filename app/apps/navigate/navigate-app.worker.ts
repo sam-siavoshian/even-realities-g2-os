@@ -13,12 +13,13 @@ import { getDefaultSmallFont } from "../../graphics/ui-fonts";
 import { scaledUi } from "../../graphics/ui-scale";
 import { getActiveDisplay } from "../../native/active-display";
 import * as frameTimings from "../../native/frame-timings";
-import type { LocationErrorCode } from "../../native/location-types";
+import type { LocationAccess, LocationErrorCode, TrackingActivity, TrackingEffort } from "../../native/location-types";
 import { MAPBOX_TOKEN_SETTING_KEY } from "../../native/mapbox";
 import { openUrlOnPhone } from "../../native/open-url";
 import { onSettingsStoreChanged } from "../../native/settings-store";
+import { followTimeZone } from "../../native/time-zone";
 import {
-  DISTANCE_UNIT_SETTING_KEY, enumSettingMenuItem, navigateDisplayLayoutSetting, navigateRememberRecentSetting, TIME_FORMAT_SETTING_KEY,
+  DISTANCE_UNIT_SETTING_KEY, enumSettingMenuItem, navigateDisplayLayoutSetting, navigateKeepOnSetting, navigateRememberRecentSetting, TIME_FORMAT_SETTING_KEY,
 } from "../../ui/dashboard-settings";
 import type { InputEvent } from "../../ui/gestures";
 import { drawToggleMenuItem, submenuItem, type MenuItem } from "../../ui/menu";
@@ -37,12 +38,12 @@ import { savedNameFor } from "./farsi-query";
 import { formatDistance, formatDuration, formatTime } from "./format";
 import { HeadHeading } from "./head-heading";
 import { TURN_LABELS } from "./instruction";
-import { drawTurn } from "./maneuver-icons";
+import { drawSign } from "./maneuver-icons";
 import { findRoutes, mapsProblem, roadSeconds, searchPlaces, transitSeconds } from "./maps-service";
 import { lastMode, rankModes, rememberMode } from "./mode-choice";
 import { NavigateError, toNavigateError } from "./navigate-error";
 import { NAVIGATE_TOOLS } from "./navigate-tools-spec";
-import { handleNavigationSensorEvent, LocationTracker, type TrackedLocation } from "./navigation-sensors";
+import { handleNavigationSensorEvent, LocationTracker, openLocationSettings, watchLocationAccess, type TrackedLocation } from "./navigation-sensors";
 import { CATEGORIES, mergeResults, searchQueries, type Category } from "./place-search";
 import { drawWearer, followBearing, paintFollowMap, paintWholeMap, ZOOM_LIMIT } from "./route-map";
 import { TRAVEL_MODES, type Place, type Point, type RoadMode, type Route, type TravelMode } from "./route-types";
@@ -52,12 +53,12 @@ import { StreetMap } from "./street-map";
 import { fetchDeparture, planTransit, type RideLeg, type TransitTrip } from "./transit";
 import { TransitJourney } from "./transit-journey";
 import { drawTravelIcon, MODE_ICONS, VEHICLE_ICONS } from "./travel-icons";
+import { NAVIGATE_TRIP_STATE } from "./trip-state";
 import { fixPoint, pointOf, type Guidance, type StepRow, type Trip, type TripServices } from "./trip";
 
 declare const global: any;
 
 const LOCATION_INTERVAL_MS = 1_000;
-const TICK_MS = 1_000;
 /**
  * How long the tracker stays on waiting for a first fix. A GPS receiver
  * starting cold has to listen without interruption until it has the
@@ -73,6 +74,12 @@ const SLOW_FIX_HINT_MS = 10_000;
  * routing that follow a fix.
  */
 const TOOL_FIX_WAIT_MS = 10_000;
+/** A trip goes by where the wearer is now; planning one can do with less. */
+const TRIP_FIX_MAX_AGE_MS = 10_000;
+/** A new instruction is read in this time; then the display may go dark until it matters. */
+const GLANCE_MS = 8_000;
+/** The wearer is using the app until this long after the last input. */
+const HANDS_ON_MS = 10_000;
 /** As long as it takes to get the phone out and open the app. */
 const OPEN_PHONE_TIMEOUT_MS = 120_000;
 /** A fix older than this is not where the wearer is now: iOS and Android both start with the last one they had. */
@@ -113,7 +120,8 @@ type ListView = {
 type PageView =
   | ListView
   | { kind: "busy"; title: string; hint: string }
-  | { kind: "error"; error: NavigateError; retry: () => void }
+  /** Retry is for a click; resume is for when what was in the way is gone. */
+  | { kind: "error"; error: NavigateError; retry: () => void; resume?: () => void }
   | { kind: "guidance" }
   | { kind: "map"; isWhole: boolean; zoom: number }
   | { kind: "around"; zoom: number };
@@ -129,8 +137,18 @@ let lastFix: TrackedLocation | null = null;
 /** Why there is no position, while there is something in the way. */
 let locationProblem: NavigateError | null = null;
 let isTracking = false;
-let ticker: ReturnType<typeof setInterval> | null = null;
+let ticker: ReturnType<typeof setTimeout> | null = null;
 let keepsScreenOn = false;
+let isImmersive = false;
+let publishedTrip: string | null = null;
+/** What the phone's Settings allow; null until it is known, and on Android. */
+let access: LocationAccess | null = null;
+/** The instruction last seen coming up, and how long it is given to be read. */
+let instruction = "";
+let glanceUntilMs = 0;
+let lastInputAtMs = 0;
+/** The display was asked to go dark, and hasn't been lit since. */
+let isSleepAsked = false;
 let trayKey = "";
 /** Tells the latest call to start a route from one overtaken meanwhile. */
 let startSerial = 0;
@@ -146,8 +164,9 @@ const tracker = new LocationTracker({
   onLocation: (fix) => receiveFix(fix),
   onError: (_message: string, code?: LocationErrorCode) => {
     isTracking = false;
-    locationProblem = new NavigateError(code === "denied" ? "denied" : "no-gps");
+    locationProblem = new NavigateError(code === "denied" || code === "imprecise" ? code : "no-gps");
     for (const waiter of takeFixWaiters()) waiter.reject(locationProblem);
+    if (trip && !trip.arrived) services.alert();
     changed();
   },
   onWaitingForPhone: () => {
@@ -177,7 +196,8 @@ const services: TripServices = {
     // Whoever is looking at something else keeps it; the tray icon shows the turn there.
     if (screenOn || !window) return;
     if (topPage()?.kind !== "map") pages = [{ kind: "guidance" }];
-    post({ type: "wake-window", windowId: window.windowId });
+    startGlance();
+    post({ type: "wake-window", windowId: window.windowId, passing: true });
   },
 };
 
@@ -190,6 +210,8 @@ onSettingsStoreChanged((key) => {
     || key === DISTANCE_UNIT_SETTING_KEY || key === TIME_FORMAT_SETTING_KEY;
   if (isOurs) render();
 });
+// Arrival times are told in the time where the wearer is.
+followTimeZone(render);
 
 // The host queues messages until this arrives: posts to a worker whose bundle
 // is still evaluating can be silently dropped (see WorkerAppHost). Top-level
@@ -216,6 +238,7 @@ global.onmessage = (event: { data: WorkerAppMessage }) => {
       };
       pages = [homePage()];
       post({ type: "set-tools", windowId: message.windowId, tools: NAVIGATE_TOOLS });
+      watchLocationAccess(receiveAccess);
       break;
     case "resize-window":
       if (window?.windowId !== message.windowId || sameViewport(window.viewport, message.viewport)) break;
@@ -238,6 +261,8 @@ global.onmessage = (event: { data: WorkerAppMessage }) => {
         break;
       }
       window.focused = message.focused;
+      lastInputAtMs = Date.now();
+      isSleepAsked = false;
       frameTimings.logFrame(message.frameId, `input received in ${message.windowId} worker`);
       handleInput(window, message.event as InputEvent, message.frameId);
       break;
@@ -256,6 +281,7 @@ global.onmessage = (event: { data: WorkerAppMessage }) => {
       break;
     case "foreground":
       if (!window) break;
+      if (message.foreground && !window.foreground) startGlance();
       window.foreground = message.foreground;
       window.focused = message.focused;
       if (message.foreground && trip?.arrived && Date.now() - arrivedAtMs > ARRIVAL_SHOWN_MS) endTrip();
@@ -263,6 +289,10 @@ global.onmessage = (event: { data: WorkerAppMessage }) => {
       break;
     case "screen":
       screenOn = message.on;
+      isSleepAsked = false;
+      if (screenOn) startGlance();
+      // Whatever page was left open, the next look is for the directions.
+      else if (trip && !trip.arrived && topPage()?.kind !== "map" && !editor.isOpen) pages = [{ kind: "guidance" }];
       changed();
       break;
     case "tool-call": {
@@ -318,11 +348,13 @@ function load(title: string, work: (busy: { hint: string }) => Promise<PageView 
   work(busy).then(replace, (error) => {
     const problem = toNavigateError(error);
     if (problem.code === "failed") console.error(`navigate lookup failed: ${errorForLog(error)}`);
-    const retry = (): void => {
+    const resume = (): void => {
       pages = pages.filter((page) => page !== failure);
       load(title, work);
     };
-    const failure: PageView = { kind: "error", error: problem, retry };
+    // On Android there is nothing to wait for, so trying again is the only way to find out.
+    const retry = needsSettings(problem) && access !== null ? askForAccess : resume;
+    const failure: PageView = { kind: "error", error: problem, retry, resume };
     replace(problem.code === "cancelled" ? null : failure);
   });
 }
@@ -361,10 +393,41 @@ function homePage(): ListView {
     }
     out.push({ id: "nearby", icon: "search", title: "Nearby", run: () => push(nearbyPage()) });
     if (streetMap.isAvailable) out.push({ id: "around", icon: "map", title: "Map", run: () => push({ kind: "around", zoom: 0 }) });
+    const missing = access === null ? undefined : ACCESS_ROWS[access];
+    if (missing) out.push({ id: "access", icon: "wrench", ...missing, run: askForAccess });
     return out;
   };
   const page = listPage(rows, () => ({ title: "" }), { forget: () => recentById.get(page.list.selectedItem?.id ?? "") ?? null });
   return page;
+}
+
+/** What the phone's Settings still lack for a trip with the phone in a pocket. */
+const ACCESS_ROWS: Partial<Record<LocationAccess, Pick<Row, "title" | "detail">>> = {
+  "in-use": { title: "Allow location Always", detail: "To start with the phone locked" },
+  imprecise: { title: "Turn on Precise Location", detail: "In the phone's Settings" },
+  denied: { title: "Allow location", detail: "In the phone's Settings" },
+};
+
+/** Settings opens on the phone, at once or when the wearer has unlocked it; the page goes when the access is there. */
+function askForAccess(): void {
+  openLocationSettings();
+  if (topPage()?.kind === "error" && (topPage() as { error: NavigateError }).error.code === "open-settings") return;
+  push({ kind: "error", error: new NavigateError("open-settings"), retry: askForAccess });
+}
+
+const needsSettings = (problem: NavigateError | null): boolean => problem?.code === "denied" || problem?.code === "imprecise";
+
+function receiveAccess(now: LocationAccess): void {
+  const isBetter = now !== access && (now === "always" || now === "in-use");
+  access = now;
+  if (isBetter) {
+    // What was missing may be there: go on where it was missed.
+    pages = pages.filter((page) => page.kind !== "error" || page.error.code !== "open-settings");
+    if (needsSettings(locationProblem)) locationProblem = null;
+    const page = topPage();
+    if (page?.kind === "error" && needsSettings(page.error)) page.resume?.();
+  }
+  changed();
 }
 
 function tokenRows(): Row[] {
@@ -583,7 +646,7 @@ function stepsPage(): ListView {
 
 function stepRow(step: StepRow, index: number): Row {
   const id = String(index);
-  if (step.kind === "turn") return { id, turn: step.turn, title: step.label, value: formatDistance(step.meters) };
+  if (step.kind === "turn") return { id, sign: step.sign, title: step.label, value: formatDistance(step.meters) };
   if (step.kind === "walk") return { id, icon: "walk", title: step.label, detail: formatDistance(step.meters), value: formatDuration(step.seconds) };
   const { ride } = step;
   return {
@@ -603,7 +666,7 @@ function receiveFix(fix: TrackedLocation): void {
   if (!isFresh(fix)) return;
   locationProblem = null;
   for (const waiter of takeFixWaiters()) waiter.resolve(fix);
-  trip?.onFix(fix);
+  if (Date.now() - fix.timestampMs < TRIP_FIX_MAX_AGE_MS) trip?.onFix(fix);
   changed();
 }
 
@@ -647,8 +710,11 @@ function takeFixWaiters(): FixWaiter[] {
 
 function changed(): void {
   if (trip?.arrived && !arrivedAtMs) arrivedAtMs = Date.now();
+  noteInstruction();
   reconcileTracking();
   reconcileTicker();
+  reconcileImmersive();
+  publishTrip();
   const top = topPage();
   heading.setEnabled(window !== null && window.foreground && screenOn && (top?.kind === "around" || (top?.kind === "map" && !top.isWhole)));
   reconcileScreen();
@@ -662,54 +728,108 @@ function reconcileTracking(): void {
   const isWanted = isUnderWay || fixWaiters.length > 0
     || (isVisible && pages.some((page) => page.kind === "around" || (page.kind === "list" && page.isPlanning)));
   const activity = isUnderWay ? trip!.activity : "walk";
+  const effort = isUnderWay ? trip!.effort : "precise";
   if (!isWanted) {
     if (isTracking) tracker.stop();
     isTracking = false;
     locationProblem = null;
-  } else if (isTracking) tracker.setActivity(activity);
+  } else if (isTracking) tuneTracker(activity, effort);
   else if (!(isUnderWay && locationProblem)) {
     // A trip whose location was refused waits for the wearer to ask again.
     isTracking = true;
+    tuned = `${activity}:precise`;
     tracker.start(LOCATION_INTERVAL_MS, activity);
+    tuneTracker(activity, effort);
   }
 }
 
+/** What the tracker was last told: this is looked at with every fix. */
+let tuned = "";
+
+function tuneTracker(activity: TrackingActivity, effort: TrackingEffort): void {
+  const wanted = `${activity}:${effort}`;
+  if (wanted === tuned) return;
+  tuned = wanted;
+  tracker.setActivity(activity, effort);
+}
+
+/** The trip says how soon it wants to look again: more often with a turn coming up. */
 function reconcileTicker(): void {
   const isWanted = trip !== null && !trip.arrived;
-  if (isWanted && !ticker) {
-    ticker = setInterval(() => {
-      trip?.tick();
-      render();
-    }, TICK_MS);
-  } else if (!isWanted && ticker) {
-    clearInterval(ticker);
+  if (!isWanted) {
+    if (ticker) clearTimeout(ticker);
     ticker = null;
-  }
+  } else ticker ??= setTimeout(() => {
+    ticker = null;
+    trip?.tick();
+    changed();
+  }, trip!.tickMs);
+}
+
+/** On the way everything else on the display is a distraction. */
+function reconcileImmersive(): void {
+  const wanted = trip !== null;
+  if (!window || wanted === isImmersive) return;
+  isImmersive = wanted;
+  post({ type: "set-immersive", windowId: window.windowId, on: wanted });
+}
+
+/** Lets a look at the dark display bring up the directions (see trip-state.ts). */
+function publishTrip(): void {
+  const now = window && trip && !trip.arrived ? window.windowId : null;
+  if (now === publishedTrip) return;
+  publishedTrip = now;
+  post({ type: "publish-state", key: NAVIGATE_TRIP_STATE, state: now });
+}
+
+function startGlance(): void {
+  glanceUntilMs = Date.now() + GLANCE_MS;
+  isSleepAsked = false;
+}
+
+/** What comes after a turn is shown for a moment before the display goes dark. */
+function noteInstruction(): void {
+  const now = trip?.instruction ?? "";
+  if (now === instruction) return;
+  instruction = now;
+  startGlance();
 }
 
 /**
- * Whether the display must not time out: with something to do right ahead in
- * any mode, and with a map in front on foot or by bike. By car the map goes
- * dark like everything else, until the next turn lights it up again.
+ * Whether the display must not time out: with something to do ahead in any
+ * mode, while a new instruction is read, and with a map in front on foot or by
+ * bike. By car the map goes dark like everything else. With nothing to do for
+ * a good while the directions go dark by themselves, until services.alert.
  */
 function reconcileScreen(): void {
   const top = topPage();
   const isMapInHand = top?.kind === "around" || (top?.kind === "map" && trip !== null && !trip.arrived && trip.activity !== "drive" && trip.activity !== "ride");
-  const wanted = window !== null && (isMapInHand || (trip?.needsAttention() ?? false));
+  const isGuiding = top?.kind === "guidance" && trip !== null;
+  const isRead = Date.now() >= glanceUntilMs;
+  const isKeptOn = isGuiding && !trip!.arrived && (navigateKeepOnSetting.get() || !trip!.isCalm());
+  const wanted = window !== null && (isMapInHand || (trip?.needsAttention() ?? false) || isKeptOn || (isGuiding && !isRead));
+  if (isGuiding && !wanted) askForSleep();
   if (wanted === keepsScreenOn) return;
   keepsScreenOn = wanted;
   if (window) post({ type: "set-keeps-screen-on", windowId: window.windowId, on: wanted });
 }
 
+function askForSleep(): void {
+  if (!window?.foreground || !window.focused || !screenOn || isSleepAsked || window.menu?.isOpen() || editor.isOpen) return;
+  if (Date.now() - lastInputAtMs < HANDS_ON_MS) return;
+  isSleepAsked = true;
+  post({ type: "sleep-window", windowId: window.windowId });
+}
+
 /** The next thing to do stays in sight in every app. */
 function reconcileTray(): void {
   const guidance = trip && !trip.arrived ? trip.guidance() : null;
-  const key = !guidance ? "" : guidance.kind === "turn" ? guidance.turn : "ride" in guidance && guidance.ride ? guidance.ride.vehicle : "message";
+  const key = !guidance ? "" : guidance.kind === "turn" ? JSON.stringify(guidance.sign) : "ride" in guidance && guidance.ride ? guidance.ride.vehicle : "message";
   if (key === trayKey) return;
   trayKey = key;
   if (!guidance) return post({ type: "set-tray-icon", icon: null });
   const icon = new GrayImage(TRAY_ICON_SIZE, TRAY_ICON_SIZE, 0);
-  if (guidance.kind === "turn") drawTurn(icon, 0, 0, TRAY_ICON_SIZE, guidance.turn, BRIGHT);
+  if (guidance.kind === "turn") drawSign(icon, 0, 0, TRAY_ICON_SIZE, guidance.sign, BRIGHT);
   else drawTravelIcon(icon, "ride" in guidance && guidance.ride ? VEHICLE_ICONS[guidance.ride.vehicle] : "compass", 0, 0, TRAY_ICON_SIZE, BRIGHT);
   const { width, height, pixels } = icon.withDrawsBaked();
   post({ type: "set-tray-icon", icon: { width, height, pixels: Array.from(pixels) } });
@@ -807,7 +927,7 @@ function describeTrip(): string {
 function describeGuidance(guidance: Guidance): string {
   switch (guidance.kind) {
     case "turn":
-      return `Next: ${TURN_LABELS[guidance.turn]}${guidance.label === TURN_LABELS[guidance.turn] ? "" : `, ${guidance.label},`} in ${formatDistance(guidance.meters)}. `
+      return `Next: ${TURN_LABELS[guidance.sign.turn]}${guidance.label === TURN_LABELS[guidance.sign.turn] ? "" : `, ${guidance.label},`} in ${formatDistance(guidance.meters)}. `
         + `${formatDistance(guidance.remainingMeters)} and ${formatDuration(guidance.remainingSec)} left, until ${formatTime(Date.now() + guidance.remainingSec * 1000)}.`
         + (guidance.ride ? ` Then ${describeRide(guidance.ride)}.` : "");
     case "wait":
@@ -861,10 +981,16 @@ function click(): void {
       break;
     case "guidance":
       if (trip?.arrived) endTrip();
-      else if (locationProblem && locationProblem.code !== "open-phone") {
-        locationProblem = null;
+      else if (locationProblem) {
+        const { code } = locationProblem;
+        if (code !== "no-gps") openLocationSettings();
+        // Waiting for the phone goes on by itself once it is opened.
+        if (code !== "open-phone") locationProblem = null;
         changed();
       } else push(tripPage());
+      break;
+    case "busy":
+      if (locationProblem?.code === "open-phone") openLocationSettings();
       break;
     case "map":
       page.isWhole = !page.isWhole;
@@ -903,6 +1029,12 @@ function windowMenuItems(): MenuItem[] {
   if (trip) items.push(closeAnd("End route", endTrip));
   items.push(submenuItem("Saved places", (ctx) => ctx.stack.push(new WindowMenuLayer("Saved places", editor.menuItems()))));
   items.push(enumSettingMenuItem(navigateDisplayLayoutSetting));
+  items.push({
+    label: navigateKeepOnSetting.label,
+    onSelect: () => { navigateKeepOnSetting.toggle(); changed(); },
+    render: ({ image, x, y, width, selected }) => drawToggleMenuItem(
+      image, getDefaultSmallFont(), x, y, width, navigateKeepOnSetting.label, navigateKeepOnSetting.get(), selected),
+  });
   items.push({
     label: navigateRememberRecentSetting.label,
     onSelect: () => { if (!navigateRememberRecentSetting.toggle()) clearRecentDestinations(); },

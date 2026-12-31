@@ -1,3 +1,4 @@
+import { type LocationAccess } from '../../native/location-types'
 import { type NavigationSensorEvent } from './navigation-sensors-messages'
 export { LocationTracker, type TrackedLocation } from '../../native/location-tracker'
 export { addCompassListener, setCompassEnabled, COMPASS_CHANGED, type CompassEvent } from '../../native/compass'
@@ -8,6 +9,10 @@ export function magneticDeclinationDegrees(latitude: number, longitude: number):
     cached = { latitude, longitude, degrees: calculate(latitude, longitude) }
   return cached.degrees
 }
+
+/** Android starts tracking behind a locked phone by itself, and asks for what is missing when the app opens. */
+export function watchLocationAccess(_listener: (access: LocationAccess) => void): void {}
+export function openLocationSettings(): void {}
 
 /** Android delivers native callbacks directly on the worker's Looper. */
 export function handleNavigationSensorEvent(_event: NavigationSensorEvent): void {}

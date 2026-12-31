@@ -1661,6 +1661,15 @@ export const navigateRememberRecentSetting = new ConfigSettingBoolean({
     "Keep a short list of places you have navigated to, offered as destinations on the Navigate app's start page. Turning this off clears the list.",
 });
 
+export const navigateKeepOnSetting = new ConfigSettingBoolean({
+  id: "navigate-keep-on",
+  label: "Keep directions on",
+  storageKey: "navigate.keepOn",
+  defaultValue: false,
+  description:
+    "Keep the display on for the whole route. Off, it goes dark when there is nothing to do for a while, and comes back before the next turn.",
+});
+
 /**
  * Custom named destinations beyond Home and Work, as a JSON array of
  * {id, name, address}. Managed inside the Navigate app (its context menu),

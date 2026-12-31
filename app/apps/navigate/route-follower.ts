@@ -1,6 +1,7 @@
 /**
- * Follows a route by GPS: where along it the wearer is, what comes next, and
- * whether they left it. Pure geometry; asking for a new route is the app's job.
+ * Follows a route by GPS: where along it the wearer is, also between two
+ * fixes, what comes next, and whether they left it. Pure geometry, no network;
+ * asking for a new route is the app's job.
  */
 import type { TrackedLocation } from "../../native/location-types";
 import { cumulativeMeters, haversineMeters, pointAlong, snapToLine, turnDegrees, type Snap } from "./geo";
@@ -10,6 +11,10 @@ type FollowProfile = {
   /** This far from the line, for this long, is off the route. */
   offRouteMeters: number;
   offRouteMs: number;
+  /** Long enough when they are plainly going another way. */
+  leavingMs: number;
+  /** Over how long getting away from the road is judged: on foot GPS wobbles more in a second than one walks. */
+  leavingWindowMs: number;
   /** This close to the end is there. */
   arriveMeters: number;
   /** Going back this far along the line is the wrong way, not GPS noise. */
@@ -18,11 +23,15 @@ type FollowProfile = {
   headingMinMps: number;
   /** A speed to go by until GPS reports one. */
   usualMps: number;
+  /** Nobody gets around faster than this: a fix that says so is wrong. */
+  topMps: number;
+  /** Without a fix the wearer is taken to go on as before for this long. */
+  predictMs: number;
 };
 const PROFILES: Record<RoadMode, FollowProfile> = {
-  walk: { offRouteMeters: 30, offRouteMs: 8_000, arriveMeters: 18, reverseMeters: 35, headingMinMps: 0.8, usualMps: 1.3 },
-  bike: { offRouteMeters: 35, offRouteMs: 6_000, arriveMeters: 25, reverseMeters: 50, headingMinMps: 2, usualMps: 4.5 },
-  drive: { offRouteMeters: 45, offRouteMs: 4_000, arriveMeters: 40, reverseMeters: 70, headingMinMps: 3, usualMps: 13 },
+  walk: { offRouteMeters: 30, offRouteMs: 8_000, leavingMs: 5_000, leavingWindowMs: 6_000, arriveMeters: 18, reverseMeters: 35, headingMinMps: 0.8, usualMps: 1.3, topMps: 8, predictMs: 3_000 },
+  bike: { offRouteMeters: 35, offRouteMs: 6_000, leavingMs: 2_000, leavingWindowMs: 2_000, arriveMeters: 25, reverseMeters: 50, headingMinMps: 2, usualMps: 4.5, topMps: 25, predictMs: 4_000 },
+  drive: { offRouteMeters: 45, offRouteMs: 4_000, leavingMs: 2_000, leavingWindowMs: 1_000, arriveMeters: 40, reverseMeters: 70, headingMinMps: 3, usualMps: 13, topMps: 75, predictMs: 120_000 },
 };
 
 /** A fix vaguer than this says too little to move the guidance or to call anyone lost. */
@@ -34,6 +43,20 @@ const OFF_ROUTE_FIXES = 3;
 /** Heading this far from the road's direction, a little away from it, is a wrong turn being taken. */
 const WRONG_TURN_DEG = 60;
 const WRONG_TURN_MIN_METERS = 15;
+/** So is getting away from the road by this much of every meter covered: past a missed turn, say. */
+const LEAVING_SHARE = 0.5;
+/** By itself that takes a distance GPS is hardly ever wrong by: this many times its accuracy. */
+const LEAVING_MARGIN = 2.6;
+const COMING_BACK_M = 1;
+/** A jump GPS makes beyond what its own accuracy explains; it is believed once this many fixes in a row agree. */
+const JUMP_SLACK_M = 20;
+const JUMP_FIXES = 3;
+/** How far off, in m/s, the speed GPS gives is as a measure of the way made between two fixes. */
+const SPEED_ERROR_MPS = 1;
+/** GPS is never better than this, whatever it says. */
+const BEST_ACCURACY_M = 3;
+/** A fix this many times further along than speed and accuracy allow is taken as it is: the wearer rejoined elsewhere. */
+const GATE = 3;
 /** What moving against a road's direction costs in meters when choosing between two that lie side by side. */
 const OPPOSITE_PENALTY_M = 40;
 const HALF_TURN_DEG = 180;
@@ -48,8 +71,8 @@ const UNPASSED_METERS = 25;
 const PARKED_METERS = 90;
 const PARKED_MPS = 0.6;
 const PARKED_MS = 8_000;
-/** Without GPS (a tunnel) guidance goes on at the last speed for this long, if that was a real speed. */
-const COAST_MAX_MS = 120_000;
+/** Longer than a moment, only a car that was really moving is taken to go on (a tunnel); others may just have stopped. */
+const MOMENT_MS = 3_000;
 const COAST_MIN_MPS = 3;
 
 export type RouteProgress = {
@@ -73,10 +96,17 @@ export class RouteFollower {
   private along = 0;
   private furthest = 0;
   private nextIndex = 0;
-  private strayingSince: { atMs: number; fixes: number } | null = null;
+  /** Since when the fixes say another way, and how many of them say so plainly. */
+  private straying: { atMs: number; fixes: number; plain: number } | null = null;
+  /** How far from the route the last fixes were, oldest first. */
+  private crossTracks: { atMs: number; meters: number }[] = [];
+  /** How uncertain `along` is, in square meters. */
+  private variance = Infinity;
+  private lastPosition: { point: Point; accuracy: number } | null = null;
+  private jumps = 0;
   private stoppedSince: number | null = null;
   private speed: number;
-  private lastFixMs = 0;
+  private lastFixMs: number | null = null;
   /** Real over planned time, from a fresh estimate on the way (traffic). */
   private pace = 1;
   private last: RouteProgress | null = null;
@@ -89,7 +119,7 @@ export class RouteFollower {
   }
 
   get lastFixAtMs(): number {
-    return this.lastFixMs;
+    return this.lastFixMs ?? -Infinity;
   }
 
   /** The maneuver after the next one, or null. */
@@ -111,44 +141,112 @@ export class RouteFollower {
   /** Take in a fix; null while GPS is too vague to say anything. */
   update(fix: TrackedLocation): RouteProgress | null {
     const accuracy = fix.accuracyMeters ?? 0;
-    if (accuracy > USABLE_ACCURACY_M) return this.last;
     const position: Point = [fix.longitude, fix.latitude];
-    const gapSec = this.lastFixMs ? Math.max(0, (fix.timestampMs - this.lastFixMs) / 1000) : 0;
+    if (accuracy > USABLE_ACCURACY_M || fix.timestampMs < this.lastFixAtMs) return this.last;
+    const gapSec = this.lastFixMs !== null ? (fix.timestampMs - this.lastFixMs) / 1000 : 0;
+    if (this.isJump(position, accuracy, gapSec)) return this.last;
+    this.lastPosition = { point: position, accuracy };
     this.lastFixMs = fix.timestampMs;
+    const speedBefore = this.speed;
     if (fix.speedMps !== null) this.speed = fix.speedMps;
     const heading = fix.bearingDeg !== null && this.speed >= this.profile.headingMinMps ? fix.bearingDeg : null;
 
     const snap = this.locate(position, heading, gapSec);
-    const allowed = Math.max(this.profile.offRouteMeters, accuracy * ACCURACY_MARGIN);
-    const wrongTurn = heading !== null && snap.crossTrackMeters > Math.max(WRONG_TURN_MIN_METERS, accuracy)
-      && Math.abs(turnDegrees(snap.bearingDeg, heading)) > WRONG_TURN_DEG;
-    const isOn = snap.crossTrackMeters <= allowed;
-    if (isOn && !wrongTurn) {
-      this.along = snap.alongMeters;
+    const isAway = snap.crossTrackMeters > Math.max(WRONG_TURN_MIN_METERS, accuracy);
+    const drift = this.drift(snap.crossTrackMeters, fix.timestampMs);
+    const isWrongTurn = isAway && drift > -LEAVING_SHARE && heading !== null && Math.abs(turnDegrees(snap.bearingDeg, heading)) > WRONG_TURN_DEG;
+    const isLeaving = drift > LEAVING_SHARE && snap.crossTrackMeters > Math.max(WRONG_TURN_MIN_METERS, accuracy * LEAVING_MARGIN);
+    const isOn = snap.crossTrackMeters <= Math.max(this.profile.offRouteMeters, accuracy * ACCURACY_MARGIN);
+    const isPlain = isWrongTurn || isLeaving;
+    if (isOn && !isPlain) {
+      const covered = fix.speedMps === null ? null : ((speedBefore + this.speed) / 2) * gapSec;
+      this.along = this.blend(snap.alongMeters, covered, gapSec, accuracy);
       this.furthest = Math.max(this.furthest, this.along);
     }
     const isBackwards = this.furthest - this.along > this.profile.reverseMeters + accuracy;
-    if (isOn && !wrongTurn && !isBackwards) this.strayingSince = null;
-    else if (!this.strayingSince) this.strayingSince = { atMs: fix.timestampMs, fixes: 1 };
-    else this.strayingSince.fixes++;
-    const straying = this.strayingSince;
-    const offRoute = straying !== null && straying.fixes >= OFF_ROUTE_FIXES
-      && fix.timestampMs - straying.atMs >= this.profile.offRouteMs;
-
-    return this.report(isOn ? snap.point : position, accuracy, offRoute, this.hasArrived(position, accuracy, fix.timestampMs));
+    if (isOn && !isPlain && !isBackwards) this.straying = null;
+    else {
+      this.straying ??= { atMs: fix.timestampMs, fixes: 0, plain: 0 };
+      this.straying.fixes++;
+      if (isPlain) this.straying.plain++;
+    }
+    const offRoute = this.isOffRoute(fix.timestampMs);
+    const shown = isOn && !isPlain ? pointAlong(this.route.coordinates, this.cumulative, this.along) : isOn ? snap.point : position;
+    return this.report(shown, accuracy, offRoute, this.hasArrived(position, accuracy, fix.timestampMs));
   }
 
   /**
-   * GPS has been silent: by car, go on at the speed there was, so a turn right
-   * after a tunnel isn't missed. Null when there is nothing to go by.
+   * Where the wearer is by now, going on along the route at the speed of the
+   * last fix: a fix is up to a second old when it comes, and the next one is a
+   * second away. By car this also carries on through a tunnel. Null when there
+   * is nothing to go by any more.
    */
-  coast(nowMs: number): RouteProgress | null {
-    const silentMs = nowMs - this.lastFixMs;
-    if (!this.last || this.last.offRoute || this.mode !== "drive" || this.speed < COAST_MIN_MPS || silentMs > COAST_MAX_MS) return null;
+  predict(nowMs: number): RouteProgress | null {
+    const silentMs = nowMs - this.lastFixAtMs;
+    if (!this.last || this.last.arrived) return null;
+    if (this.straying || silentMs <= 0) return this.last;
+    if (this.mode === "drive" && silentMs > this.profile.predictMs) return null;
+    const isMoving = silentMs <= MOMENT_MS || this.mode !== "drive" || this.speed >= COAST_MIN_MPS;
+    const aheadSec = Math.min(silentMs, isMoving ? this.profile.predictMs : MOMENT_MS) / 1000;
     // Never past the next turn: whether it was taken only GPS can tell.
     const next = this.maneuver(this.last.nextIndex)?.atMeters ?? this.total;
-    const along = Math.min(next, this.along + (this.speed * silentMs) / 1000);
+    const along = Math.max(this.along, Math.min(next, this.along + this.speed * aheadSec));
     return this.describe(along, this.last.nextIndex, pointAlong(this.route.coordinates, this.cumulative, along), false, false);
+  }
+
+  /** Whether the last fixes point another way than the route, though not surely yet. */
+  get isStraying(): boolean {
+    return this.straying !== null;
+  }
+
+  /** Meters further from the route for every meter covered lately; negative is coming back to it. */
+  private drift(crossTrack: number, atMs: number): number {
+    const tracks = this.crossTracks;
+    tracks.push({ atMs, meters: crossTrack });
+    // Keep one that is as old as the window, to compare with.
+    while (tracks.length > 2 && atMs - tracks[1]!.atMs >= this.profile.leavingWindowMs) tracks.shift();
+    const { atMs: sinceMs, meters } = tracks[0]!;
+    if (atMs - sinceMs < this.profile.leavingWindowMs || this.speed < this.profile.headingMinMps) return 0;
+    return (crossTrack - meters) / ((this.speed * (atMs - sinceMs)) / 1000);
+  }
+
+  private isJump(position: Point, accuracy: number, gapSec: number): boolean {
+    if (!this.lastPosition) return false;
+    const possible = this.profile.topMps * gapSec + (accuracy + this.lastPosition.accuracy) * ACCURACY_MARGIN + JUMP_SLACK_M;
+    if (haversineMeters(this.lastPosition.point, position) <= possible || ++this.jumps >= JUMP_FIXES) {
+      this.jumps = 0;
+      return false;
+    }
+    return true;
+  }
+
+  /** Weigh where a fix is on the route against where the wearer must have got to by their speed, which is far steadier. */
+  private blend(measured: number, covered: number | null, gapSec: number, accuracy: number): number {
+    const fixVariance = Math.max(BEST_ACCURACY_M, accuracy) ** 2;
+    if (covered === null || this.variance === Infinity) {
+      this.variance = fixVariance;
+      return measured;
+    }
+    const expected = this.along + covered;
+    const variance = this.variance + (SPEED_ERROR_MPS * gapSec) ** 2;
+    if (Math.abs(measured - expected) > GATE * Math.sqrt(variance + fixVariance)) {
+      this.variance = fixVariance;
+      return measured;
+    }
+    const gain = variance / (variance + fixVariance);
+    this.variance = (1 - gain) * variance;
+    return Math.max(0, Math.min(this.total, expected + gain * (measured - expected)));
+  }
+
+  private isOffRoute(atMs: number): boolean {
+    if (!this.straying) return false;
+    const { fixes, plain } = this.straying;
+    const lasted = atMs - this.straying.atMs;
+    // Someone who looked down the wrong street and is on the way back needs no other route.
+    const lately = this.crossTracks.map(({ meters }) => meters);
+    const isComingBack = lately[lately.length - 1]! < Math.max(...lately) - COMING_BACK_M;
+    return fixes >= OFF_ROUTE_FIXES && (lasted >= this.profile.offRouteMs
+      || (plain >= OFF_ROUTE_FIXES && lasted >= this.profile.leavingMs && !isComingBack));
   }
 
   private locate(position: Point, heading: number | null, gapSec: number): Snap {

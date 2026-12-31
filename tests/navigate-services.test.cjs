@@ -40,7 +40,7 @@ test('distances and times follow the settings and stay short', () => {
     '../../ui/dashboard-settings': { distanceUnitSetting: { get: () => unit } }, '../../ui/clock-format': {} })(APP + 'format.ts');
   assert.equal([9, 100, 290, 320, 2000, 30_000].map(formatDistance).join(), '30 ft,350 ft,950 ft,0.2 mi,1.2 mi,19 mi');
   unit = 'kilometers';
-  assert.equal([9, 120, 940, 990, 12_400].map(formatDistance).join(), '10 m,100 m,950 m,1.0 km,12 km');
+  assert.equal([9, 120, 940, 990, 12_400].map(formatDistance).join(), '10 m,120 m,950 m,1.0 km,12 km');
   assert.equal([5, 1500, 3600, 5400].map(formatDuration).join(), '1 min,25 min,1 h,1 h 30');
   assert.equal(minutesUntil(119_000, 0), 1); assert.equal(minutesUntil(0, 5), 0);
 });

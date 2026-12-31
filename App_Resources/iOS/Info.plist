@@ -37,7 +37,7 @@
   <key>NSLocationWhenInUseUsageDescription</key>
   <string>SamOS uses your location for local weather, turn-by-turn navigation, and true north on the glasses compass.</string>
   <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-  <string>Always lets you start navigation from your glasses while the phone is locked. SamOS only follows your location while a route or the map is running.</string>
+  <string>Always lets you start navigation from your glasses while the phone is locked. SamOS only follows your location while you plan or follow a route, or have the map open.</string>
   <key>NSLocationTemporaryUsageDescriptionDictionary</key>
   <dict><key>Navigation</key><string>Precise location lets SamOS follow your route and show upcoming turns on your glasses.</string></dict>
   <key>UIBackgroundModes</key>

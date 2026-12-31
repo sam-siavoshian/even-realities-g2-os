@@ -7,20 +7,23 @@ function fixture() {
   const sent = [], stopped = [], removed = [], focused = [], timers = new Map(), published = [];
   let kills = 0, resolveSurface;
   const worker = { postMessage: message => sent.push(message), terminate: () => kills++ };
-  const shellWindows = new Map();
+  const shellWindows = new Map(), immersive = new Set(), screen = { on: true, silent: false, front: undefined, wakes: 0, slept: [] };
   const load = loader({ global: {}, setTimeout: (fn, ms) => { timers.set(fn, ms); return fn; }, clearTimeout: fn => timers.delete(fn) }, {
     '../../graphics/image': {}, './chrome-layer': { windowIcon() {} },
     '../../assistant/tool-registry': { toolRegistry: { removeAppTools() {} } },
-    './geometry': { appViewport: () => ({ width: 576, height: 288 }) },
-    '../../native/frame-timings': {}, './worker-state': { publishWorkerState: (...args) => published.push(args) },
+    './geometry': { appViewport: () => (immersive.has('game') ? { width: 640, height: 480 } : { width: 576, height: 288 }),
+      setAppImmersive: (appId, on) => { if (immersive.has(appId) === on) return false; if (on) immersive.add(appId); else immersive.delete(appId); return true; } },
+    '../../native/frame-timings': { logFrame() {} }, './worker-state': { publishWorkerState: (...args) => published.push(args) },
     './shell': { shell: { registerWindow: w => shellWindows.set(w.windowId, w), setTrayIcon() {},
-      focusWindow: id => focused.push(id), isWindowFocused: () => false } },
+      focusWindow: id => { focused.push(id); screen.front = id; }, isWindowFocused: () => false,
+      getWindows: () => [...shellWindows.values()], foregroundWindow: () => (screen.front ? { windowId: screen.front } : undefined),
+      isScreenOn: () => screen.on, isSilentMode: () => screen.silent, wake: () => { screen.on = true; screen.wakes++; }, sleepFromWindow: id => screen.slept.push(id) } },
   });
   const { WorkerAppHost } = load('app/ui/shell/worker-window.ts');
   const host = new WorkerAppHost({ appId: 'game', worker, onStopping: () => stopped.push(host),
     configureSurface: () => new Promise(resolve => { resolveSurface = resolve; }),
     setSurfaceVisible() {}, removeSurface: id => removed.push(id), requestShellRender() {} });
-  return { host, sent, stopped, timers, removed, focused, published, get kills() { return kills; },
+  return { host, screen, immersive, shellWindows, sent, stopped, timers, removed, focused, published, get kills() { return kills; },
     ready: () => worker.onmessage({ data: { type: 'worker-ready' } }),
     reply: data => worker.onmessage({ data }),
     open: id => host.openWindow({ windowId: id, title: id, focus: true }),
@@ -44,6 +47,30 @@ test('last window drains close cleanup, then exits the worker and releases its c
   assert.throws(() => f.open('reopen'), /shutting down/);
 });
 
+test('an app can take the whole display, and closing its window gives it back', async () => {
+  const f = fixture(); f.ready(); const window = f.open('a'); f.surfaceReady(); await flush();
+  f.reply({ type: 'set-immersive', windowId: 'a', on: true }); f.surfaceReady(); await flush();
+  assert.equal(f.immersive.has('game'), true);
+  const { viewport } = f.sent.filter(m => m.type === 'resize-window').at(-1); assert.equal(`${viewport.width}x${viewport.height}`, '640x480');
+  const resizes = f.sent.filter(m => m.type === 'resize-window').length;
+  f.reply({ type: 'set-immersive', windowId: 'a', on: true }); await flush();
+  assert.equal(f.sent.filter(m => m.type === 'resize-window').length, resizes, 'nothing new');
+  window.close(); assert.equal(f.immersive.size, 0);
+  f.reply({ type: 'set-immersive', windowId: 'a', on: true }); assert.equal(f.immersive.size, 0, 'a closed window has no say');
+});
+
+test('a window woken in passing leaves the app that was in front there again, unless it was used', async () => {
+  const f = fixture(); f.ready(); f.open('a'); f.surfaceReady(); await flush();
+  const wake = () => f.reply({ type: 'wake-window', windowId: 'a', passing: true });
+  const dark = async () => { f.screen.on = false; f.shellWindows.get('a').setScreenOn(false); await flush(); };
+  f.screen.front = 'clock'; wake(); assert.deepEqual([f.screen.wakes, f.screen.front], [0, 'clock'], 'a lit display is left alone');
+  f.screen.on = false; f.screen.silent = true; wake(); assert.deepEqual([f.screen.wakes, f.screen.front], [0, 'clock'], 'and so is silent mode');
+  f.screen.silent = false; wake(); assert.deepEqual([f.screen.wakes, f.screen.front], [1, 'a']);
+  await dark(); assert.equal(f.screen.front, 'clock');
+  wake(); f.shellWindows.get('a').handleInput({ type: 'click' }, 1); await dark(); assert.equal(f.screen.front, 'a', 'the wearer took it up');
+  f.reply({ type: 'sleep-window', windowId: 'a' }); assert.deepEqual(f.screen.slept, ['a']);
+});
+
 test('closing before worker-ready still delivers open/close/idle in order', async () => {
   const f = fixture(); f.open('loading').close(); assert.equal(f.sent.length, 0);
   f.ready(); assert.deepEqual(f.sent.map(m => m.type), ['open-window', 'close-window', 'check-idle']);
@@ -64,7 +91,7 @@ test('a late idle report cannot kill a reopened window, and background ownership
 });
 
 test('Terminal stays alive only for a configured visible-layout widget and an enabled valid connection', () => {
-  const settings = new Map();
+  const settings = new Map([['glanceboard.layout', '2x2']]);
   const load = loader({}, { '../../native/settings-store': {
     getStringSetting: (key, fallback) => settings.get(key) ?? fallback,
   } });

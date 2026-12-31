@@ -18,9 +18,23 @@ export type Place = {
   distanceMeters: number | null;
 };
 
+export type Side = "left" | "right";
+/** Everything there is to do on a route; each has its icon (maneuver-icons.ts) and its words (instruction.ts). */
 export type Turn =
-  | "straight" | "slight-left" | "left" | "sharp-left" | "slight-right" | "right" | "sharp-right"
-  | "uturn" | "roundabout" | "stairs" | "arrive";
+  | "straight" | Side | `slight-${Side}` | `sharp-${Side}` | `uturn-${Side}`
+  /** One of two roads that part; a road joined; a ramp or exit off the road. */
+  | `keep-${Side}` | `merge-${Side}` | `exit-${Side}`
+  | "roundabout" | "stairs"
+  /** The place itself, and the side of the road it is on. */
+  | "arrive" | `arrive-${Side}`;
+
+/** How a roundabout is gone around. */
+export type Ring = {
+  /** Which way it is left compared to the way it is entered: 0 is straight on, right is positive. */
+  exitDeg: number;
+  /** Where traffic keeps left. */
+  clockwise: boolean;
+};
 
 export type Maneuver = {
   /** How far along the route it happens. */
@@ -30,6 +44,8 @@ export type Maneuver = {
   street: string;
   /** Roundabout exit, counted from where it is entered. */
   exit: number | null;
+  /** For a roundabout whose shape is known. */
+  ring?: Ring;
 };
 
 export type Route = {

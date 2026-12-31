@@ -8,10 +8,9 @@ const MAX_FEET = 1000;
 const MAX_METERS = 950;
 /** From here on, whole miles and kilometers are exact enough. */
 const WHOLE_UNITS_FROM = 10;
-/** Close by, steps of 10; further away, of 50. */
-const FINE_STEP = 10;
+/** The closer, the finer the steps it counts down in. */
+const STEPS = [{ until: 50, step: 5 }, { until: 300, step: 10 }] as const;
 const COARSE_STEP = 50;
-const FINE_UNTIL = 100;
 const MINUTES_PER_HOUR = 60;
 
 const roundTo = (value: number, step: number): number => Math.max(0, Math.round(value / step) * step);
@@ -21,7 +20,8 @@ export function distanceParts(meters: number): { value: string; unit: string } {
   const isMetric = distanceUnitSetting.get() === "kilometers";
   const small = isMetric ? meters : meters * FEET_PER_METER;
   if (small < (isMetric ? MAX_METERS : MAX_FEET)) {
-    return { value: String(roundTo(small, small < FINE_UNTIL ? FINE_STEP : COARSE_STEP)), unit: isMetric ? "m" : "ft" };
+    const step = STEPS.find(({ until }) => small < until)?.step ?? COARSE_STEP;
+    return { value: String(roundTo(small, step)), unit: isMetric ? "m" : "ft" };
   }
   const large = isMetric ? meters / 1000 : small / FEET_PER_MILE;
   return { value: large >= WHOLE_UNITS_FROM ? String(Math.round(large)) : large.toFixed(1), unit: isMetric ? "km" : "mi" };

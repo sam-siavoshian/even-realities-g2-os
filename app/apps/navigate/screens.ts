@@ -7,12 +7,12 @@ import { TtfFont } from "../../graphics/ttf-font";
 import { getDefaultLargeFont, getDefaultMediumFont, getDefaultSmallFont } from "../../graphics/ui-fonts";
 import { scaledUi } from "../../graphics/ui-scale";
 import { Menu, type MenuDrawArgs } from "../../ui/menu-core";
-import { centeredTextY, textInkBounds } from "../../ui/metrics";
+import { centeredTextY } from "../../ui/metrics";
 import { paddedRect, type Viewport } from "../../ui/viewport";
 import { distanceParts, formatDistance, formatDuration, formatTime, minutesUntil } from "./format";
-import { drawTurn, ROUNDABOUT_CENTER } from "./maneuver-icons";
+import { drawSign, ROUNDABOUT_CENTER, type Sign } from "./maneuver-icons";
 import type { Area } from "./route-map";
-import type { Turn } from "./route-types";
+import { isArrival } from "./instruction";
 import type { RideLeg } from "./transit";
 import { drawTravelIcon, VEHICLE_ICONS, type TravelIcon } from "./travel-icons";
 import type { Guidance } from "./trip";
@@ -37,7 +37,7 @@ export type Row = {
   /** What it is, for keeping the selection when the list changes. */
   id: string;
   icon?: TravelIcon;
-  turn?: Turn;
+  sign?: Sign;
   title: string;
   detail?: string;
   /** On the right, e.g. how long it takes. */
@@ -79,10 +79,10 @@ function drawRow({ image, item: row, x, y, width, height, selected }: MenuDrawAr
   const strong = row.dim ? DIM : selected ? BRIGHT : TEXT;
   let left = x + pad + 2;
   let right = x + width - pad - 2;
-  if (row.icon || row.turn) {
+  if (row.icon || row.sign) {
     const size = title.lineHeight;
     const iconY = y + (height - size) / 2;
-    if (row.turn) drawTurn(image, left, iconY, size, row.turn, strong);
+    if (row.sign) drawSign(image, left, iconY, size, row.sign, strong);
     else drawTravelIcon(image, row.icon!, left, iconY, size, strong);
     left += size + scaledUi(ICON_GAP);
   }
@@ -172,13 +172,21 @@ export function paintMessage(image: GrayImage, viewport: Viewport, title: string
 // ---------------------------------------------------------------------------
 // Guidance
 
-/** The numbers that matter are read at a glance, on the move. */
-const NUMBER_SIZE = 72;
-const UNIT_SIZE = 34;
-/** The arrow's size as fractions of the space it has. */
-const ARROW_HEIGHT_FRACTION = 0.62;
-const ARROW_WIDTH_FRACTION = 0.36;
+/** The signs of guidance are as bright as the display gets. */
+const BRIGHTEST = 255;
+/** The numbers that matter are read at a glance, on the move: the largest of these that fits. */
+const NUMBER_SIZES = [120, 104, 88, 72, 56] as const;
+const UNIT_SHARE = 0.42;
+const LABEL_SIZE = 40;
+/** The sign's size as fractions of the space it has. */
+const SIGN_HEIGHT_FRACTION = 0.94;
+const SIGN_WIDTH_FRACTION = 0.42;
+/** The sign after this one, compared to it. */
+const FOLLOWING_SHARE = 0.32;
 const MAX_LABEL_LINES = 2;
+const NOTICE_SIZE = 56;
+/** This close to a turn a distance means nothing. */
+const HERE_METERS = 8;
 
 let digitsInstalled = false;
 
@@ -194,15 +202,28 @@ function numberFont(size: number): UiFont {
   return TtfFont.load(installedFontPath("Roboto-Bold.ttf"), scaledUi(size)) ?? getFont("terminus32");
 }
 
-/** A number and its unit on one baseline; returns the height of the number's ink. */
-function drawNumber(image: GrayImage, x: number, inkTop: number, value: string, unit: string): number {
-  const big = numberFont(NUMBER_SIZE);
-  const small = numberFont(UNIT_SIZE);
-  const digits = textInkBounds(big);
+type NumberFonts = { big: UiFont; small: UiFont };
+
+function numberFonts(value: string, unit: string, width: number): NumberFonts {
+  const fonts = NUMBER_SIZES.map((size) => (): NumberFonts => ({ big: numberFont(size), small: numberFont(Math.round(size * UNIT_SHARE)) }));
+  for (const make of fonts) {
+    const { big, small } = make();
+    if (big.measureText(value) + (unit ? scaledUi(GAP) + small.measureText(unit) : 0) <= width) return { big, small };
+  }
+  return fonts[fonts.length - 1]!();
+}
+
+/** A number and its unit on one baseline. */
+function drawNumber(image: GrayImage, x: number, inkTop: number, { big, small }: NumberFonts, value: string, unit: string): void {
   const y = inkTop - (big.ascent - capHeight(big));
-  image.drawText(big, x, y, value, BRIGHT);
-  if (unit) image.drawText(small, x + big.measureText(value) + scaledUi(GAP), y + big.ascent - small.ascent, unit, TEXT);
-  return digits.bottom > digits.top ? capHeight(big) : big.lineHeight;
+  image.drawText(big, x, y, value, BRIGHTEST);
+  if (unit) image.drawText(small, x + big.measureText(value) + scaledUi(GAP), y + big.ascent - small.ascent, unit, BRIGHT);
+}
+
+/** Large letters for a name, if they are all in the font. */
+function labelFont(text: string): UiFont {
+  const font = numberFont(LABEL_SIZE);
+  return Array.from(text).every((letter) => font.getGlyph(letter.codePointAt(0)!)) ? font : getDefaultLargeFont();
 }
 
 function capHeight(font: UiFont): number {
@@ -217,40 +238,58 @@ type Hero = {
   label: string;
   /** Under the label. */
   detail?: string;
-  following?: Turn | null;
+  following?: Sign | null;
 };
 
 /** A symbol on the left; the number and what it is about on the right. */
 function paintHero(image: GrayImage, area: Area, hero: Hero): void {
-  const large = getDefaultLargeFont();
   const medium = getDefaultMediumFont();
   const gap = scaledUi(GAP);
-  const size = Math.round(Math.min(area.height * ARROW_HEIGHT_FRACTION, area.width * ARROW_WIDTH_FRACTION));
+  const size = Math.round(Math.min(area.height * SIGN_HEIGHT_FRACTION, area.width * SIGN_WIDTH_FRACTION));
   const textX = area.x + size + scaledUi(MARGIN) * 2;
   const textWidth = area.x + area.width - textX;
-  const lines = clamp(large, hero.label, textWidth, MAX_LABEL_LINES);
-  const thenSize = Math.round(large.lineHeight * 1.2);
-  const numberHeight = capHeight(numberFont(NUMBER_SIZE));
-  const height = numberHeight + 2 * gap + lines.length * large.lineHeight + (hero.detail ? medium.lineHeight : 0) + (hero.following ? thenSize + gap : 0);
-  const top = area.y + Math.max(0, Math.floor((area.height - Math.max(height, size)) / 2));
-  hero.drawSymbol(area.x, top + Math.max(0, Math.floor((height - size) / 2)), size);
-  let y = top + Math.max(0, Math.floor((size - height) / 2));
-  drawNumber(image, textX, y, hero.number, hero.unit);
+  const name = labelFont(hero.label);
+  const lines = clamp(name, hero.label, textWidth, MAX_LABEL_LINES);
+  const followingSize = hero.following ? Math.round(size * FOLLOWING_SHARE) : 0;
+  // The next sign but one stands right of the number.
+  const fonts = numberFonts(hero.number, hero.unit, textWidth - (followingSize ? followingSize + 2 * gap : 0));
+  const numberHeight = capHeight(fonts.big);
+  const height = numberHeight + 2 * gap + lines.length * name.lineHeight + (hero.detail ? medium.lineHeight : 0);
+  const middle = area.y + area.height / 2;
+  hero.drawSymbol(area.x, Math.round(middle - size / 2), size);
+  let y = Math.max(area.y, Math.round(middle - height / 2));
+  drawNumber(image, textX, y, fonts, hero.number, hero.unit);
+  if (hero.following) {
+    drawSign(image, area.x + area.width - followingSize, y + Math.round((numberHeight - followingSize) / 2), followingSize, hero.following, TEXT);
+  }
   y += numberHeight + 2 * gap;
   for (const line of lines) {
-    image.drawText(large, textX, y, line, BRIGHT);
-    y += large.lineHeight;
+    image.drawText(name, textX, y, line, BRIGHTEST);
+    y += name.lineHeight;
   }
-  if (hero.detail) {
-    image.drawText(medium, textX, y, truncateText(medium, hero.detail, textWidth), DIM);
-    y += medium.lineHeight;
-  }
-  if (hero.following) {
-    y += gap;
-    const word = "Then";
-    image.drawText(medium, textX, centeredTextY(medium, y, thenSize), word, DIM);
-    drawTurn(image, textX + medium.measureText(word) + gap, y, thenSize, hero.following, TEXT);
-  }
+  if (hero.detail) image.drawText(medium, textX, y, truncateText(medium, hero.detail, textWidth), TEXT);
+}
+
+/** What happened to the route, as large as the turns. */
+function paintNotice(image: GrayImage, area: Area, sign: Sign | null, title: string, hint: string): void {
+  const gap = scaledUi(GAP);
+  const size = sign ? Math.round(Math.min(area.height * SIGN_HEIGHT_FRACTION, area.width * SIGN_WIDTH_FRACTION)) : 0;
+  const x = area.x + (sign ? size + gap : 0);
+  const width = area.x + area.width - x;
+  const large = numberFont(NOTICE_SIZE);
+  const small = labelFont(hint);
+  const titles = wrapText(large, title, width);
+  const hints = clamp(small, hint, width, MAX_LABEL_LINES);
+  const middle = area.y + area.height / 2;
+  let y = Math.max(area.y, Math.round(middle - (titles.length * large.lineHeight + hints.length * small.lineHeight) / 2));
+  if (sign) drawSign(image, area.x, Math.round(middle - size / 2), size, sign, BRIGHTEST);
+  const write = (font: UiFont, text: string, value: number): void => {
+    // Beside a sign from its edge, alone in the middle.
+    image.drawText(font, sign ? x : x + Math.floor((width - font.measureText(text)) / 2), y, text, value);
+    y += font.lineHeight;
+  };
+  for (const line of titles) write(large, line, BRIGHTEST);
+  for (const line of hints) write(small, line, TEXT);
 }
 
 function clamp(font: UiFont, text: string, width: number, max: number): string[] {
@@ -282,21 +321,24 @@ function paintBottomLine(image: GrayImage, area: Area, strong: string, rest: str
 export const sourceLabel = (ride: RideLeg): string => (ride.live ? "live" : "scheduled");
 
 export function paintGuidance(image: GrayImage, viewport: Viewport, guidance: Guidance, destination: string, nowMs: number): void {
-  if (guidance.kind === "message") return paintMessage(image, viewport, guidance.title, guidance.hint);
-  if (guidance.kind === "arrived") return paintMessage(image, viewport, "You're here", destination, "map-pin");
   const area = contentArea(viewport);
+  if (guidance.kind === "message") return paintNotice(image, area, null, guidance.title, guidance.hint);
+  if (guidance.kind === "arrived") return paintNotice(image, area, { turn: "arrive" }, "You're here", destination);
   const above = (bottom: number): Area => ({ ...area, height: bottom - area.y - scaledUi(GAP) });
   if (guidance.kind === "turn") {
-    const { ride, turn, exit } = guidance;
+    const { ride, sign, exit, isCalm, note } = guidance;
+    const isHere = guidance.meters < HERE_METERS && !isArrival(sign.turn);
+    const { value, unit } = isHere ? { value: "Now", unit: "" } : distanceParts(guidance.meters);
+    // With something to do, only that; the rest of the trip is told while there is time to read it.
     const top = ride
-      ? paintBottomLine(image, area, `${ride.line}  ${formatTime(ride.departMs)}`, sourceLabel(ride), guidance.note, VEHICLE_ICONS[ride.vehicle])
-      : paintBottomLine(image, area, formatTime(nowMs + guidance.remainingSec * 1000),
-        `${formatDuration(guidance.remainingSec)}  ${formatDistance(guidance.remainingMeters)}`, guidance.note);
-    const { value, unit } = distanceParts(guidance.meters);
-    paintHero(image, above(top), {
+      ? paintBottomLine(image, area, `${ride.line}  ${formatTime(ride.departMs)}`, sourceLabel(ride), note, VEHICLE_ICONS[ride.vehicle])
+      : isCalm ? paintBottomLine(image, area, formatTime(nowMs + guidance.remainingSec * 1000),
+        `${formatDuration(guidance.remainingSec)}  ${formatDistance(guidance.remainingMeters)}`, note)
+      : note ? paintBottomLine(image, area, "", "", note) : null;
+    paintHero(image, top === null ? area : above(top), {
       drawSymbol: (x, y, size) => {
-        drawTurn(image, x, y, size, turn, BRIGHT);
-        if (turn === "roundabout" && exit !== null) drawExit(image, x, y, size, exit);
+        drawSign(image, x, y, size, sign, BRIGHTEST);
+        if (sign.turn === "roundabout" && exit !== null) drawExit(image, x, y, size, exit);
       },
       number: value, unit, label: guidance.label, following: guidance.following,
     });
@@ -324,9 +366,12 @@ export function paintGuidance(image: GrayImage, viewport: Viewport, guidance: Gu
   });
 }
 
+/** Signs from this size on have room for a large number in the ring. */
+const EXIT_NUMBER_MIN_SIGN = 200;
+
 /** The exit's number in the middle of the ring. */
 function drawExit(image: GrayImage, x: number, y: number, size: number, exit: number): void {
-  const font = getDefaultLargeFont();
+  const font = size >= EXIT_NUMBER_MIN_SIGN ? numberFont(LABEL_SIZE) : getDefaultLargeFont();
   const text = String(exit);
   image.drawText(font, Math.round(x + size * ROUNDABOUT_CENTER[0] - font.measureText(text) / 2),
     centeredTextY(font, Math.round(y + size * ROUNDABOUT_CENTER[1] - font.lineHeight / 2), font.lineHeight), text, BRIGHT);
@@ -348,7 +393,7 @@ export function paintMapCaption(image: GrayImage, viewport: Viewport, guidance: 
   const width = (hasSymbol ? size + pad : 0) + font.measureText(text);
   // Cleared up to the corner, so no scrap of the route is left above or beside it.
   image.fillRect(0, 0, area.x + width + pad, area.y + size + pad, 0);
-  if (guidance.kind === "turn") drawTurn(image, area.x, area.y, size, guidance.turn, BRIGHT);
+  if (guidance.kind === "turn") drawSign(image, area.x, area.y, size, guidance.sign, BRIGHTEST);
   else if (hasSymbol && "ride" in guidance && guidance.ride) drawTravelIcon(image, VEHICLE_ICONS[guidance.ride.vehicle], area.x, area.y, size, BRIGHT);
   image.drawText(font, area.x + (hasSymbol ? size + pad : 0), centeredTextY(font, area.y, size), text, BRIGHT);
 }

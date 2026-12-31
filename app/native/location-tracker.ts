@@ -9,7 +9,7 @@ import { Utils } from "@nativescript/core";
 declare const com: any;
 declare const global: any;
 
-import { type LocationTrackerCallbacks, type TrackingActivity } from "./location-types";
+import { type LocationTrackerCallbacks, type TrackingActivity, type TrackingEffort } from "./location-types";
 export { type LocationTrackerCallbacks, type TrackedLocation } from "./location-types";
 
 export class LocationTracker {
@@ -64,7 +64,7 @@ export class LocationTracker {
     this.tracker.start(intervalMs);
   }
 
-  setActivity(_activity: TrackingActivity): void {}
+  setActivity(_activity: TrackingActivity, _effort?: TrackingEffort): void {}
 
   stop(): void {
     if (!this.running) return;

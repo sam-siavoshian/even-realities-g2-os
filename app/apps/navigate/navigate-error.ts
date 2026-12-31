@@ -1,7 +1,7 @@
 /** What can stand between the wearer and a route. FaceclawMaps.m answers with some of these codes; keep both in step. */
 export type NavigateErrorCode =
   | "offline" | "no-route" | "not-found" | "busy" | "failed"
-  | "no-gps" | "denied" | "open-phone" | "no-transit" | "needs-token" | "cancelled";
+  | "no-gps" | "denied" | "imprecise" | "open-phone" | "open-settings" | "no-transit" | "needs-token" | "cancelled";
 
 /** A few words each: what is wrong, then what to do about it. */
 const MESSAGES: Record<NavigateErrorCode, { title: string; hint: string }> = {
@@ -11,8 +11,10 @@ const MESSAGES: Record<NavigateErrorCode, { title: string; hint: string }> = {
   busy: { title: "Maps is busy", hint: "Try again in a minute" },
   failed: { title: "Something went wrong", hint: "Click to try again" },
   "no-gps": { title: "No GPS yet", hint: "Go outside or near a window" },
-  denied: { title: "Location is off", hint: "Allow precise location in the phone's Settings" },
-  "open-phone": { title: "Open SamOS on your phone", hint: "Allow location Always to skip this" },
+  denied: { title: "Location is off", hint: "Click to open the phone's Settings" },
+  imprecise: { title: "Precise Location is off", hint: "Click to open the phone's Settings" },
+  "open-phone": { title: "Open SamOS on your phone", hint: "Click to allow location Always and skip this" },
+  "open-settings": { title: "Open SamOS on your phone", hint: "Then Location: Always, Precise on" },
   "no-transit": { title: "No bus or train", hint: "Try later or another way there" },
   "needs-token": { title: "Mapbox token missing", hint: "Settings, API Keys" },
   cancelled: { title: "", hint: "" },

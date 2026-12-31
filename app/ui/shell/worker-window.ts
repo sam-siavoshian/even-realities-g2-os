@@ -3,7 +3,7 @@ import { GrayImage } from "../../graphics/image";
 import { windowIcon } from "./chrome-layer";
 import { type IconActivity, type IconName } from "../../graphics/icons";
 import { toolRegistry, type ToolResult, type ToolSpec } from "../../assistant/tool-registry";
-import { appViewport, type WindowHeightMode } from "./geometry";
+import { appViewport, setAppImmersive, type WindowHeightMode } from "./geometry";
 import { type Viewport } from "../viewport";
 import * as frameTimings from "../../native/frame-timings";
 import { type LongPressVoice, shell, type ShellWindow } from "./shell";
@@ -77,10 +77,13 @@ export type WorkerAppReply =
       /**
        * Wake the glasses and focus one of the app's windows (e.g. a terminal
        * bell with wake-on-bell enabled). Ignored unless the screen is off, so
-       * it can never steal focus from an in-use screen.
+       * it can never steal focus from an in-use screen. `passing`: only for a
+       * moment, so the app that was in front is again once the screen is dark,
+       * unless the wearer did something in this one.
        */
       type: "wake-window";
       windowId: string;
+      passing?: boolean;
     }
   | {
       /** App-initiated window (e.g. a terminal view opened from the hub list). */
@@ -107,6 +110,21 @@ export type WorkerAppReply =
       type: "set-height-mode";
       windowId: string;
       heightMode: WindowHeightMode;
+    }
+  | {
+      /**
+       * The whole panel for the app's windows, without status bar, frame or
+       * switcher, or back (see geometry.ts isImmersive). Answered with
+       * resize-window like set-height-mode.
+       */
+      type: "set-immersive";
+      windowId: string;
+      on: boolean;
+    }
+  | {
+      /** This window has nothing to show for now: let the screen go dark, unless the wearer is at something else. */
+      type: "sleep-window";
+      windowId: string;
     }
   | { type: "set-title"; windowId: string; title: string }
   | { type: "set-attention"; windowId: string; attention: boolean }
@@ -284,6 +302,8 @@ export class WorkerAppHost {
   private readonly windowGestures = new Map<string, { hasAppMenu: boolean; claimsLongPress: boolean; longPressVoice: LongPressVoice | null; takesDirections?: boolean }>();
   /** Windows that asked to keep the screen on (see set-keeps-screen-on). */
   private readonly windowsKeepingScreenOn = new Set<string>();
+  /** What was in front before a window of this app was woken in passing (see wake-window). */
+  private displaced: { by: string; windowId: string } | null = null;
   private readonly pendingToolCalls = new Map<string, PendingToolCall>();
   private nextCallSerial = 1;
   /**
@@ -356,12 +376,13 @@ export class WorkerAppHost {
           }
           break;
         case "wake-window":
-          if (this.openWindows.has(message.windowId) && !shell.isScreenOn()) {
-            // Focus first so wake's foreground-window refresh hits the target.
-            shell.focusWindow(message.windowId);
-            shell.wake("window");
-            this.options.requestShellRender();
-          }
+          this.wakeWindow(message.windowId, message.passing);
+          break;
+        case "sleep-window":
+          shell.sleepFromWindow(message.windowId);
+          break;
+        case "set-immersive":
+          if (this.openWindows.has(message.windowId) && setAppImmersive(this.options.appId, message.on)) this.resizeWindow(message.windowId);
           break;
         case "open-window-request":
           this.openWindow({
@@ -480,6 +501,25 @@ export class WorkerAppHost {
     return this.openWindows.size;
   }
 
+  /** Show one of the app's windows on a dark screen (see wake-window). Returns whether it did. */
+  wakeWindow(windowId: string, passing = false): boolean {
+    if (!this.openWindows.has(windowId) || shell.isScreenOn() || shell.isSilentMode()) return false;
+    const before = shell.foregroundWindow()?.windowId;
+    this.displaced = passing && before !== undefined && before !== windowId ? { by: windowId, windowId: before } : null;
+    // Focus first so wake's foreground-window refresh hits the target.
+    shell.focusWindow(windowId);
+    shell.wake("window");
+    this.options.requestShellRender();
+    return true;
+  }
+
+  /** The screen went dark: bring back the window that a passing one covered. */
+  private restoreDisplaced(): void {
+    const { displaced } = this;
+    this.displaced = null;
+    if (displaced && !shell.isScreenOn() && shell.foregroundWindow()?.windowId === displaced.by) shell.focusWindow(displaced.windowId);
+  }
+
   private shutdown(): void {
     if (this.stopping) return;
     this.stopping = true;
@@ -544,6 +584,7 @@ export class WorkerAppHost {
         closed = true;
         this.openWindows.delete(spec.windowId);
         this.windowsKeepingScreenOn.delete(spec.windowId);
+        if (!this.openWindows.size) setAppImmersive(this.options.appId, false);
         if (!this.openWindows.size) this.options.navigationSensors?.stop();
         this.windowGestures.delete(spec.windowId);
         this.windowIconActivity.delete(spec.windowId);
@@ -557,6 +598,7 @@ export class WorkerAppHost {
       drawIcon: windowIcon(spec.icon, spec.iconLetter, spec.iconGlyph, () => this.windowIconActivity.get(spec.windowId) ?? "idle"),
       handleInput: (event, frameId) => {
         frameTimings.logFrame(frameId, `input posted to the ${this.options.appId} worker`);
+        this.displaced = null;
         this.post({
           type: "input",
           windowId: spec.windowId,
@@ -594,6 +636,8 @@ export class WorkerAppHost {
         // Screen state is per-app, but sending per-window keeps the protocol
         // uniform; the worker treats it globally.
         this.post({ type: "screen", on });
+        // Not while the shell is still telling its windows.
+        if (!on && this.displaced?.by === spec.windowId) void Promise.resolve().then(() => this.restoreDisplaced());
       },
       setInputFocus: (focused) => {
         this.post({ type: "input-focus", windowId: spec.windowId, focused });
@@ -622,9 +666,16 @@ export class WorkerAppHost {
     const window = this.openWindows.has(windowId) ? shell.getWindows().find((w) => w.windowId === windowId) : undefined;
     if (!window) return;
     window.heightMode = heightMode;
+    this.resizeWindow(windowId);
+  }
+
+  /** Give a window the size its band and the app's mode now have. */
+  private resizeWindow(windowId: string): void {
+    const window = shell.getWindows().find((w) => w.windowId === windowId);
+    if (!window) return;
     // Resize the surface first, so the frame answering resize-window fits it.
     void this.options
-      .configureSurface(window.surfaceId, () => shell.foregroundWindow()?.windowId === windowId, heightMode)
+      .configureSurface(window.surfaceId, () => shell.foregroundWindow()?.windowId === windowId, window.heightMode)
       .catch((error) => {
         console.error(`surface resize for ${windowId} failed: ${error}`);
       })

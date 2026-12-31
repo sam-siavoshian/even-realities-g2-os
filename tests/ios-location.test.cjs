@@ -6,7 +6,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 function nativeLocation() {
   const instances = [];
   const FaceclawLocationUpdates = { new() {
-    const value = { stopped: 0, startOnce() { this.once = true; }, startTrackingActivity(ms, activity) { this.interval = ms; this.activity = activity; }, changeActivity(activity) { this.activity = activity; },
+    const value = { stopped: 0, startOnce() { this.once = true; }, startTracking(activity) { this.activity = activity; }, changeActivityEffort(activity, effort) { this.activity = activity; this.effort = effort; },
       stop() { this.stopped++; this.eventHandler = null; } };
     instances.push(value); return value;
   } };
@@ -29,8 +29,9 @@ test('iOS one-shot location resolves a fix, rejects native errors, and releases 
 test('iOS tracking preserves unavailable course/speed and ignores callbacks after stop or restart', () => {
   const h = nativeLocation(), api = h.load('app/native/location-tracker.ios.ts'), fixes = [], errors = [];
   const tracker = new api.LocationTracker({ onLocation: fix => fixes.push(fix), onError: error => errors.push(error) });
-  tracker.start(1000); tracker.start(1000);
-  assert.equal(h.instances.length, 1); assert.equal(h.instances[0].interval, 1000);
+  tracker.start(1000, 'drive'); tracker.start(1000);
+  assert.equal(h.instances.length, 1); assert.equal(h.instances[0].activity, 'drive');
+  tracker.setActivity('ride', 'relaxed'); assert.deepEqual([h.instances[0].activity, h.instances[0].effort], ['ride', 'relaxed']);
   const old = h.instances[0].eventHandler;
   old(JSON.stringify(fix)); tracker.stop(); old(JSON.stringify(fix)); tracker.start(); old(JSON.stringify(fix));
   assert.equal(fixes.length, 1); assert.equal(fixes[0].bearingDeg, null);
@@ -54,43 +55,62 @@ test('Navigate worker routes sensor callbacks by stream id and receives true-nor
   assert.equal(headings.length, 1); tracker.stop();
 });
 
-function sensorHost() {
-  const pending = [], trackers = [], holds = [], replies = [];
-  let compass;
+function sensorHost(access = 'always') {
+  const trackers = [], holds = [], replies = [], timers = new Map();
+  let compass, accessListener = null, settingsOpened = 0;
   class Tracker {
-    constructor(callbacks) { this.callbacks = callbacks; trackers.push(this); }
-    start() { this.started = true; }
+    constructor(callbacks) { this.callbacks = callbacks; this.tuned = []; trackers.push(this); }
+    start(_ms, activity) { this.started = true; this.activity = activity; }
     stop() { this.stopped = true; }
-    setActivity(activity) { this.activity = activity; }
+    setActivity(activity, effort) { this.activity = activity; this.effort = effort; }
   }
   const maps = [];
   const FaceclawMaps = Object.fromEntries(['searchLatitudeLongitudeRadiusCompletion', 'routesFromLatitudeFromLongitudeToLatitudeToLongitudeCompletion', 'travelTimeFromLatitudeFromLongitudeToLatitudeToLongitudeCompletion']
     .map(name => [name, (...args) => { const answer = args.pop(); maps.push([name.split(/(?=[LF])/)[0], ...args]); answer('{}'); }]));
-  const api = loader({ FaceclawMaps }, {
+  const api = loader({ FaceclawMaps, setTimeout: (run, ms) => { timers.set(run, ms); return run; }, clearTimeout: run => timers.delete(run) }, {
     './location-tracker.ios': { LocationTracker: Tracker },
-    './location-permissions.ios': { ensureFineLocationPermission: () => new Promise(resolve => pending.push(resolve)) },
+    './location-permissions.ios': { locationAccess: () => h.access, onLocationAccessChanged: fn => { accessListener = fn; }, openLocationSettings: () => { settingsOpened++; } },
     './compass.ios': { setCompassEnabled: (on, owner) => holds.push([on, owner]),
       addCompassListener: fn => { compass = fn; return () => { compass = null; }; } },
     '../apps/compass/declination': { refreshDeclination() {}, getDeclinationDegrees: () => 12.5 },
   })('app/native/ios-navigation-sensors.ts');
-  return { host: new api.IosNavigationSensors(event => replies.push(event)), pending, trackers, holds, replies, maps,
+  const h = { access, host: new api.IosNavigationSensors(event => replies.push(event)), trackers, holds, replies, maps, timers,
+    changeAccess: now => { h.access = now; accessListener?.(now); }, isWatching: () => accessListener !== null, settingsOpened: () => settingsOpened,
     heading: () => compass?.({ command: 15, headingDegrees: 90 }) };
+  return h;
 }
-test('closing Navigate while precise permission is pending cannot start GPS later', async () => {
-  const h = sensorHost(); h.host.handle({ action: 'start', id: 1, intervalMs: 1000 });
-  h.host.stop(); h.pending.shift()(true); await flush();
-  assert.equal(h.trackers.length, 0); assert.equal(h.replies.length, 0);
-  h.host.handle({ action: 'start', id: 2, intervalMs: 1000 }); h.pending.shift()(false); await flush();
-  assert.equal(h.replies[0].kind, 'error'); assert.equal(h.replies[0].id, 2);
+test('refused permission, waiting for the phone and a change of travel mode reach the right stream', () => {
+  const h = sensorHost('in-use'); h.host.handle({ action: 'start', id: 1, intervalMs: 1000, activity: 'walk' });
+  h.trackers[0].callbacks.onError('off', 'denied');
+  assert.deepEqual([h.replies[0].kind, h.replies[0].id, h.replies[0].code], ['error', 1, 'denied']);
+  h.host.handle({ action: 'start', id: 2, intervalMs: 1000, activity: 'walk' });
+  h.trackers[1].callbacks.onWaitingForPhone(); assert.equal(h.replies[1].kind, 'waiting-for-phone');
+  h.host.handle({ action: 'activity', id: 2, activity: 'ride', effort: 'relaxed' }); assert.deepEqual([h.trackers[1].activity, h.trackers[1].effort], ['ride', 'relaxed']);
+  h.host.handle({ action: 'activity', id: 1, activity: 'drive', effort: 'precise' }); assert.equal(h.trackers[1].activity, 'ride');
+  h.host.handle({ action: 'stop', id: 2 }); assert.equal(h.trackers[1].stopped, true, 'nothing to keep on standby while it waits');
 });
-test('refused permission, waiting for the phone and a change of travel mode reach the right stream', async () => {
-  const h = sensorHost(); h.host.handle({ action: 'start', id: 1, intervalMs: 1000 }); h.pending.shift()(false); await flush();
-  assert.equal(h.replies[0].code, 'denied');
-  h.host.handle({ action: 'start', id: 2, intervalMs: 1000 }); h.pending.shift()(true); await flush();
-  h.trackers[0].callbacks.onWaitingForPhone(); assert.equal(h.replies[1].kind, 'waiting-for-phone');
-  h.host.handle({ action: 'activity', id: 2, activity: 'ride' }); assert.equal(h.trackers[0].activity, 'ride');
-  h.host.handle({ action: 'activity', id: 1, activity: 'drive' }); assert.equal(h.trackers[0].activity, 'ride');
-  h.trackers[0].callbacks.onError('off', 'denied'); assert.equal(h.replies[2].code, 'denied');
+test('with While Using permission a stopped stream stays on standby, so the next route starts behind the lock', () => {
+  const h = sensorHost('in-use'); h.host.handle({ action: 'start', id: 1, intervalMs: 1000, activity: 'drive' });
+  h.trackers[0].callbacks.onLocation(fix); h.host.handle({ action: 'stop', id: 1 });
+  assert.equal(h.trackers[0].stopped, undefined); assert.equal(h.trackers[0].effort, 'standby'); assert.equal(h.timers.size, 1);
+  h.trackers[0].callbacks.onLocation(fix); assert.equal(h.replies.length, 1, 'nobody is told on standby');
+  h.host.handle({ action: 'start', id: 2, intervalMs: 1000, activity: 'walk' });
+  assert.equal(h.trackers.length, 1); assert.deepEqual([h.trackers[0].activity, h.trackers[0].effort], ['walk', 'precise']); assert.equal(h.timers.size, 0);
+  h.trackers[0].callbacks.onLocation(fix); assert.equal(h.replies[1].id, 2);
+  h.host.handle({ action: 'stop', id: 2 }); const [[expire, ms]] = [...h.timers]; assert.equal(ms, 600_000); expire();
+  assert.equal(h.trackers[0].stopped, true, 'not for ever');
+  h.host.handle({ action: 'start', id: 3, intervalMs: 1000 }); h.host.handle({ action: 'stop', id: 3 }); h.host.stop();
+  assert.equal(h.trackers[1].stopped, true, 'closing Navigate ends standby'); assert.equal(h.timers.size, 0);
+});
+test('with Always a stopped stream just stops', () => {
+  const h = sensorHost('always'); h.host.handle({ action: 'start', id: 1, intervalMs: 1000 }); h.host.handle({ action: 'stop', id: 1 });
+  assert.equal(h.trackers[0].stopped, true); assert.equal(h.timers.size, 0);
+});
+test('what Settings allow is told at once and on every change, until Navigate closes', () => {
+  const h = sensorHost('in-use'); h.host.handle({ action: 'access' }); h.changeAccess('always');
+  assert.deepEqual(h.replies.map(reply => [reply.kind, reply.access]), [['access', 'in-use'], ['access', 'always']]);
+  h.host.handle({ action: 'open-settings' }); assert.equal(h.settingsOpened(), 1);
+  h.host.stop(); assert.equal(h.isWatching(), false);
 });
 test('maps questions go to MapKit without needing GPS, and answers carry their id', () => {
   const h = sensorHost(), a = { latitude: 1, longitude: 2 }, b = { latitude: 3, longitude: 4 };
@@ -101,9 +121,8 @@ test('maps questions go to MapKit without needing GPS, and answers carry their i
   assert.equal(JSON.stringify(h.replies), JSON.stringify([7, 8, 9].map(id => ({ kind: 'maps', id, json: '{}' }))));
   assert.equal(h.trackers.length, 0);
 });
-test('Navigate host releases GPS and compass together and ignores an old stream error', async () => {
+test('Navigate host releases GPS and compass together and ignores an old stream error', () => {
   const h = sensorHost(); h.host.handle({ action: 'start', id: 1, intervalMs: 1000 });
-  h.pending.shift()(true); await flush();
   h.host.handle({ action: 'compass', enabled: true }); h.heading();
   assert.equal(h.replies[0].declination, 12.5);
   h.trackers[0].callbacks.onLocation(fix); assert.equal(h.replies[1].kind, 'location');

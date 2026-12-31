@@ -1,7 +1,7 @@
 /** Reads the JSON FaceclawMaps.m answers with; keep both in step. */
 import { feedText } from "./feed-text";
-import { bendAt, cumulativeMeters, haversineMeters } from "./geo";
-import { readInstruction } from "./instruction";
+import { bendAt, cumulativeMeters, haversineMeters, ringAt } from "./geo";
+import { readArrival, readInstruction } from "./instruction";
 import { isNavigateErrorCode, NavigateError } from "./navigate-error";
 import type { Maneuver, Place, Point, RoadMode, Route } from "./route-types";
 
@@ -86,9 +86,11 @@ function parseRoute(route: Json, mode: RoadMode): Route | null {
     // One junction can come as several short steps: the same turn onto the same road is said once.
     const last = maneuvers[maneuvers.length - 1];
     const isRepeat = last && atMeters - last.atMeters < SAME_JUNCTION_M && last.turn === turn.turn && last.street === turn.street;
-    if (!isRepeat) maneuvers.push({ atMeters, ...turn });
+    if (isRepeat) continue;
+    const ring = turn.turn === "roundabout" ? ringAt(coordinates, cumulative, atMeters) : null;
+    maneuvers.push({ atMeters, ...turn, ...(ring && { ring }) });
   }
-  maneuvers.push({ atMeters: total, turn: "arrive", street: "", exit: null });
+  maneuvers.push({ atMeters: total, turn: readArrival(ends[ends.length - 1]?.instruction ?? ""), street: "", exit: null });
   return {
     name: feedText(route.name),
     distanceMeters: amount(route.meters) || total,

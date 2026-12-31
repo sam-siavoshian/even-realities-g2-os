@@ -1,17 +1,20 @@
 /** What the app needs from a trip under way, on the road or by public transport. */
-import type { TrackedLocation, TrackingActivity } from "../../native/location-types";
+import type { TrackedLocation, TrackingActivity, TrackingEffort } from "../../native/location-types";
+import type { Sign } from "./maneuver-icons";
 import type { NavigateError } from "./navigate-error";
-import type { Place, Point, RoadMode, Route, TravelMode, Turn } from "./route-types";
+import type { Place, Point, RoadMode, Route, TravelMode } from "./route-types";
 import type { Departure, RideLeg, TransitTrip, Vehicle } from "./transit";
 
 /** What the guidance screen shows; the times are timestamps. */
 export type Guidance =
   | {
-      kind: "turn"; mode: RoadMode; turn: Turn; exit: number | null; meters: number;
+      kind: "turn"; mode: RoadMode; sign: Sign; exit: number | null; meters: number;
       /** The street or place to look for, else what to do. */
       label: string;
       /** The turn right after, when it follows too closely to wait. */
-      following: Turn | null;
+      following: Sign | null;
+      /** Nothing to do for a good while. */
+      isCalm: boolean;
       remainingMeters: number; remainingSec: number;
       /** The bus or train this walk leads to. */
       ride: RideLeg | null;
@@ -25,7 +28,7 @@ export type Guidance =
 
 /** A row of the list of what is still to come. */
 export type StepRow =
-  | { kind: "turn"; turn: Turn; label: string; meters: number }
+  | { kind: "turn"; sign: Sign; label: string; meters: number }
   | { kind: "walk"; label: string; meters: number; seconds: number }
   | { kind: "ride"; vehicle: Vehicle; ride: RideLeg };
 
@@ -44,14 +47,20 @@ export interface Trip {
   readonly arrived: boolean;
   /** What the wearer is doing now, which sets how hard GPS works. */
   readonly activity: TrackingActivity;
+  readonly effort: TrackingEffort;
+  /** Changes with every new thing to do. */
+  readonly instruction: string;
   onFix(fix: TrackedLocation): void;
-  /** Called every second or so: time passes without GPS too. */
+  /** Time passes without GPS too: called again after tickMs. */
   tick(): void;
+  readonly tickMs: number;
   guidance(): Guidance;
   steps(): StepRow[];
   line(): TripLine;
   /** Something is about to need doing: the display should stay on. */
   needsAttention(): boolean;
+  /** Nothing to do for a good while: the display may go dark. */
+  isCalm(): boolean;
   /** Late answers from the network change nothing any more. */
   stop(): void;
 }

@@ -1,4 +1,4 @@
-import type { TrackedLocation, TrackingActivity } from "../../native/location-types";
+import type { TrackedLocation, TrackingActivity, TrackingEffort } from "../../native/location-types";
 import { cumulativeMeters, snapToLine } from "./geo";
 import { toNavigateError } from "./navigate-error";
 import { RoadTrip } from "./road-trip";
@@ -15,6 +15,8 @@ const REPLAN_INTERVAL_MS = 60_000;
 /** The display stays on from this long before the ride leaves or arrives. */
 const LEAVING_SOON_MS = 60_000;
 const GETTING_OFF_SOON_MS = 90_000;
+/** Rides are told in whole minutes and stops. */
+const TICK_MS = 1_000;
 
 /** A trip by bus and train: the walks go turn by turn, the rides stop by stop. */
 export class TransitJourney implements Trip {
@@ -42,6 +44,18 @@ export class TransitJourney implements Trip {
 
   get activity(): TrackingActivity {
     return this.status.stage === "ride" ? "ride" : "walk";
+  }
+
+  get effort(): TrackingEffort {
+    return this.walk?.trip.effort ?? "precise";
+  }
+
+  get instruction(): string {
+    return `${this.told}/${this.walk?.trip.instruction ?? ""}`;
+  }
+
+  get tickMs(): number {
+    return this.walk?.trip.tickMs ?? TICK_MS;
   }
 
   onFix(fix: TrackedLocation): void {
@@ -97,6 +111,13 @@ export class TransitJourney implements Trip {
     const now = this.services.now();
     if (this.status.stage === "wait") return leg.departMs - now <= LEAVING_SOON_MS;
     return this.status.getOff === "now" || (this.status.getOff === "next" && leg.arriveMs - now <= GETTING_OFF_SOON_MS);
+  }
+
+  isCalm(): boolean {
+    const { leg } = this.guide;
+    if (!leg || this.status.missed || this.needsAttention()) return false;
+    if (leg.kind === "walk") return this.walk?.trip.isCalm() ?? false;
+    return this.status.stage === "wait" || this.status.getOff === "later";
   }
 
   stop(): void {

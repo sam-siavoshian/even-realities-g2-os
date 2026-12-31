@@ -19,17 +19,17 @@ const near = (actual, expected, within, what) => assert.ok(Math.abs(actual - exp
 test('each instruction belongs to the end of its step, and the last one is the arrival', () => {
   const { maneuvers, distanceMeters, name } = route(CITY);
   assert.equal(JSON.stringify(maneuvers.map((m) => [m.turn, m.street, Math.round(m.atMeters / 10) * 10])),
-    JSON.stringify([['right', 'Oak St', 500], ['left', 'Pine St', 900], ['arrive', '', 1200]]));
+    JSON.stringify([['right', 'Oak St', 500], ['left', 'Pine St', 900], ['arrive-right', '', 1200]]));
   near(distanceMeters, 1200, 1, 'length'); assert.equal(name, 'Main St');
 });
 
 test('instructions are read for the turn, the sign and the exit', () => {
   const read = (text, bend = 0) => { const r = readInstruction(text, bend); return r && [r.turn, r.street, r.exit]; };
   assert.deepEqual(read('Take a sharp left onto Canal St'), ['sharp-left', 'Canal St', null]);
-  assert.deepEqual(read('Keep left onto the I-80 E'), ['slight-left', 'I-80 E', null]);
-  assert.deepEqual(read('Take exit 43A onto I-380 toward San Bruno'), ['slight-right', 'Exit 43A · I-380', null]);
+  assert.deepEqual(read('Keep left onto the I-80 E'), ['keep-left', 'I-80 E', null]);
+  assert.deepEqual(read('Take exit 43A onto I-380 toward San Bruno'), ['exit-right', 'Exit 43A · I-380', null]);
   assert.deepEqual(read('At the roundabout, take the third exit onto The Mall'), ['roundabout', 'The Mall', 3]);
-  assert.deepEqual(read('Turn around when possible'), ['uturn', '', null]);
+  assert.deepEqual(read('Turn around when possible'), ['uturn-left', '', null]);
   assert.deepEqual(read('Turn right onto the sidewalk'), ['right', '', null], 'a way without a name');
   assert.deepEqual(read('Turn right onto Path Ave'), ['right', 'Path Ave', null]);
   assert.equal(read('Walk up the stairs')[0], 'stairs');
@@ -80,7 +80,7 @@ test('a missed turn is noticed within seconds, and a glance down the wrong stree
   const seen = follow(follower, straightOn);
   const missedAt = straightOn.findIndex((fix, i) => i * 13 + 300 > 500);
   const noticedAt = seen.findIndex((p) => p.offRoute);
-  assert.ok(noticedAt > missedAt && noticedAt - missedAt <= 8, `noticed ${noticedAt - missedAt} s after the corner`);
+  assert.ok(noticedAt > missedAt && noticedAt - missedAt <= 5, `noticed ${noticedAt - missedAt} s after the corner`);
 
   const briefly = new RouteFollower(route(CITY), 'walk');
   const glance = follow(briefly, track([[0, 400], [0, 520], [0, 500], [200, 500]], 1.4));
@@ -109,16 +109,17 @@ test('driving on through a tunnel goes by speed, up to the next turn and no furt
   const fixes = track([[0, 0], [0, 200]], 13);
   const before = follow(follower, fixes).at(-1);
   const lastMs = fixes.at(-1).timestampMs;
-  near(follower.coast(lastMs + 10_000).metersToNext, before.metersToNext - 130, 2, 'ten seconds in');
-  assert.equal(follower.coast(lastMs + 60_000).metersToNext, 0);
-  assert.equal(follower.coast(lastMs + 60_000).nextIndex, 0);
-  assert.equal(follower.coast(lastMs + 600_000), null, 'not forever');
+  near(follower.predict(lastMs + 10_000).metersToNext, before.metersToNext - 130, 2, 'ten seconds in');
+  assert.equal(follower.predict(lastMs + 60_000).metersToNext, 0);
+  assert.equal(follower.predict(lastMs + 60_000).nextIndex, 0);
+  assert.equal(follower.predict(lastMs + 600_000), null, 'not forever');
   const out = follow(follower, track([[100, 500], [390, 500]], 13, { startMs: lastMs + 35_000 }));
   assert.equal(out[0].nextIndex, 1); assert.equal(out.at(-1).offRoute, false);
 
   const walker = new RouteFollower(route(CITY), 'walk');
-  walker.update(fixes[0]);
-  assert.equal(walker.coast(fixes[0].timestampMs + 10_000), null, 'a walker may just have stopped');
+  walker.update({ ...fixes[0], speedMps: 1.4 });
+  near(walker.predict(fixes[0].timestampMs + 1_000).metersToNext, 498.6, 0.1, 'between two fixes');
+  near(walker.predict(fixes[0].timestampMs + 60_000).metersToNext, 495.8, 0.1, 'a walker may just have stopped');
 });
 
 test('a hopeless fix changes nothing', () => {
@@ -150,7 +151,7 @@ test('warnings come earlier the faster one goes', () => {
   assert.equal(turnStage('walk', 100, 1.4), 'far'); assert.equal(turnStage('walk', 30, 1.4), 'soon'); assert.equal(turnStage('walk', 9, 1.4), 'now');
   assert.equal(turnStage('drive', 700, 13), 'far'); assert.equal(turnStage('drive', 700, 30), 'soon');
   assert.equal(turnStage('drive', 80, 13), 'now'); assert.equal(turnStage('drive', 80, 5), 'soon');
-  assert.equal(turnStage('drive', 1000, 100), 'soon'); assert.equal(turnStage('drive', 1300, 100), 'far');
+  assert.equal(turnStage('drive', 1300, 30), 'soon', 'an exit off a motorway is told earlier'); assert.equal(turnStage('drive', 1700, 100), 'far');
   assert.equal(followsClosely('drive', 100, 13), true); assert.equal(followsClosely('walk', 100, 1.4), false);
 });
 
@@ -165,9 +166,9 @@ test('off route with no network: says so, asks again after a while, then carries
   const drive = async (fixes) => { for (const fix of fixes) { nowMs = fix.timestampMs; trip.onFix(fix); await flush(); } };
   await drive(track([[0, 440], [0, 700]], 13));
   assert.equal(JSON.stringify(trip.guidance()), '{"kind":"message","title":"Off route","hint":"No connection"}');
-  assert.equal(asked, 1); assert.equal(trip.needsAttention(), false);
+  assert.equal(asked, 2, 'every few seconds'); assert.equal(trip.needsAttention(), false);
   const before = alerts; isOnline = true;
   await drive(track([[0, 900], [0, 1000]], 13, { startMs: nowMs + 13_000 }));
-  assert.equal(asked, 2); assert.equal(trip.guidance().label, 'Elm St'); assert.equal(alerts, before + 1, 'told of the new way once');
-  trip.stop(); await drive(track([[300, 0], [900, 0]], 13, { startMs: nowMs + 60_000 })); assert.equal(asked, 2);
+  assert.equal(asked, 3); assert.equal(trip.guidance().label, 'Elm St'); assert.equal(alerts, before + 1, 'told of the new way once');
+  trip.stop(); await drive(track([[300, 0], [900, 0]], 13, { startMs: nowMs + 60_000 })); assert.equal(asked, 3);
 });

@@ -1,4 +1,4 @@
-import { type LocationTrackerCallbacks, type TrackingActivity } from '../../native/location-types'
+import { type LocationAccess, type LocationTrackerCallbacks, type TrackingActivity, type TrackingEffort } from '../../native/location-types'
 import { type CompassEvent } from '../../native/compass-types'
 import { type NavigationSensorEvent, type NavigationSensorRequest } from './navigation-sensors-messages'
 export { type TrackedLocation } from '../../native/location-types'
@@ -10,6 +10,7 @@ const listeners = new Set<(event: CompassEvent) => void>()
 const trackers = new Map<number, LocationTracker>()
 let nextId = 0
 let declination: number | null = null
+let accessListener: ((access: LocationAccess) => void) | null = null
 function send(request: NavigationSensorRequest): void {
   global.postMessage({ type: 'navigation-sensors', request })
 }
@@ -22,8 +23,8 @@ export class LocationTracker {
     this.id = ++nextId; trackers.set(this.id, this)
     send({ action: 'start', id: this.id, intervalMs, activity })
   }
-  setActivity(activity: TrackingActivity): void {
-    if (this.id) send({ action: 'activity', id: this.id, activity })
+  setActivity(activity: TrackingActivity, effort: TrackingEffort = 'precise'): void {
+    if (this.id) send({ action: 'activity', id: this.id, activity, effort })
   }
   stop(): void {
     if (!this.id) return
@@ -41,8 +42,15 @@ export function handleNavigationSensorEvent(event: NavigationSensorEvent): void 
     declination = event.declination
     for (const listener of [...listeners]) listener(event.event)
   } else if (event.kind === 'maps') receiveMapsAnswer(event.id, event.json)
+  else if (event.kind === 'access') accessListener?.(event.access)
   else trackers.get(event.id)?.receive(event)
 }
+/** What the phone's Settings allow, now and after every change. */
+export function watchLocationAccess(listener: (access: LocationAccess) => void): void {
+  accessListener = listener
+  send({ action: 'access' })
+}
+export function openLocationSettings(): void { send({ action: 'open-settings' }) }
 export function addCompassListener(listener: (event: CompassEvent) => void): () => void {
   listeners.add(listener)
   return () => { listeners.delete(listener) }

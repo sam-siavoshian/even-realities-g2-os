@@ -32,8 +32,18 @@ export type TrackedLocation = {
  */
 export type TrackingActivity = "walk" | "bike" | "drive" | "ride";
 
-/** Why a stream failed: the phone's Settings forbid it, or anything else. */
-export type LocationErrorCode = "denied" | "failed";
+/**
+ * "relaxed" saves battery on a long way with nothing to do; "standby" reports
+ * nothing and only keeps the stream allowed. Kept in step with FaceclawLocation.m;
+ * Android ignores it.
+ */
+export type TrackingEffort = "precise" | "relaxed" | "standby";
+
+/** What the phone's Settings allow. Kept in step with FaceclawLocation.m. */
+export type LocationAccess = "always" | "in-use" | "imprecise" | "denied" | "not-asked";
+
+/** Why a stream failed: the phone's Settings forbid it or make it too vague, or anything else. */
+export type LocationErrorCode = "denied" | "imprecise" | "failed";
 
 export type LocationTrackerCallbacks = {
   onLocation: (location: TrackedLocation) => void;

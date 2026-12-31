@@ -1033,6 +1033,17 @@ class Shell {
     return isAppInUse ? Math.max(configured, READING_TIMEOUT_MS) : configured;
   }
 
+  /** Something is going on that isn't seen in the inputs. */
+  private isOccupied(): boolean {
+    return Boolean(this.activeVoiceLayer || this.activeKeyboardLayer || this.assistantSession?.isTurnActive()
+      || this.foregroundWindow()?.isVoiceCapturing?.() || this.notices.isShowing());
+  }
+
+  /** A window has nothing to show for now: sleep, unless the wearer is at something else. */
+  sleepFromWindow(windowId: string): void {
+    if (this.isWindowFocused(windowId) && this.stack.isAtBase() && !this.isOccupied()) this.sleep();
+  }
+
   /** Idle timeout: sleep if it elapsed. Returns whether it slept. */
   applyScreenTimeout(nowMs = Date.now()): boolean {
     const timeoutMs = this.idleTimeoutMs();
@@ -1045,9 +1056,7 @@ class Shell {
     // tool loop can run for a while with no input); once the turn ends and
     // the Done/Follow-up menu is showing, the normal idle timeout resumes.
     // A foreground window that is playing video holds it off the same way.
-    const foreground = this.foregroundWindow();
-    if (this.activeVoiceLayer || this.activeKeyboardLayer || this.assistantSession?.isTurnActive() ||
-        foreground?.isVoiceCapturing?.() || foreground?.keepsScreenOn?.() || this.notices.isShowing()) {
+    if (this.isOccupied() || this.foregroundWindow()?.keepsScreenOn?.()) {
       this.lastInputAtMs = nowMs;
       return false;
     }

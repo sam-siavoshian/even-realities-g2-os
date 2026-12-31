@@ -73,7 +73,7 @@ function shellEnv(options = {}) {
     'native/settings-store': settingsStore(values),
     'native/frame-timings': timings,
     'native/svg-rasterizer': { rasterizeSvg: () => null },
-    'native/notification-icons': { ALL_NOTIFICATIONS: {}, readActiveNotifications: () => [], readActiveNotificationIcons: () => ({ icons: [], keys: [], stale: false }), onAndroidNotificationsChanged: () => () => {} },
+    'native/notification-icons': { ALL_NOTIFICATIONS: {}, readActiveNotifications: () => [], readActiveNotificationIcons: () => ({ icons: [], keys: [], stale: false }), onAndroidNotificationsChanged: () => () => {}, openNotificationList: () => () => {} },
     'native/notification-types': { NOTIFICATION_ICON_SIZE: 25 },
     'native/phone-battery': { readPhoneBatteryState: () => ({ battery: 80, charging: false }) },
     ...native,
@@ -82,7 +82,8 @@ function shellEnv(options = {}) {
     const { BdfFont } = appLoader(mocks)('graphics/bdffont');
     const font = BdfFont.parse(fs.readFileSync(path.join(ROOT, fontFile), 'utf8'));
     mocks['graphics/ui-fonts'] = { getDefaultSmallFont: () => font, getDefaultMediumFont: () => font, getDefaultLargeFont: () => font, getUnscaledSmallFont: () => font,
-      getUiFontSelection: () => ({ kind: 'bitmap', face: 'terminus' }) };
+      getUiFontSelection: () => ({ kind: 'bitmap', face: 'terminus' }),
+      UiFontOverride: class { small() { return font; } medium() { return font; } large() { return font; } } };
   }
   const load = appLoader(mocks, globals);
   const { shell, rawInputEventToInputEvent } = load('ui/shell/shell');
