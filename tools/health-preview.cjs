@@ -10,9 +10,8 @@
  * "does this layout look right?" - that never needed a device in the loop.
  *
  * Everything the health screens draw goes into a `GrayImage` through code that
- * imports nothing from NativeScript: `health/health-chart.ts` (the primitives),
- * `health/health-glance.ts` (the glasses pages) and
- * `health/health-phone-chart.ts` (the phone bitmap). So this script calls the
+ * imports nothing from NativeScript: `health/health-chart.ts` (the primitives)
+ * and `health/health-phone-chart.ts` (the phone bitmap). So this script calls the
  * REAL drawing functions with fixture data and writes what comes back. The
  * previews cannot drift from the app, because they are not a second
  * implementation of it - they are the same functions the device calls.
@@ -48,7 +47,7 @@
  * `--real DIR` reads a `sleep.jsonl` (and, if present, a `samples-*.jsonl`)
  * copied out of `files/health/` under `com.faceclaw.app` and renders the sleep
  * surfaces from THAT instead of from fixtures. Nothing about the drawing
- * changes - it is the same `drawGlancePage` and `renderPhoneChart` - so the
+ * changes - it is the same `renderPhoneChart` - so the
  * question it answers is only ever "what does the real data look like in the
  * layout we already have", never "should the layout be different".
  *
@@ -102,13 +101,12 @@ const {
   stageSeconds,
   formatDuration,
 } = require(path.join(BUILD, "health/health-derive.js"));
-const { drawGlancePage, GLANCE_PAGES } = require(path.join(BUILD, "health/health-glance.js"));
 const { drawHealthCard } = require(path.join(BUILD, "health/health-card.js"));
 const { convertRecords } = require(path.join(BUILD, "health/health-ingest.js"));
 const { HealthStore } = require(path.join(BUILD, "health/health-store.js"));
 const { renderPhoneChart } = require(path.join(BUILD, "health/health-phone-chart.js"));
 const { stageLabel } = require(path.join(BUILD, "health/sleep-stages.js"));
-const { DAY_MS, SAMPLE_METRICS, startOfLocalDay } = require(path.join(BUILD, "health/health-types.js"));
+const { DAY_MS, startOfLocalDay } = require(path.join(BUILD, "health/health-types.js"));
 const UPNG = require("upng-js");
 
 // --- arguments -------------------------------------------------------------
@@ -234,27 +232,6 @@ const todaySamples = fixtures.samples.filter(
 const summary = dailySummary(todaySamples, fixtures.sleep, TODAY);
 const lastNight = fixtures.sleep.find((session) => session.dayStartMs === TODAY);
 
-const hourly = {};
-for (const metric of SAMPLE_METRICS) {
-  hourly[metric] = rollupSeries(todaySamples, {
-    metric,
-    granularity: "hour",
-    startMs: TODAY,
-    endMs: TODAY + DAY_MS,
-  });
-}
-
-const glanceData = {
-  summary,
-  hourly,
-  stageBands: lastNight ? hypnogram(lastNight) : [],
-  nowMs: NOW,
-  // The badge the glasses footer draws. It must follow the DATA, or a real
-  // render comes out stamped "Sample data" and the preview lies about the one
-  // thing it exists to show.
-  fixture: !real,
-};
-
 // --- PNG out ---------------------------------------------------------------
 const written = [];
 
@@ -279,22 +256,6 @@ function writePng(name, image) {
   written.push({ name: path.basename(file), size: `${baked.width}x${baked.height}`, ink: `${inkPercent}%` });
   if (lit === 0) console.error(`  !! ${file} is entirely blank`);
 }
-
-// --- the glasses: 640x480, the G2 lens ------------------------------------
-// As a window with a border line along every edge: the padding the shell
-// suggests there (app/ui/viewport.ts BORDER_EDGE_PADDING).
-const EDGE_PADDING = 8;
-const LENS = {
-  width: 640, height: 480,
-  padding: { top: EDGE_PADDING, right: EDGE_PADDING, bottom: EDGE_PADDING, left: EDGE_PADDING },
-};
-GLANCE_PAGES.forEach((page, index) => {
-  const name =
-    page.kind === "overview" ? "overview" : page.kind === "sleep" ? "sleep" : page.metric;
-  const image = new GrayImage(LENS.width, LENS.height, 0);
-  drawGlancePage(image, LENS, fonts, page, glanceData);
-  writePng(`glasses-${String(index + 1).padStart(2, "0")}-${name}`, image);
-});
 
 // --- the phone -------------------------------------------------------------
 /**

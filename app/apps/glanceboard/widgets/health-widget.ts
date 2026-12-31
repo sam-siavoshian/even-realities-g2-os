@@ -5,16 +5,24 @@ import { drawHealthCard, type HealthCardData } from "../../../health/health-card
 import { syncLiveRecords } from "../../../health/health-live";
 import { isFixtureData } from "../../../health/health-seed";
 import { healthStore } from "../../../health/health-store-files";
+import type { HealthSource } from "../../../health/health-source";
+import { snapshotCard } from "../../../health/snapshot-card";
 import { startOfLocalDay } from "../../../health/health-types";
+import { healthSource } from "../../../native/health";
 import { type GlanceWidget } from "../widget";
 
 /** Saved daily metrics, refreshed while visible without extra BLE polling. */
 export class HealthWidget implements GlanceWidget {
   private data: HealthCardData = { kind: "empty" };
   private timer: ReturnType<typeof setInterval> | null = null;
+  private unwatch: (() => void) | null = null;
 
   start(requestRender: () => void): void {
     this.stop();
+    if (global.isIOS) {
+      this.followAppleHealth(healthSource(), requestRender);
+      return;
+    }
     const refresh = (): void => {
       this.refresh();
       requestRender();
@@ -26,6 +34,17 @@ export class HealthWidget implements GlanceWidget {
   stop(): void {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
+    this.unwatch?.();
+    this.unwatch = null;
+  }
+
+  private followAppleHealth(source: HealthSource, requestRender: () => void): void {
+    const refresh = (): void => {
+      this.data = snapshotCard(source, Date.now());
+      requestRender();
+    };
+    refresh();
+    this.unwatch = source.watch(refresh);
   }
 
   private refresh(): void {

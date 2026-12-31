@@ -3,8 +3,11 @@ import { truncateText } from "../graphics/textwrap";
 import { formatDuration, type DailySummary, type MetricSummary } from "./health-derive";
 
 export type HealthCardData =
-  | { kind: "live"; summary: DailySummary; hasSteps: boolean; hasCalories: boolean }
-  | { kind: "fixture" | "empty" | "error" };
+  | { kind: "live"; summary: HealthCardSummary; hasSteps: boolean; hasCalories: boolean }
+  | { kind: "fixture" | "empty" | "error" | "setup" };
+
+/** What the card shows of a day. */
+export type HealthCardSummary = Pick<DailySummary, "steps" | "calories" | "heartRate" | "hrv" | "spo2"> & { sleep: { totalSec: number } | null };
 
 const PAD = 8;
 
@@ -16,9 +19,11 @@ export function drawHealthCard(image: GrayImage, data: HealthCardData, small: Ui
 
   const top = PAD + small.lineHeight + 6;
   if (data.kind !== "live") {
-    const title = data.kind === "fixture" ? "Sample data"
+    const title = data.kind === "setup" ? "Not set up yet"
+      : data.kind === "fixture" ? "Sample data"
       : data.kind === "error" ? "Health unavailable" : "No health data today";
-    const subtitle = data.kind === "fixture" ? "Open Health for details"
+    const subtitle = data.kind === "setup" ? "Open Health to begin"
+      : data.kind === "fixture" ? "Open Health for details"
       : data.kind === "error" ? "Open Health to retry" : "Open Health to sync";
     const font = medium.measureText(title) <= image.width - PAD * 2 ? medium : small;
     const y = Math.round(top + (image.height - PAD - top - font.lineHeight - small.lineHeight - 6) / 2);

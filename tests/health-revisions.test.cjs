@@ -32,8 +32,7 @@ const {
   SLEEP_STACK_ORDER,
   rangeAverageText,
 } = require("../.test-build/app/health/health-chart.js");
-const { GLANCE_PAGES } = require("../.test-build/app/health/health-glance.js");
-const { startOfLocalDay, DAY_MS, SAMPLE_METRICS } = require("../.test-build/app/health/health-types.js");
+const { startOfLocalDay, DAY_MS } = require("../.test-build/app/health/health-types.js");
 
 test("the two sleep stage orders are stated in opposite directions but agree on screen", () => {
   // Week/month/quarter: stacked upward from zero, deep at the bottom.
@@ -175,15 +174,4 @@ test("HRV reached the daily summary", () => {
   assert.ok(summary.hrv, "HRV is on the glance now - Chris revised the spec");
   assert.ok(summary.hrv.hasData);
   assert.ok(summary.hrv.max >= summary.hrv.min);
-});
-
-test("the glasses cursor walks the summary, every parameter, then sleep", () => {
-  assert.equal(GLANCE_PAGES[0].kind, "overview", "the glance is where it opens");
-  assert.equal(GLANCE_PAGES[GLANCE_PAGES.length - 1].kind, "sleep");
-  const walked = GLANCE_PAGES.filter((page) => page.kind === "metric").map((page) => page.metric);
-  assert.deepEqual(
-    [...walked].sort(),
-    [...SAMPLE_METRICS].sort(),
-    "every measured parameter is reachable by scrolling",
-  );
 });

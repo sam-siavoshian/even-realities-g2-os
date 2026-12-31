@@ -1,7 +1,7 @@
 /**
  * The phone graph view's BITMAP, built without touching the phone.
  *
- * Same split, and for the same reason, as `health-glance.ts` is split out of
+ * Same split, and for the same reason, as `apps/health/drawing.ts` is split out of
  * the glasses app: `health-view-model.ts` owns the store reads, the measured
  * box, the fold class and the `ImageSource` conversion - all NativeScript - and
  * hands this file a size, a font and some already-selected data. What comes
