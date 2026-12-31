@@ -39,6 +39,7 @@ function fixture() {
   const logFile = { text: '', writes: 0, appends: 0, failing: false,
     writeTextSync(text) { this.writes++; this.text = text; },
     appendTextSync(text, onError) { this.appends++; if (this.failing) onError(new Error('disk full')); else this.text += text; } };
+  const watchRemote = { host: null, touches: 0 };
   const tasks = new Map(), sent = [], previews = [], received = [], errors = [];
   // The keyboard bridge's service, as the controller sees it: what it was told, and the host it was given.
   const keyboard = { host: null, calls: [], setHost(host) { this.host = host; }, linkReady() { this.calls.push('ready'); },
@@ -216,7 +217,7 @@ function fixture() {
     './glasses-display-state': require('../.test-build/app/g2/glasses-display-state.js'),
     './device-addresses': { loadDeviceAddresses: () => ({ right: 'AA', left: 'BB', ring: '' }) }, './ios-peripheral-identity': { deviceAddressError: () => null },
     './ring-connection': { directRingRole: () => 'glasses', handRingBackToGlassesIfNeeded: () => false, noteRingSessionMode() {} },
-    './wear-remote': { WearRemote: class { schedulePublish() {} noteInput() {} noteTouch() {} } },
+    './wear-remote': { WearRemote: class { constructor(host) { watchRemote.host = host; } schedulePublish() {} noteInput() {} noteTouch() { watchRemote.touches++; } } },
     './firmware-compat': load('app/g2/firmware-compat.ts', { '../version': version }), './reconnect-policy': load('app/g2/reconnect-policy.ts', {}),
     './keyboard/service': { keyboardService: keyboard },
     './ring-connection': { directRingRole: () => 'phone', noteRingSessionMode() {}, handRingBackToGlassesIfNeeded: () => false },
@@ -252,7 +253,7 @@ function fixture() {
     },
   };
   const { IosPreviewController } = load('app/g2/ios-preview-controller.ts', modules, {
-    ...clock, console: { log() {}, warn() {}, error: text => errors.push(text) },
+    ...clock, global: {}, console: { log() {}, warn() {}, error: text => errors.push(text) },
     UIDevice: { currentDevice: {} }, UIApplication: { sharedApplication: phoneState },
     UIApplicationProtectedDataWillBecomeUnavailable: 'lock', UIApplicationProtectedDataDidBecomeAvailable: 'unlock',
     UIDeviceBatteryLevelDidChangeNotification: 'level', UIDeviceBatteryStateDidChangeNotification: 'state',
@@ -285,7 +286,7 @@ function fixture() {
   async function connect() { await controller.connect(); await render(); }
   return { trip, lookUp, boardInput, relay, controller, shell, battery, logFile, errors, remoteHost, keyboard, keyboardChanged: session => shellOptions.onKeyboardInputChanged(session), settings, phoneState, observers,
     get shellOptions() { return shellOptions; }, registered, inProcessApps, agentBridge,
-    get bridge() { return bridge; }, connect, wear: wearing => bridge.emitWear(wearing), settingsChanged: () => settingsChanged(), sent, previews, received, boardStats, hardware, phone, advance, render,
+    get bridge() { return bridge; }, connect, wear: wearing => bridge.emitWear(wearing), settingsChanged: () => settingsChanged(), sent, previews, received, watchRemote, boardStats, hardware, phone, advance, render,
     now: () => now, pendingTimers: () => [...tasks.values()].map(task => task.at - now) };
 }
 test('the session is told which glasses it drives, as a G2 session gets nowhere on a G1', async () => {
@@ -506,6 +507,24 @@ test('phone preview gestures use Glanceboard; losing runtime cleans up holds and
   assert.equal(f.boardStats.starts, f.boardStats.stops);
   f.controller.resume(); await f.render(); assertBlank(f.previews.at(-1).pixels);
   assert.deepEqual([f.boardStats.starts, f.boardStats.standby], [f.boardStats.stops + 1, true], 'still asleep, so a board is ready');
+});
+
+test('a hand tilted to the right arrives as a swipe that says so', async () => {
+  const f = fixture();
+  await f.connect();
+  f.shell.wake('window');
+  f.received.length = 0;
+  await f.watchRemote.host.injectInput('tilt-right');
+  await f.watchRemote.host.injectInput('swipe-right');
+  assert.deepEqual(f.received.map(({ type, tilted }) => [type, tilted]), [['swipe-right', true], ['swipe-right', undefined]]);
+});
+
+test('typing on a paired keyboard holds off the hand in the air', async () => {
+  const f = fixture();
+  await f.connect();
+  const before = f.watchRemote.touches;
+  f.keyboard.host.keyPressed();
+  assert.equal(f.watchRemote.touches, before + 1);
 });
 
 test('the watch pad names what the next gesture lands on, and reads "Display off" while the display sleeps', async () => {

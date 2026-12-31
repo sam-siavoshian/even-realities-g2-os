@@ -172,7 +172,7 @@ test('hands-free transcription this iPhone cannot do says so on the glasses when
     '../ui/shell/shell': { shell: { showAlert: text => alerts.push(text) } },
   })[id] ?? {} });
   const host = Object.create(IosPreviewController.prototype);
-  Object.assign(host, { active: false, continuousClients: new Map(), voiceProvider: () => ({}), onError: text => errors.push(text),
+  Object.assign(host, { active: false, continuousClients: new Map(), transcriptionChoices: new Map(), voiceProvider: () => ({}), onError: text => errors.push(text),
     stopContinuousVoiceCapture: client => ended.push(client) });
   host.startContinuousVoiceCapture('transcribe');
   assert.deepEqual(ended, ['transcribe'], 'one still running on a provider since removed ends');
@@ -185,7 +185,7 @@ test('iOS host forwards hands-free capture mode to the voice bridge', async () =
     ? { iosVoiceInput: { startGlassesCapture: (_session, _voice, _log, endpointing) => captures.push(endpointing) } }
     : id === '../ui/dashboard-settings' ? voiceSettings : {} });
   const host = Object.create(IosPreviewController.prototype);
-  host.communicator = {}; host.state = { phase: 'connected' }; host.continuousClients = new Map();
+  host.communicator = {}; host.state = { phase: 'connected' }; host.continuousClients = new Map(); host.transcriptionChoices = new Map();
   await host.startVoiceCapture(true);
   await host.startVoiceCapture();
   assert.deepEqual(captures, [true, false]);
@@ -300,8 +300,6 @@ test('iOS bandwidth footer toggles live, polls only in foreground and resets its
   const views = [], intervals = new Map(), appEvents = new Map(), settingListeners = new Set();
   let enabled = false, atMs = 0, totals = { messages: 0, bytes: 0, frames: 0 }, nextId = 0;
   let connects = 0, dialledFromBackground, suppressed = false, addressError = 'no test devices';
-  const application = { applicationState: 'inactive' };
-  let bluetooth;
   class View {
     events = new Map(); children = [];
     constructor() { views.push(this); }
@@ -330,7 +328,7 @@ test('iOS bandwidth footer toggles live, polls only in foreground and resets its
     '../apps/launcher': { launcherEntries: () => [] },
     '../apps/all-apps': { ALL_APPS: [] },
     '../g2/ios-preview-controller': { IosPreviewController: class { resume() {} pause() {} connect(fromBackground) { connects++; dialledFromBackground = fromBackground; } } },
-    '../native/ios-bluetooth': { BLE_STATE_POWERED_ON: 5, iosBluetooth: () => ({ onEvent: listener => { bluetooth = listener; } }) },
+    '../native/ios-bluetooth': { BLE_STATE_POWERED_ON: 5, iosBluetooth: () => ({ onEvent() {} }) },
     './phone-gestures': { PhoneGestureRecognizer: class { cancel() {} } },
     './ble-bandwidth-meter': require('../.test-build/app/phone-ui/ble-bandwidth-meter.js'),
     '../native/ble-traffic': { sampleBleTraffic: () => totals },
@@ -343,11 +341,12 @@ test('iOS bandwidth footer toggles live, polls only in foreground and resets its
   };
   modules['./keyboard-input-view-model'] = load('app/phone-ui/keyboard-input-view-model.ts', { require: id => modules[id] });
   modules['./remote-controls-view-model'] = load('app/phone-ui/remote-controls-view-model.ts', { require: id => modules[id] });
+  modules['../g2/ios-glasses-connection'] = load('app/g2/ios-glasses-connection.ts', { require: id =>
+    modules[id] ?? modules[id.replace('./', '../g2/')] ?? modules[id.replace('../phone-ui/', './')] });
   const { createMainPage } = load('app/phone-ui/main-page.ios.ts', {
     require: id => modules[id] ?? {}, Date: { now: () => atMs },
     NSNotificationCenter: { defaultCenter: { addObserverForNameObjectQueueUsingBlock: () => ({}), removeObserver() {} } },
     UIKeyboardWillChangeFrameNotification: 'keyboard', NSOperationQueue: { mainQueue: {} },
-    UIApplication: { sharedApplication: application }, UIApplicationState: { Background: 'background' },
     setInterval: fn => { const id = ++nextId; intervals.set(id, fn); return id; }, clearInterval: id => intervals.delete(id),
     setTimeout: () => 1, clearTimeout() {},
   });
@@ -371,15 +370,6 @@ test('iOS bandwidth footer toggles live, polls only in foreground and resets its
   appEvents.get('suspend')(); assert.equal(connects, 0); appEvents.get('resume')(); assert.equal(connects, 1);
   assert.ok(!dialledFromBackground);
   page.events.get('unloaded')(); assert.equal(appEvents.size, 0); assert.equal(settingListeners.size, 0);
-  // Started in the background (Bluetooth news, the watch) the page never loads: it dials by itself, under the same rules.
-  application.applicationState = 'background';
-  createMainPage(); assert.equal(connects, 2); assert.equal(dialledFromBackground, true);
-  suppressed = true; createMainPage(); assert.equal(connects, 2);
-  suppressed = false; addressError = 'no test devices'; createMainPage(); assert.equal(connects, 2);
-  // Bluetooth coming on dials too.
-  addressError = null;
-  bluetooth({ kind: 'state', state: 4 }); assert.equal(connects, 2);
-  bluetooth({ kind: 'state', state: 5 }); assert.equal(connects, 3);
 });
 
 test('iOS configures an in-process surface before submitting constructor-triggered frames', async () => {
@@ -490,7 +480,7 @@ test('iOS preview voice uses the phone microphone, while connected capture stays
   });
   const host = Object.create(IosPreviewController.prototype);
   host.active = true; host.glassesLocked = false; host.communicator = null; host.state = { phase: 'disconnected' };
-  host.continuousClients = new Map();
+  host.continuousClients = new Map(); host.transcriptionChoices = new Map();
   assert.equal(await host.prepareVoiceCapture(), true);
   await host.startVoiceCapture(true);
   assert.deepEqual(calls, [['prepare', true, true, 'onboard'], ['prepare', true, true, 'onboard'], ['phone', 'onboard', true]]);
@@ -530,7 +520,7 @@ test('iOS continuous capture is shared by windows and restarts after a disconnec
   });
   const host = Object.create(IosPreviewController.prototype);
   Object.assign(host, { active: true, glassesLocked: false, communicator: {}, state: { phase: 'connected' }, sessionConnected: true,
-    continuousClients: new Map(), continuousPending: false, continuousCaptureToken: 0, displayReady: Promise.resolve(),
+    continuousClients: new Map(), transcriptionChoices: new Map(), continuousPending: false, continuousCaptureToken: 0, displayReady: Promise.resolve(),
     glance: { dismiss() {} }, onError: message => calls.push(['error', message]), logBluetooth() {}, fail() {}, requestShellRender() {},
     syncRuntime() {}, flushBluetoothLog() {}, watchStalls() {} });
   const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -618,7 +608,7 @@ test('a continuous capture that fails starts again a few times, and never over a
       : id === '../native/cloud-stt-provider' ? { transcriptionKey: () => '' } : {},
   });
   const host = Object.create(IosPreviewController.prototype);
-  Object.assign(host, { active: true, glassesLocked: false, communicator: {}, state: { phase: 'connected' }, continuousClients: new Map(),
+  Object.assign(host, { active: true, glassesLocked: false, communicator: {}, state: { phase: 'connected' }, continuousClients: new Map(), transcriptionChoices: new Map(),
     continuousPending: false, continuousCaptureToken: 0, continuousRetries: 0, continuousRetryTimer: null, logBluetooth() {} });
   const failed = () => { host.syncContinuousCapture(); host.retryContinuousCapture(); };
   const wait = async () => { timers.pop()?.(); await new Promise(resolve => setImmediate(resolve)); };

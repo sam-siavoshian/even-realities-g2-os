@@ -1,6 +1,6 @@
 import { ConfigSettingBoolean, ConfigSettingEnum, isVoiceProviderSetUp, voiceProviderSetting } from "../../ui/dashboard-settings";
 import { chooseEngine, defaultLanguage, MULTILINGUAL_PROVIDERS, multilingualProvider, type MultilingualProvider } from "../../speech/engine";
-import { formatSpokenRequest, SPOKEN_LANGUAGE_CODES, SPOKEN_LANGUAGES, type SpokenLanguage, type SpokenRequest } from "../../speech/languages";
+import { formatSpokenRequest, isReadable, READABLE_LANGUAGE_CODES, SPOKEN_LANGUAGE_CODES, SPOKEN_LANGUAGES, type SpokenLanguage, type SpokenRequest } from "../../speech/languages";
 import type { TranscriptionChoice } from "../../ui/layers";
 
 /** Whatever is spoken, into the second language. */
@@ -27,7 +27,7 @@ export const translateSecondSetting = new ConfigSettingEnum<SpokenLanguage>({
   storageKey: "translate.second",
   defaultValue: "en",
   dynamicDefault: defaultLanguage,
-  values: SPOKEN_LANGUAGE_CODES,
+  values: READABLE_LANGUAGE_CODES,
   formatValue: languageLabel,
 });
 
@@ -55,7 +55,7 @@ export function directionLabel(direction: Direction): string {
 export function setTranslateLanguages(first: FirstLanguage, second: SpokenLanguage): void {
   const last = { first: translateFirstSetting.get(), second: translateSecondSetting.get() };
   if (first === second) {
-    if (second === last.second) second = last.first === ANY_LANGUAGE ? fallbackFor(first) : last.first;
+    if (second === last.second) second = last.first === ANY_LANGUAGE || !isReadable(last.first) ? fallbackFor(first) : last.first;
     else first = last.second;
   }
   translateFirstSetting.set(first);
@@ -98,12 +98,19 @@ export function translateEngine(direction: Direction): TranscriptionChoice | nul
   const request = translateRequest(direction);
   const chosen = translateProviderSetting.get();
   if (chosen !== "auto" && isVoiceProviderSetUp(chosen)) return { provider: chosen, language: formatSpokenRequest(request) };
+  // Android's own recognizers send everything since the capture's start as one
+  // text that never settles, and Translate needs phrases.
+  if (global.isAndroid) {
+    const provider = multilingualProvider();
+    return provider && { provider, language: formatSpokenRequest(request) };
+  }
   return chooseEngine(request);
 }
 
-/** The directions a tap goes through. Both at once is left out while only one of the languages can be heard. */
+/** The directions a tap goes through: none into a language the glasses can't write. Both at once is left out while only one of the languages can be heard. */
 export function directions(): Direction[] {
-  if (translateFirstSetting.get() === ANY_LANGUAGE) return ["to-second"];
+  const first = translateFirstSetting.get();
+  if (first === ANY_LANGUAGE || !isReadable(first)) return ["to-second"];
   const oneWay: Direction[] = ["to-second", "to-first"];
   return translateEngine("both") || !oneWay.some(translateEngine) ? ["both", ...oneWay] : oneWay;
 }

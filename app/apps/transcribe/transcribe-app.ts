@@ -1,10 +1,11 @@
 import { imageFromAsciiArt, type GrayImage } from "../../graphics/image";
 import { voiceControlBridge } from "../../native/voice-control";
-import { enumSettingMenuItem, onAnySettingChanged, saveRecordingSetting, toggleSettingMenuItem } from "../../ui/dashboard-settings";
+import { enumSettingMenuItem, saveRecordingSetting, toggleSettingMenuItem } from "../../ui/dashboard-settings";
 import { type ContinuousCaptureOptions, type TranscriptionChoice } from "../../ui/layers";
 import { withRecordingIcon } from "../../ui/listening-header";
-import { cannotHear, chooseEngine, defaultLanguage, multilingualProvider, phoneEngine, serviceFailed } from "../../speech/engine";
+import { cannotHear, chooseEngine, defaultLanguage, multilingualProvider, onSettingsSettled, phoneEngine, serviceFailed } from "../../speech/engine";
 import { GESTURE_CLICK, gestureHints } from "../../ui/gestures";
+import { READABLE_LANGUAGE_CODES } from "../../speech/languages";
 import { languageMenuItem } from "../../speech/language-menu";
 import { TimePickerLayer } from "./time-picker";
 import { TranscribeLayer, transcriptTimestamp } from "./transcribe";
@@ -132,6 +133,7 @@ export function createTranscribeAppWindow(options: TranscribeAppOptions): Transc
       },
       languageMenuItem<typeof ANY_LANGUAGE>({
         label: "Language",
+        languages: READABLE_LANGUAGE_CODES,
         current: () => transcribeLanguageSetting.get(),
         first: () => {
           const language = transcribeLanguageSetting.get();
@@ -181,7 +183,7 @@ export function createTranscribeAppWindow(options: TranscribeAppOptions): Transc
     // Not while the capture is still telling everyone.
     if (phone) setTimeout(() => { if (transcription === failed) setCapturing(true, phone); }, 0);
   });
-  const unsubscribeSettings = onAnySettingChanged(() => {
+  const unsubscribeSettings = onSettingsSettled(() => {
     if (!unheard || !chooseEngine(transcribeRequest())) return;
     setCapturing(true);
     app.requestRender();

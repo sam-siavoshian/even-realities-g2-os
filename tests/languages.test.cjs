@@ -7,7 +7,7 @@ const opened = new Set();
 test.afterEach(() => { for (const app of opened) app.window.close(); opened.clear(); });
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
-const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+const settle = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Transcribe and Translate in the real shell, on a phone that hears and
@@ -183,7 +183,8 @@ test('a language nothing hears: says what it takes, a tap goes back, and a key p
   assert.equal(h.captures.at(-1), 'onboard:en+fa');
   await select(h, 'Listen in Farsi');
   h.set(KEY.openai, 'k');
-  await settle();
+  // It may still be being typed.
+  await settle(1050);
   assert.equal(h.captures.at(-1), 'whisper:fa+en');
 });
 

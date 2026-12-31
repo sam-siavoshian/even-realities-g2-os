@@ -36,7 +36,8 @@ export function translatorsFor(from: SpokenLanguage | "", to: SpokenLanguage, on
   if (from && phoneTranslationStatus(from, to, onChange) === "installed") {
     found.push({ id: `phone ${from} ${to}`, translate: (request) => translateOnPhone({ ...request, text: request.speech, from, to }) });
   }
-  const local = model?.provider === "local" ? model : onPhoneModel();
+  // Android's is a download of about 3 GB to load: not for one failed request.
+  const local = model?.provider === "local" ? model : global.isIOS || !found.length ? onPhoneModel() : null;
   if (local) found.push({ id: "local", metered: true, translate: (request) => streamTranslation(local, { ...request, ...names }) });
   const rested = found.filter(({ id }) => Date.now() - (failedAt.get(id) ?? -Infinity) >= COOL_DOWN_MS);
   return [...rested, ...found.filter((translator) => !rested.includes(translator))];

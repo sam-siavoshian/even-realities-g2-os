@@ -1,7 +1,7 @@
 import { ConfigSettingEnum, glassesTypeSetting } from "../../ui/dashboard-settings";
 import { type MicCount } from "../../ui/layers";
 import { defaultLanguage } from "../../speech/engine";
-import { SPOKEN_LANGUAGE_CODES, SPOKEN_LANGUAGES, type SpokenLanguage, type SpokenRequest } from "../../speech/languages";
+import { READABLE_LANGUAGE_CODES, SPOKEN_LANGUAGES, type SpokenLanguage, type SpokenRequest } from "../../speech/languages";
 import { micControlSupported } from "../microphones/mic-control";
 
 /** Whatever is spoken, with an engine that finds out. */
@@ -14,7 +14,7 @@ export const transcribeLanguageSetting = new ConfigSettingEnum<TranscribeLanguag
   storageKey: "transcribe.language",
   defaultValue: "en",
   dynamicDefault: defaultLanguage,
-  values: [ANY_LANGUAGE, ...SPOKEN_LANGUAGE_CODES],
+  values: [ANY_LANGUAGE, ...READABLE_LANGUAGE_CODES],
   formatValue: (value) => (value === ANY_LANGUAGE ? "Automatic" : SPOKEN_LANGUAGES[value].name),
 });
 
@@ -25,7 +25,7 @@ export const transcribeOtherLanguageSetting = new ConfigSettingEnum<SpokenLangua
   storageKey: "transcribe.otherLanguage",
   defaultValue: "fa",
   dynamicDefault: () => (defaultLanguage() === "fa" ? "en" : "fa"),
-  values: SPOKEN_LANGUAGE_CODES,
+  values: READABLE_LANGUAGE_CODES,
   formatValue: (value) => SPOKEN_LANGUAGES[value].name,
 });
 

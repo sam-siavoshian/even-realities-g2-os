@@ -18,9 +18,9 @@ import {
   type FirstLanguage,
 } from "./translate-settings";
 import { downloadPhoneTranslation, phoneTranslationStatus } from "../../native/phone-languages";
-import { cannotHear, chooseEngine, phoneEngine, serviceFailed } from "../../speech/engine";
+import { cannotHear, chooseEngine, onSettingsSettled, phoneEngine, serviceFailed } from "../../speech/engine";
 import { languageMenuItem } from "../../speech/language-menu";
-import type { SpokenLanguage } from "../../speech/languages";
+import { READABLE_LANGUAGE_CODES, SPOKEN_LANGUAGE_CODES, type SpokenLanguage } from "../../speech/languages";
 import { GESTURE_CLICK, gestureHints } from "../../ui/gestures";
 import type { MenuItem } from "../../ui/menu";
 import { micTrayIcon } from "../transcribe/transcribe-app";
@@ -28,7 +28,7 @@ import { transcriptTimestamp } from "../transcribe/transcribe";
 import { voiceControlBridge } from "../../native/voice-control";
 import { type ContinuousCaptureOptions, type TranscriptionChoice } from "../../ui/layers";
 import { openSettingsSubMenu } from "../../ui/dashboard/settings-panel";
-import { enumSettingMenuItem, onAnySettingChanged, saveRecordingSetting, toggleSettingMenuItem } from "../../ui/dashboard-settings";
+import { enumSettingMenuItem, saveRecordingSetting, toggleSettingMenuItem } from "../../ui/dashboard-settings";
 import {
   createInProcessWindow,
   YieldAtRootLayer,
@@ -91,7 +91,7 @@ export function createTranslateAppWindow(options: TranslateAppOptions): InProces
     current = next;
     shown = direction;
     const other = nextOf(direction);
-    layer.setDirection(direction, problem && other !== direction
+    layer.setDirection(direction, engine, problem && other !== direction
       ? `${problem}\n\n${gestureHints([[GESTURE_CLICK, directionLabel(other)]])}` : problem || null);
     capture(engine);
   };
@@ -165,6 +165,7 @@ export function createTranslateAppWindow(options: TranslateAppOptions): InProces
     menuItems: () => [
       languageMenuItem<typeof ANY_LANGUAGE>({
         label: translateFirstSetting.label,
+        languages: SPOKEN_LANGUAGE_CODES,
         current: () => translateFirstSetting.get(),
         first: wearersLanguages,
         other: () => (canHearAnyLanguage() ? { value: ANY_LANGUAGE, label: translateFirstSetting.displayValue(ANY_LANGUAGE) } : null),
@@ -173,6 +174,7 @@ export function createTranslateAppWindow(options: TranslateAppOptions): InProces
       }),
       languageMenuItem({
         label: translateSecondSetting.label,
+        languages: READABLE_LANGUAGE_CODES,
         current: () => translateSecondSetting.get(),
         first: wearersLanguages,
         understood,
@@ -193,7 +195,7 @@ export function createTranslateAppWindow(options: TranslateAppOptions): InProces
         onSelect: (ctx) => {
           ctx.stack.pop();
           openSettingsSubMenu(ctx, "Translate settings", [
-            enumSettingMenuItem(translateProviderSetting),
+            enumSettingMenuItem(translateProviderSetting, { onChange: setUp }),
             toggleSettingMenuItem(translateShowOriginalSetting),
           ]);
         },
@@ -223,11 +225,11 @@ export function createTranslateAppWindow(options: TranslateAppOptions): InProces
   // No network, or a key that is refused: go on with the phone's own engine where it knows the languages.
   const unsubscribeStatus = voiceControlBridge.onStatus((state) => {
     const failed = transcription;
-    const phone = failed && serviceFailed(failed, state) ? phoneEngine(translateRequest(shown)) : null;
+    const phone = !global.isAndroid && failed && serviceFailed(failed, state) ? phoneEngine(translateRequest(shown)) : null;
     // Not while the capture is still telling everyone.
     if (phone) setTimeout(() => { if (transcription === failed) capture(phone); }, 0);
   });
-  const unsubscribeSettings = onAnySettingChanged(setUp);
+  const unsubscribeSettings = onSettingsSettled(setUp);
   setUp();
   return app;
 }
