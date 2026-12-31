@@ -1,4 +1,7 @@
 /**
+ * SamOS never starts this: it would report to the developers of Faceclaw, so
+ * every call here is dropped. It stays so that changes from upstream merge.
+ *
  * The app's analytics API. What is collected, when it's kept and when it's
  * sent is described in analytics-store.ts; the snapshot providers (devices,
  * API-key presence, settings) are in analytics-snapshots.ts.
