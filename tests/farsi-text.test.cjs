@@ -83,6 +83,15 @@ test('vowel marks stay with their letter and do not break the join', () => {
   assert.deepEqual(visualLine('لَا').map(({ codePoint, marks, length }) => [codePoint, marks, length]), [[0xfefb, [0x064e], 3]]);
 });
 
+test('Quranic marks stay with their letter too', () => {
+  // A small high sukun (U+06E1) between seen and meem: seen is medial, meem final.
+  assert.equal(forms('بِسۡمِ'), 'fe91 feb4 fee2');
+  const marks = [[0x0610, 0x061a], [0x064b, 0x065f], [0x0670, 0x0670], [0x06d6, 0x06dc], [0x06df, 0x06e4], [0x06e7, 0x06e8], [0x06ea, 0x06ed]];
+  for (const [first, last] of marks) for (let mark = first; mark <= last; mark++) {
+    assert.equal(forms(`ب${String.fromCodePoint(mark)}ب`), 'fe91 fe90', mark.toString(16));
+  }
+});
+
 test('Farsi runs from right to left, numbers inside it from left to right', () => {
   assert.equal(shown('کتاب خوب!'), `!${reversed('کتاب خوب')}`);
   assert.equal(shown('ساعت ۱۰:۳۰ شد'), `${reversed('شد')} ۱۰:۳۰ ${reversed('ساعت')}`);
@@ -98,6 +107,14 @@ test('brackets and closing punctuation go with the text they belong to', () => {
   assert.equal(shown('من (در شهر) بودم.'), `.${reversed('بودم')} (${reversed('در شهر')}) ${reversed('من')}`);
   assert.equal(shown('نسخه (beta) شد'), `${reversed('شد')} (beta) ${reversed('نسخه')}`);
   assert.equal(shown('the word (شهر) is'), `the word (${reversed('شهر')}) is`);
+});
+
+test('both spellings of an angle bracket pair up', () => {
+  const order = (text) => visualOrder(bidiLevels(Array.from(text, (char) => char.codePointAt(0))));
+  const expected = order('a \u3008\u0633\u3009 b \u3008\u0633 a\u3009 \u0633');
+  assert.deepEqual(order('a \u2329\u0633\u232a b \u2329\u0633 a\u232a \u0633'), expected);
+  assert.deepEqual(order('a \u2329\u0633\u3009 b \u3008\u0633 a\u232a \u0633'), expected);
+  assert.equal(shown('\u0633\u2329\u0634'), plain('\u0634\u232a\u0633'));
 });
 
 test('characters stand where ICU and FriBidi both put them', () => {
@@ -132,6 +149,39 @@ test('a line measures what it draws, and its words are one glyph each', () => {
   assert.ok(Math.abs(last.x + last.glyph.advance - 10 - font.measureText('سلام Ali خوب')) <= 1);
   // The letters are the bundled face's, not whatever the system has.
   assert.ok(rendered.filter(({ codePoint }) => codePoint >= 0x600 && codePoint < 0xff00).every(({ file }) => file === '/app/fonts/farsi/Vazirmatn-Light.ttf'));
+});
+
+/** `count` different words of four letters. */
+const manyWords = (count) => Array.from({ length: count }, (_, i) => [i % 11, Math.floor(i / 11) % 11, Math.floor(i / 121), 3]
+  .map((letter) => 'بتسشصضعغفقک'[letter]).join(''));
+
+test('a screen full of different words is put together once', () => {
+  const words = manyWords(600);
+  const draw = () => words.map((word) => {
+    const image = new GrayImage(100, 30);
+    font.drawText(image, 0, 0, word, 200);
+    return glyphs(image)[0].glyph;
+  });
+  const first = draw();
+  assert.equal(new Set(first).size, words.length);
+  draw().forEach((glyph, i) => assert.equal(glyph, first[i]));
+});
+
+test('wrapping a long transcript again only measures what is new', () => {
+  const { measureRtlText } = load('graphics/farsi-font');
+  let measured = 0;
+  const counting = { farsi: null, advance: () => { measured++; return 8; } };
+  const transcript = Array.from({ length: 3 }, () => manyWords(607).join(' ')).join(' ');
+  const wrap = (text) => {
+    measured = 0;
+    return wrapTranscribeText((line) => measureRtlText(counting, line), text, 500);
+  };
+  const lines = wrap(transcript);
+  assert.ok(measured > transcript.length);
+  assert.deepEqual(wrap(transcript), lines);
+  assert.equal(measured, 0);
+  wrap(`${transcript} سلام`);
+  assert.ok(measured > 0 && measured < 100, `${measured}`);
 });
 
 test('each line of a text with line breaks is laid out by itself', () => {
@@ -216,6 +266,41 @@ test('a terminal row keeps its frame, its columns and its prompt', () => {
   assert.equal(line[17], '│');
   const [last, first] = layoutRtlRow(row).pieces.filter(({ farsi }) => farsi);
   assert.deepEqual([last.column, last.columns, first.column, first.columns], [4, 3, 8, 3]);
+});
+
+const PHRASES = ['سیب سرخ', 'علی', 'تهران'];
+/** The row as it shows, its letters in the form without neighbours; an empty cell is a space. */
+const row = (text) => Array.from(cells(text), (character) => character ?? ' ').join('');
+
+test('the columns of a table drawn with | stay under their names', () => {
+  const [apple, ali, tehran] = PHRASES;
+  assert.equal(row(` ${ali}  | 30 | ${tehran}`), ` ${reversed(ali)}  | 30 | ${reversed(tehran)}`, 'psql');
+  assert.equal(row(`| ${apple} | 30 | ${tehran} |`), `| ${reversed(apple)} | 30 | ${reversed(tehran)} |`, 'mysql, Markdown');
+  assert.equal(row(`|${ali}|30|${tehran}|`), `|${reversed(ali)}|30|${reversed(tehran)}|`);
+});
+
+test('line numbers and the signs of a diff stay in front of their line', () => {
+  const [apple] = PHRASES, shows = reversed(apple);
+  for (const front of [' 12 ', '100 ', '12:', '12-', '+', '- ', '  12 + ', '12 -']) assert.equal(row(front + apple), front + shows, front);
+  assert.equal(row(`۳۰ ${apple}`), `${shows} ۳۰`, 'a number in the text is part of it');
+  assert.equal(row(`${apple} 30`), `30 ${shows}`);
+});
+
+test('the space after a phrase stays after it', () => {
+  assert.equal(row('│ علی │'), `│ ${reversed('علی')} │`);
+  assert.equal(row('| علی |'), `| ${reversed('علی')} |`);
+  assert.equal(rtlScreenColumn('> علی ', 5), 5, 'the cursor after a space just typed');
+});
+
+test('marks take no cell, as in the terminal itself', async () => {
+  const { Terminal } = require('@xterm/headless');
+  for (const text of ['ש\u05c1לום | x', 'بِس\u06e1مِ | x', 'سَلّ\u0670م | x', 'ב\u05bf\u05c7ב | x']) {
+    const terminal = new Terminal({ cols: 40, rows: 2, allowProposedApi: true });
+    await new Promise((done) => terminal.write(text, done));
+    const { column } = layoutRtlRow(text).pieces.find(({ characters }) => characters[0].codePoint === 0x78);
+    assert.equal(column, terminal.buffer.active.cursorX - 1, text);
+    terminal.dispose();
+  }
 });
 
 test('the terminal cursor shows on the letter it is on', () => {

@@ -95,7 +95,7 @@ export function createCalculatorAppWindow(options: InProcessAppOptions): InProce
       if (toolName !== "calculate") return { ok: false, error: `Unknown calculator tool: ${toolName}` };
       const problem = String((args as { problem?: unknown })?.problem ?? "").trim();
       if (!problem) return { ok: false, error: "calculate requires a problem" };
-      const answer = await model.say(problem);
+      const answer = await model.say(problem, true);
       app.requestRender();
       return answer.ok ? { ok: true, content: answer.text } : { ok: false, error: answer.text };
     },

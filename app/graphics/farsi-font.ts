@@ -15,6 +15,7 @@ import { isMarkBelow } from "./arabic-forms";
 import { toCodePoints, visualLine, type LineCharacter } from "./rtl-line";
 import { fontRenderer } from "../native/font-renderer";
 import { toUint8Array } from "../util/array-util";
+import { RecentMap } from "../util/recent-map";
 
 declare const console: { warn(message: string): void };
 
@@ -29,8 +30,10 @@ const CELL_HEADER_BYTES = 10;
 /** Space between a letter and a mark that would touch it, in ems. */
 const MARK_GAP = 0.05;
 /** Kept rasters per face: large ones of single letters, and finished words. */
-const MAX_LETTERS = 160;
-const MAX_WORDS = 256;
+const KEPT_LETTERS = 160;
+const KEPT_WORDS = 1024;
+/** Kept line widths per font: a long transcript is wrapped again for each paint, which measures every word of it. */
+const KEPT_WIDTHS = 8192;
 /** Words are numbered from past the last code point, so their fingerprints are no character's. */
 const FIRST_WORD_ENCODING = 0x110000;
 let nextWordEncoding = FIRST_WORD_ENCODING;
@@ -41,9 +44,9 @@ type PlacedLetter = { letter: Letter; x: number; y: number };
 
 export class FarsiFace {
   private static readonly faces = new Map<string, FarsiFace | null>();
-  private readonly letters = new Map<number, Letter>();
+  private readonly letters = new RecentMap<number, Letter>(KEPT_LETTERS);
   private readonly advances = new Map<number, number>();
-  private readonly words = new Map<string, Glyph>();
+  private readonly words = new RecentMap<string, Glyph>(KEPT_WORDS);
 
   private constructor(readonly sizePx: number, private readonly style: FarsiStyle, private readonly path: string,
     private readonly largeSize: number, private readonly largeAscent: number) {}
@@ -91,7 +94,6 @@ export class FarsiFace {
     let glyph = this.words.get(key);
     if (!glyph) {
       glyph = this.render(characters);
-      if (this.words.size >= MAX_WORDS) this.words.clear();
       this.words.set(key, glyph);
     }
     return glyph;
@@ -107,7 +109,6 @@ export class FarsiFace {
       advance: u16(0) / ADVANCE_UNITS, left: s16(2), top: s16(4) - this.largeAscent, width: u16(6), height: u16(8),
       coverage: cell.subarray(CELL_HEADER_BYTES),
     };
-    if (this.letters.size >= MAX_LETTERS) this.letters.clear();
     this.letters.set(codePoint, letter);
     return letter;
   }
@@ -225,9 +226,18 @@ export function walkRtlLine(font: LineFont, text: string, sink?: LineSink,
   return x;
 }
 
+const widths = new WeakMap<LineFont, RecentMap<string, number>>();
+
 /** Width of the widest line of a text with right-to-left characters. */
 export function measureRtlText(font: LineFont, text: string): number {
-  return Math.max(...text.split("\n").map((line) => walkRtlLine(font, line)));
+  let known = widths.get(font);
+  if (!known) widths.set(font, known = new RecentMap(KEPT_WIDTHS));
+  let width = known.get(text);
+  if (width === undefined) {
+    width = Math.max(...text.split("\n").map((line) => walkRtlLine(font, line)));
+    known.set(text, width);
+  }
+  return width;
 }
 
 /** The fonts' drawText for a text with right-to-left characters. */

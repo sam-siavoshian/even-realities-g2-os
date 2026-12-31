@@ -5,6 +5,7 @@
  */
 import { isArabicScript, shapeArabic, type ShapedCharacter } from "./arabic-forms";
 import { baseLevel, bidiLevels, hasRtl, mirrored, visualOrder } from "./bidi";
+import { RecentMap } from "../util/recent-map";
 
 export type LineCharacter = ShapedCharacter & {
   /** Drawn by the Farsi face; the others by the line's own font. */
@@ -15,7 +16,7 @@ const LRM = "\u200e";
 const RLM = "\u200f";
 
 /** Characters that only steer layout and have neither ink nor width. */
-function isInvisible(codePoint: number): boolean {
+export function isInvisible(codePoint: number): boolean {
   return (codePoint >= 0x200b && codePoint <= 0x200f) || (codePoint >= 0x202a && codePoint <= 0x202e)
     || (codePoint >= 0x2060 && codePoint <= 0x2069) || codePoint === 0x061c || codePoint === 0xfeff;
 }
@@ -25,8 +26,7 @@ export function toCodePoints(text: string): number[] {
 }
 
 /** Laid-out lines by text: a line is measured, wrapped and drawn from the same one, frame after frame. */
-const lines = new Map<string, readonly LineCharacter[]>();
-const MAX_LINES = 256;
+const lines = new RecentMap<string, readonly LineCharacter[]>(256);
 
 /** The characters of one line (no "\n") from left to right. */
 export function visualLine(text: string): readonly LineCharacter[] {
@@ -43,7 +43,6 @@ export function visualLine(text: string): readonly LineCharacter[] {
     const codePoint = !farsi && levels[character.index]! & 1 ? mirrored(character.codePoint) : character.codePoint;
     line.push({ ...character, codePoint, farsi });
   }
-  if (lines.size >= MAX_LINES) lines.clear();
   lines.set(text, line);
   return line;
 }

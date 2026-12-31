@@ -7,6 +7,7 @@
  */
 import { getStringSetting, setStringSetting } from "../../native/settings-store";
 import { errorForLog } from "../../util/error-for-log";
+import { type QuestionAnswer } from "./questions";
 import { readSpokenSum, THAT, type SpokenSum } from "./spoken-sum";
 import {
   answerMark,
@@ -50,13 +51,13 @@ export type CalculatorAnswer =
   | { kind: "words"; text: string };
 
 /** What a question that isn't a sum comes to; null when it can't be answered. */
-export type QuestionAnswerer = (question: string) => Promise<string | null>;
+export type QuestionAnswerer = (question: string) => Promise<QuestionAnswer | null>;
 
 export const HISTORY_KEY = "calculator.history";
 const MAX_HISTORY = 30;
 /** Answers with more digits than this aren't kept for the next time. */
 const MAX_STORED_DIGITS = 400;
-/** More than fits any display; a stuck key stops here. */
+/** More than fits any display; a stuck key stops here, and something said that is longer is no sum. */
 const MAX_SUM_LENGTH = 60;
 /** Digits an answer in another unit is rounded to. */
 const UNIT_DIGITS = 7;
@@ -71,6 +72,9 @@ const NOT_UNDERSTOOD = "Didn't understand";
 const WORKING = "Working on it";
 const CLEAR_WORDS = /^(?:clear|clear all|clear it|start over|reset|delete all|پاک کن|پاک)[.!]?$/i;
 const CANCEL_WORDS = /^(?:cancel|never ?mind|forget it)[.!]?$/i;
+
+/** Asks for something of its own, and doesn't finish a sum. */
+const QUESTION = /^\s*(?:what|how)\b/i;
 
 const LONE_NUMBER = new RegExp(`^${MINUS}?[\\d.]*$`);
 
@@ -201,10 +205,12 @@ export class CalculatorModel {
 
   /**
    * Take in something said, or typed on the phone, and answer it; the reply
-   * in words is also returned, for the assistant. Sums are answered before
-   * this returns; only what isn't one is worth waiting for.
+   * is also returned with how the question was understood, for the assistant,
+   * whose questions stand alone: they don't finish a sum the wearer began.
+   * Sums are answered before this returns; only what isn't one is worth
+   * waiting for.
    */
-  async say(text: string): Promise<{ ok: boolean; text: string }> {
+  async say(text: string, standsAlone = QUESTION.test(text)): Promise<{ ok: boolean; text: string }> {
     const heard = text.trim();
     const revision = ++this.revision;
     this.reply = null;
@@ -213,29 +219,30 @@ export class CalculatorModel {
       this.clear();
       return { ok: true, text: "" };
     }
-    if (this.enterSpoken(heard)) return this.spokenReply();
+    if (this.enterSpoken(heard, standsAlone)) return this.spokenReply();
 
     this.reply = { heard, text: WORKING };
-    let answer: string | null = null;
+    let answer: QuestionAnswer | null = null;
     try {
       answer = await this.answerQuestion(heard);
     } catch (error) {
       console.warn(`calculator question failed: ${errorForLog(error)}`);
     }
     const isCurrent = revision === this.revision;
-    // Reworded into a sum by the model: worked out here like any other.
-    if (isCurrent && answer !== null) {
+    // A number, or reworded into a sum by the model: worked out here like any other.
+    if (isCurrent && answer?.isSum) {
       this.reply = null;
-      if (this.enterSpoken(answer, heard)) {
+      if (this.enterSpoken(answer.text, standsAlone, heard)) {
         this.onChanged();
-        return this.spokenReply();
+        return this.spokenReply(answer.reading);
       }
     }
+    const reading = answer?.reading ?? null;
     if (isCurrent) {
-      this.reply = { heard, text: answer ?? NOT_UNDERSTOOD };
+      this.reply = { heard, text: answer && reading !== null ? answer.text : NOT_UNDERSTOOD };
       this.onChanged();
     }
-    return { ok: answer !== null, text: answer ?? NOT_UNDERSTOOD };
+    return { ok: reading !== null, text: reading ?? NOT_UNDERSTOOD };
   }
 
   // -------------------------------------------------------------------------
@@ -254,10 +261,14 @@ export class CalculatorModel {
     return { kind: "number", number: formatNumber(value, unit ? UNIT_DIGITS : undefined), unit, isFinal: this.isDone };
   }
 
-  private spokenReply(): { ok: boolean; text: string } {
+  /** The sum with its answer; `reading` of an answer that came without a sum. */
+  private spokenReply(reading: string | null = null): { ok: boolean; text: string } {
     const answer = this.answer;
-    if (answer?.kind === "number") return { ok: true, text: numberLine(answer.number) + answer.unit };
-    return { ok: false, text: answer?.text ?? NOT_UNDERSTOOD };
+    if (answer?.kind !== "number") return { ok: false, text: answer?.text ?? NOT_UNDERSTOOD };
+    const result = numberLine(answer.number) + answer.unit;
+    if (reading && !hasOperation(this.sum)) return { ok: true, text: reading };
+    const sum = this.asked?.text ?? (hasOperation(this.sum) ? formatSum(this.sum, this.answers) : "");
+    return { ok: true, text: sum ? `${sum} → ${result}` : result };
   }
 
   private get last(): string {
@@ -330,11 +341,11 @@ export class CalculatorModel {
   }
 
   /** Enter a sum put in words; false when it isn't one. `question` is what was asked, if that was put otherwise. */
-  private enterSpoken(text: string, question = ""): boolean {
+  private enterSpoken(text: string, standsAlone: boolean, question = ""): boolean {
     const spoken = readSpokenSum(text);
     if (!spoken) return false;
     const before = { sum: this.sum, answers: [...this.answers], isDone: this.isDone, asked: this.asked };
-    if (!this.placeSpoken(spoken) || this.result() === "unreadable") {
+    if (!this.placeSpoken(spoken, standsAlone) || this.sum.length > MAX_SUM_LENGTH || this.result() === "unreadable") {
       Object.assign(this, before);
       return false;
     }
@@ -349,9 +360,9 @@ export class CalculatorModel {
     return true;
   }
 
-  private placeSpoken(spoken: SpokenSum): boolean {
+  private placeSpoken(spoken: SpokenSum, standsAlone: boolean): boolean {
     const usesAnswer = spoken.sum.includes(THAT);
-    const isStanding = completeSum(this.sum) !== "" && typeof this.result() !== "string";
+    const isStanding = (this.isDone || !standsAlone) && completeSum(this.sum) !== "" && typeof this.result() !== "string";
     if (spoken.continues || usesAnswer) {
       if (isStanding) {
         if (this.isDone || usesAnswer) this.goOnFromAnswer();
@@ -363,7 +374,7 @@ export class CalculatorModel {
       if (usesAnswer || !spoken.sum.startsWith(MINUS)) return false;
     }
     // "45 times" ... "12".
-    const isAwaited = !this.isDone && this.sum !== "" && !endsValue(this.last) && !spoken.unit;
+    const isAwaited = !standsAlone && !this.isDone && this.sum !== "" && !endsValue(this.last) && !spoken.unit;
     if (isAwaited) {
       this.sum += hasOperation(spoken.sum) ? OPEN + spoken.sum + CLOSE : spoken.sum;
       return true;

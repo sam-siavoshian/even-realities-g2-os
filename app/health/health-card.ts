@@ -3,7 +3,7 @@ import { truncateText } from "../graphics/textwrap";
 import { formatDuration, type DailySummary, type MetricSummary } from "./health-derive";
 
 export type HealthCardData =
-  | { kind: "live"; summary: HealthCardSummary; hasSteps: boolean; hasCalories: boolean }
+  | { kind: "live"; summary: HealthCardSummary; hasSteps: boolean; hasCalories: boolean; /** "From 11:20" once the reading is old. */ from?: string }
   | { kind: "fixture" | "empty" | "error" | "setup" };
 
 /** What the card shows of a day. */
@@ -14,7 +14,7 @@ const PAD = 8;
 /** Three columns keep all six metrics legible in a 288 x 144 board slot. */
 export function drawHealthCard(image: GrayImage, data: HealthCardData, small: UiFont, medium: UiFont): void {
   image.drawText(small, PAD, PAD, "Health", 180);
-  const today = "Today";
+  const today = (data.kind === "live" && data.from) || "Today";
   image.drawText(small, image.width - PAD - small.measureText(today), PAD, today, 130);
 
   const top = PAD + small.lineHeight + 6;

@@ -6,8 +6,9 @@ const { shellEnv, appLoader } = require('./helpers/shell-env.cjs');
 const load = appLoader({});
 const sums = load('apps/calculator/sum');
 const { readSpokenSum } = load('apps/calculator/spoken-sum');
-const { answerLocally, notationIn, questionAnswerer } = load('apps/calculator/questions');
+const { answerLocally: askEngine, notationIn, questionAnswerer } = load('apps/calculator/questions');
 
+const answerLocally = (question) => askEngine(question)?.text ?? null;
 const show = (sum) => sums.numberLine(sums.formatNumber(sums.evaluateSum(sum)));
 const problem = (sum) => { try { sums.evaluateSum(sum); return null; } catch (error) { return error.problem ?? String(error); } };
 /** What a sum in words comes to, as shown; null when it isn't understood. */
@@ -100,6 +101,45 @@ test('sums the way they are said', () => {
   })) assert.equal(spoken(text), answer, text);
 });
 
+test('sentences with several steps are taken in the order they are said', () => {
+  for (const [text, answer] of Object.entries({
+    '20 percent off 80 times 3': '192', '15 plus 20% off 80': '79', '100 minus 20% off 80': '36', '20% off 80 plus 5': '69', '20% off half of 80': '32',
+    'take 20 percent off 80': '64', 'take 5 off 20': '15', 'take 20% off 80 and add 10': '74', 'subtract 5 from 20% off 80': '59', 'subtract 5 minus 2 from 20': '17',
+    'add 5 to 10 and multiply by 2': '30', 'add 20% to 50 and add 5': '65', 'add 5 to 10 plus 3': '18', 'take 5 from 20 and add 3': '18', '10 plus 5 then times 2': '30',
+    '48 plus 15 percent tip, then divide by 2': '27.6', '48 plus 15 percent of 60': '57', '-5 + 3 and multiply by 2': '−4', '100 times 2 and then add 10%': '220',
+    'square 5 plus 3': '28', 'halve 10 plus 4': '9', 'divide 5 into 100': '20', 'split 84 into 4': '21',
+    'one point twenty five times 4': '5', 'three point one four one five times 1': '3.1415', '1,00,000 + 5': '100,005', '12,34,567 + 1': '1,234,568', '1,5 + 1': '2.5',
+  })) assert.equal(spoken(text), answer, text);
+});
+
+test('any number of steps come to what they do one after the other', () => {
+  const steps = {
+    'and add': (value, by) => value + by, 'then subtract': (value, by) => value - by, 'and then multiply by': (value, by) => value * by, 'then divide by': (value, by) => value / by,
+    'and add N percent': (value, by) => value * (1 + by / 100), 'then take away N percent': (value, by) => value * (1 - by / 100),
+  };
+  let seed = 11;
+  const random = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  for (let i = 0; i < 2000; i++) {
+    let value = 1 + random(500), text = `${value}`;
+    if (random(3) === 0) { const by = 1 + random(9); text = `add ${by} to ${value}`; value += by; }
+    for (let count = 1 + random(4); count > 0; count--) {
+      const [step, work] = Object.entries(steps)[random(6)], by = 1 + random(40);
+      text += step.includes('N') ? ` ${step.replace('N', by)}` : ` ${step} ${by}`;
+      value = work(value, by);
+    }
+    const { n, d } = sums.evaluateSum(readSpokenSum(text)?.sum ?? '');
+    const actual = Number((n * 10n ** 20n) / d) / 1e20;
+    assert.ok(Math.abs(actual - value) <= 1e-9 * Math.max(1, Math.abs(value)), `${text}: ${actual} against ${value}`);
+  }
+});
+
+test('what could be meant in two ways, or is not a sum, is left to the engine or a model', () => {
+  for (const text of ['4! / 2!', '5! + 1', '52! / (5! * 47!)', '(2+1)! + 1', '2x - 3', '2 x -3', '2x', '2x^2', 'x - 3', '48 plus 15 percent tip divided by 2', '48 plus 15 percent times 60',
+    'add 20% to 50 plus 5', 'add 5 to 10 times 2', 'take 20% off 80 plus 5', 'add 5 to 20 plus 10%', 'divide 100 into 4', 'plus 5 then times 2', '45 times and then plus 3', '20% off (30 + 50)', 'square (3 + 4) + 1',
+  ]) assert.equal(readSpokenSum(text), null, text);
+  assert.equal(spoken('48 + 15% * 60'), '57', 'written down, × goes first');
+});
+
 test('Farsi numbers, digits and signs', () => {
   for (const [text, answer] of Object.entries({
     '۱۲+۵': '17', '۱۸ درصد ۶۴': '11.52', 'هجده درصد از شصت و چهار': '11.52', 'چهل و پنج ضربدر دوازده به علاوه نه': '549',
@@ -150,13 +190,22 @@ test('the engine answers what it is sure of, and keeps quiet otherwise', () => {
   }
 });
 
+test('inequalities, expressions and equations without an answer are answered too', () => {
+  for (const [question, answer] of Object.entries({
+    '2x + 3 > 7': 'x > 2', 'simplify 2x + 3x': '5*x', '2x - 3': '2*x - 3', 'x^2 + 1 = 0': 'No real solution', 'x^2 = 2': 'x = 1/2*sqrt(8),  x = (-1/2)*sqrt(8)',
+    '4! / 2!': '12', '52! / (5! * 47!)': '2598960', '0x = 5': 'No solution',
+  })) assert.equal(answerLocally(question), answer, question);
+  // Read as letters times each other, or with two unknowns: nothing it can be sure of.
+  for (const question of ['5 apples plus 3', '48 plus 15 percent tip divided by 2', 'x + y = 3']) assert.equal(answerLocally(question), null, question);
+});
+
 test('a model only puts the question as a sum, and is asked last', async () => {
   const asked = [];
   const answer = questionAnswerer(async (question) => { asked.push(question); return '```\n1000 * 1.05^3\n```'; });
-  assert.equal(await answer('is 91 prime'), '91 is not prime');
+  assert.equal((await answer('is 91 prime')).text, '91 is not prime');
   assert.deepEqual(asked, []);
-  assert.equal(await answer('a thousand at five percent for three years'), '1000 * 1.05^3');
-  assert.equal(await questionAnswerer(async () => '3x = 12')('what times three is a dozen'), 'x = 4');
+  assert.deepEqual(await answer('a thousand at five percent for three years'), { text: '1000 * 1.05^3', reading: null, isSum: true });
+  assert.equal((await questionAnswerer(async () => '3x = 12')('what times three is a dozen')).text, 'x = 4');
   for (const reply of [null, '', 'none', 'None.', 'I am sorry, I cannot help with that.', `The answer is 5 ${'because '.repeat(30)}`]) {
     assert.equal(notationIn(reply), null, String(reply));
   }
@@ -302,19 +351,52 @@ test('a question it cannot read leaves the sum alone', async () => {
 });
 
 test('a late answer never lands on another sum', async () => {
-  const waiting = [];
+  const waiting = [], SUM = { text: '1000 * 1.05^3', reading: null, isSum: true };
   const { calculator, press, display } = model({ answer: () => new Promise((resolve) => waiting.push(resolve)) });
   let renders = 0;
   calculator.onChanged = () => { renders++; };
   const slow = calculator.say('a thousand at five percent for three years');
   press('7');
-  waiting[0]('1000 * 1.05^3');
+  waiting[0](SUM);
   await slow;
   assert.deepEqual([display(), renders], [['', '7'], 0]);
   const quick = calculator.say('a thousand at five percent for three years');
-  waiting[1]('1000 * 1.05^3');
-  assert.deepEqual(await quick, { ok: true, text: '1,157.625' });
+  waiting[1](SUM);
+  assert.deepEqual(await quick, { ok: true, text: '1,000 × 1.05³ → 1,157.625' });
   assert.deepEqual([display(), renders], [['1,000 × 1.05³ =', '1,157.625'], 1], 'how it was understood shows');
+});
+
+test('a question is one of its own, whatever was left unfinished', async () => {
+  const { calculator, press, display } = model();
+  press('45×');
+  void calculator.say('what is 15 percent of 240');
+  assert.deepEqual(display(), ['15% × 240 =', '36']);
+  void calculator.say("what's half of that");
+  assert.deepEqual(display(), ['0.5 × 36 =', '18'], 'but it can be about the answer');
+});
+
+test('an answer in words is never taken for a sum', async () => {
+  const answers = { 'how many times does 7 appear in pi': { text: '970 times', reading: '', isSum: false }, 'sine of 30': { text: '0.5', reading: 'sin(30) → 0.5', isSum: true } };
+  const { calculator, display } = model({ answer: async (question) => answers[question] });
+  await calculator.say('how many times does 7 appear in pi');
+  assert.deepEqual(display(), ['how many times does 7 appear in pi', '970 times']);
+  await calculator.say('2 plus 2');
+  assert.deepEqual(display(), ['2 + 2 =', '4']);
+  await calculator.say('sine of 30');
+  await calculator.say('times 4');
+  assert.deepEqual(display(), ['0.5 × 4 =', '2'], 'a number can be gone on from');
+});
+
+test('a sum longer than the calculator holds is refused, however it comes', async () => {
+  const long = Array.from({ length: 40 }, () => '9').join(' + ');
+  const { calculator, press, display } = model({ answer: async () => ({ text: long, reading: null, isSum: true }) });
+  press('45×');
+  assert.deepEqual(await calculator.say(long), { ok: false, text: "Didn't understand" });
+  assert.deepEqual(await calculator.say('forty nines'), { ok: false, text: "Didn't understand" }, 'from a model');
+  assert.deepEqual(press('<'), ['45 ×', '45'], 'the sum there is unharmed');
+  press('C');
+  for (let i = 0; i < 40; i++) await calculator.say(i % 2 ? 'nine' : 'plus nine plus');
+  assert.ok(calculator.sum.length <= 60, 'nor does it grow bit by bit');
 });
 
 test('an answer that fails to come says so', async () => {
@@ -516,13 +598,32 @@ test('the assistant gets the answer, and the glasses show it', async () => {
   const c = opened();
   const { toolRegistry } = c.env.load('assistant/tool-registry');
   const calculate = (args) => toolRegistry.registrations.get('app.calculator.calculate').handler(args);
-  assert.deepEqual(await calculate({ problem: 'what is 15 percent of 240' }), { ok: true, content: '36' });
+  assert.deepEqual(await calculate({ problem: 'what is 15 percent of 240' }), { ok: true, content: '15% × 240 → 36' });
   assert.equal(c.answer(), '36');
   assert.deepEqual(await calculate({ problem: '5/0' }), { ok: false, error: "Can't divide by zero" });
   assert.equal((await calculate({ problem: ' ' })).ok, false);
   assert.equal((await calculate(null)).ok, false);
   c.app.window.close();
   assert.equal(toolRegistry.registrations.has('app.calculator.calculate'), false);
+});
+
+test('the assistant gets its own answer, whatever stands half entered on the keypad', async () => {
+  const c = opened();
+  const { toolRegistry } = c.env.load('assistant/tool-registry');
+  const calculate = async (problem) => (await toolRegistry.registrations.get('app.calculator.calculate').handler({ problem })).content;
+  const press = (keys) => { for (const key of keys) c.layer.model.press(key); };
+  for (const [keys, problem, content] of [
+    ['45×', '15 percent of 240', '15% × 240 → 36'], ['7+', '12 * 12', '12 × 12 → 144'], ['45×', '4! / 2!', '(4)!/2  →  12'], ['45×3', '-5 + 3', '−5 + 3 → −2'],
+    ['45×', 'how many times does 7 appear in pi', '7 appears 970 times in the first 10,000 digits of pi.'], ['45×', '5 feet in cm', '5 feet in cm → 152.4 cm'],
+  ]) {
+    press(['C', ...keys]);
+    assert.equal(await calculate(problem), content, `${problem} over ${keys}`);
+  }
+  assert.equal(await calculate('2 plus 2'), '2 + 2 → 4');
+  assert.equal(await calculate('times 3'), '4 × 3 → 12', 'a finished answer can be gone on from');
+  press('C45×3');
+  void calculate('times 2'); await settle();
+  assert.equal(c.answer(), 'Working on it', 'an unfinished one is not');
 });
 
 test('everything it can show fits, in every size of window', async (t) => {

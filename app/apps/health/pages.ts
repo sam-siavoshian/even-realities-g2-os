@@ -1,7 +1,5 @@
 import type { HealthPhase, HealthSource } from "../../health/health-source";
-import { formatAge, isEmptySnapshot, type HealthSnapshot, type VitalKind } from "../../health/health-snapshot";
-import { startOfLocalDay } from "../../health/health-types";
-import { formatClockTime } from "../../ui/clock-format";
+import { isEmptySnapshot, readingTime, type HealthSnapshot, type VitalKind } from "../../health/health-snapshot";
 import { APP_NAME } from "../../version";
 import type { HealthIcon } from "./drawing";
 
@@ -58,14 +56,10 @@ export function isNotice(view: HealthSnapshot | Notice): view is Notice {
   return "title" in view;
 }
 
-/** Data older than this says so. */
-const STALE_MS = 5 * 60_000;
-
 /** The line under data that isn't current: when it is from, and what it waits for. */
 export function staleNote(source: HealthSource, snapshot: HealthSnapshot, nowMs: number): string {
   if (snapshot.sample) return "Sample data";
-  if (nowMs - snapshot.readAtMs < STALE_MS) return "";
-  const time = formatClockTime(new Date(snapshot.readAtMs));
-  const from = snapshot.readAtMs >= startOfLocalDay(nowMs) ? time : `${formatAge(snapshot.readAtMs, nowMs)} ${time}`;
+  const from = readingTime(snapshot, nowMs);
+  if (!from) return "";
   return source.locked() ? `From ${from}. Unlock iPhone to update.` : `From ${from}`;
 }
