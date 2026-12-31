@@ -98,9 +98,10 @@ export class RoadTrip implements Trip {
       this.services.alert();
     } else if (progress.offRoute) {
       this.progress = progress;
-      if (!this.isAstray) this.services.alert();
+      if (!this.isAstray && this.follower.isJoined) this.services.alert();
       this.isAstray = true;
-      void this.findNewRoute(fix);
+      // From a position the follower didn't trust, the new route could start streets away.
+      if (this.follower.lastFixAtMs === fix.timestampMs) void this.findNewRoute(fix);
     } else {
       this.isAstray = false;
       // The fix is a moment old already.
@@ -241,6 +242,7 @@ export class RoadTrip implements Trip {
     return this.reroute.run(async () => {
       const [route] = await this.services.findRoutes(fixPoint(fix), pointOf(this.destination), this.mode);
       if (this.stopped || !route) return;
+      const hasLeft = this.follower.isJoined;
       this.follower = new RouteFollower(route, this.mode);
       this.routes++;
       this.isAstray = false;
@@ -249,7 +251,8 @@ export class RoadTrip implements Trip {
       this.progress = null;
       const progress = this.follower.update(this.lastFix ?? fix);
       if (progress) this.advance(this.follower.predict(this.services.now()) ?? progress);
-      this.services.alert();
+      // News only to someone who was following the last one.
+      if (hasLeft) this.services.alert();
       this.services.changed();
     }, toNavigateError);
   }

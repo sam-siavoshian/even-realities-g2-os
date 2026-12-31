@@ -48,9 +48,9 @@ import { CATEGORIES, mergeResults, searchQueries, type Category } from "./place-
 import { drawWearer, followBearing, paintFollowMap, paintWholeMap, ZOOM_LIMIT } from "./route-map";
 import { TRAVEL_MODES, type Place, type Point, type RoadMode, type Route, type TravelMode } from "./route-types";
 import { RoadTrip } from "./road-trip";
-import { BRIGHT, createList, paintGuidance, paintListPage, paintMapCaption, paintMessage, sourceLabel, type ListPage, type Row } from "./screens";
+import { BRIGHT, createList, paintGuidance, paintListPage, paintMapCaption, paintMessage, clockLabel, sourceLabel, type ListPage, type Row } from "./screens";
 import { StreetMap } from "./street-map";
-import { fetchDeparture, planTransit, type RideLeg, type TransitTrip } from "./transit";
+import { fetchRide, planTransit, type RideLeg, type TransitTrip } from "./transit";
 import { TransitJourney } from "./transit-journey";
 import { drawTravelIcon, MODE_ICONS, VEHICLE_ICONS } from "./travel-icons";
 import { NAVIGATE_TRIP_STATE } from "./trip-state";
@@ -152,6 +152,8 @@ let isSleepAsked = false;
 let trayKey = "";
 /** Tells the latest call to start a route from one overtaken meanwhile. */
 let startSerial = 0;
+/** The call to start a route that is still looking things up, or 0. */
+let pendingStart = 0;
 type FixWaiter = {
   resolve: (fix: TrackedLocation) => void; reject: (error: NavigateError) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -163,6 +165,8 @@ let fixWaiters: FixWaiter[] = [];
 const tracker = new LocationTracker({
   onLocation: (fix) => receiveFix(fix),
   onError: (_message: string, code?: LocationErrorCode) => {
+    // A tracker that failed can still count as started, and would not start again.
+    tracker.stop();
     isTracking = false;
     locationProblem = new NavigateError(code === "denied" || code === "imprecise" ? code : "no-gps");
     for (const waiter of takeFixWaiters()) waiter.reject(locationProblem);
@@ -190,7 +194,7 @@ const editor = new DestinationEditor({
 
 const services: TripServices = {
   now: () => Date.now(),
-  findRoutes, roadSeconds, planTransit, fetchDeparture,
+  findRoutes, roadSeconds, planTransit, fetchRide,
   changed: () => changed(),
   alert: () => {
     // Whoever is looking at something else keeps it; the tray icon shows the turn there.
@@ -629,6 +633,7 @@ function tripPage(): ListView {
     if (trip instanceof TransitJourney) {
       const journey = trip;
       const { kind } = journey.guidance();
+      if (journey.hasGivenUp) rows.unshift({ id: "again", icon: "search", title: "Look again", run: () => { journey.lookAgain(); showTrip(); } });
       const title = kind === "wait" ? "I'm on board" : kind === "ride" ? "I got off" : kind === "turn" ? "I'm there" : null;
       if (title) rows.push({ id: "skip", icon: "check", title, run: () => { journey.skipStep(); showTrip(); } });
     }
@@ -847,7 +852,7 @@ async function handleTool(name: string, args: any): Promise<ToolResult> {
       return { ok: true, content: await startForTool(query, mode) };
     }
     case "stop_route":
-      if (!trip && !fixWaiters.length) return { ok: true, content: "Navigation was not active." };
+      if (!trip && !pendingStart && !fixWaiters.length) return { ok: true, content: "Navigation was not active." };
       cancelStart();
       if (trip) endTrip();
       else changed();
@@ -891,11 +896,21 @@ async function startForTool(query: string, mode: TravelMode): Promise<string> {
 /** Give up on a route still being looked for, and on the position it waits for. */
 function cancelStart(): void {
   startSerial++;
+  pendingStart = 0;
   for (const waiter of takeFixWaiters()) waiter.reject(new NavigateError("cancelled"));
 }
 
 async function startByName(query: string, mode: TravelMode): Promise<string> {
   const serial = ++startSerial;
+  pendingStart = serial;
+  try {
+    return await findAndStart(query, mode, serial);
+  } finally {
+    if (pendingStart === serial) pendingStart = 0;
+  }
+}
+
+async function findAndStart(query: string, mode: TravelMode, serial: number): Promise<string> {
   const checkCurrent = (): void => { if (serial !== startSerial) throw new NavigateError("cancelled"); };
   const saved = findSavedDestinationByName(savedNameFor(query)) ?? findSavedDestinationByName(query);
   const places = saved ? [await resolveSaved(saved)] : await findPlaces(searchQueries(query), false);
@@ -933,7 +948,7 @@ function describeGuidance(guidance: Guidance): string {
     case "wait":
       return `Waiting for ${describeRide(guidance.ride)}. Arriving ${formatTime(guidance.arriveMs)}.`;
     case "ride":
-      return `On ${guidance.ride.line}: ${guidance.stopsLeft} stops until ${guidance.ride.stops[guidance.ride.stops.length - 1]!.name}. Arriving ${formatTime(guidance.arriveMs)}.`;
+      return `On ${guidance.ride.line}: ${guidance.stopsLeft} stops until ${guidance.ride.stops[guidance.ride.stops.length - 1]!.name}${guidance.byClock ? ` (no GPS, ${clockLabel(guidance.ride).toLowerCase()})` : ""}. Arriving ${formatTime(guidance.arriveMs)}.`;
     case "message":
       return `${guidance.title}. ${guidance.hint}.`;
     case "arrived":

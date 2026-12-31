@@ -8,7 +8,7 @@ const WINDOW = 'navigate:main';
 const END = CITY.at(-1).at(-1);
 
 /** The real worker with the phone's sensors and the map services stood in for. */
-async function app({ settings = {}, configured = true } = {}) {
+async function app({ settings = {}, configured = true, planTransit = null } = {}) {
   const posts = [];
   const gps = { starts: [], stops: 0, activities: [], efforts: [] };
   const compass = { on: false };
@@ -42,7 +42,8 @@ async function app({ settings = {}, configured = true } = {}) {
   const parse = env.load('apps/navigate/mapkit-parse');
   const errors = env.load('apps/navigate/navigate-error');
   const transit = env.load('apps/navigate/transit');
-  transit.fetchDeparture = async () => null;
+  transit.fetchRide = async () => null;
+  if (planTransit) transit.planTransit = planTransit;
   env.load('apps/navigate/navigate-app.worker');
   const send = async (message) => { globals.onmessage({ data: message }); await flush(); };
   const viewport = env.load('ui/shell/geometry').appViewport('min', 'navigate');
@@ -354,4 +355,46 @@ test('what Settings lack is one quiet row, never a question; the way goes on whe
   await h.say('museum'); await h.access('denied'); h.gps.callbacks.onError('off', 'denied'); await flush();
   const { length } = h.gps.starts; await h.access('always'); assert.equal(h.gps.starts.length, length + 1, 'looked up again without a press');
   await h.fix(START); assert.deepEqual(h.asked, ['museum']);
+});
+
+test('a saved address is the one led to, however near its namesake', async (t) => {
+  const h = await app({ settings: { 'navigate.homeAddress': '200 Spring St, Los Angeles' } }); t.after(h.close);
+  await h.fix(START);
+  h.maps.searchPlaces = async () => [
+    { name: '200 Spring St', address: 'Los Angeles', longitude: -118.243, latitude: 34.054, distanceMeters: 559_000 },
+    { name: '200 Spring St', address: 'San Francisco', longitude: -122.401, latitude: 37.771, distanceMeters: 900 }];
+  const { findRoutes } = h.maps; const to = [];
+  h.maps.findRoutes = (from, destination, mode) => { to.push(destination); return findRoutes(from, destination, mode); };
+  await h.tool('start_route', { query: 'home' }); assert.equal(JSON.stringify(to), '[[-118.243,34.054]]');
+});
+
+test('stopping while a route is looked up calls it off', async (t) => {
+  const h = await app(); t.after(h.close);
+  await h.fix(START);
+  for (const step of ['searchPlaces', 'findRoutes']) {
+    const real = h.maps[step]; let answer;
+    h.maps[step] = (...args) => new Promise((resolve) => { answer = () => resolve(real(...args)); });
+    await h.send({ type: 'tool-call', callId: `late ${step}`, windowId: WINDOW, name: 'start_route', args: { query: 'museum', profile: 'walking' } });
+    assert.equal((await h.tool('stop_route')).content, 'Navigation stopped.', step);
+    answer(); await flush(); assert.match(await h.status(), /not active/, step);
+    assert.equal((await h.tool('stop_route')).content, 'Navigation was not active.', step);
+    h.maps[step] = real;
+  }
+  assert.equal((await h.tool('start_route', { query: 'museum', profile: 'walking' })).ok, true);
+});
+
+test('a transit trip nobody follows stops looking, until the wearer asks for another', async (t) => {
+  let plans = 0; let gone;
+  const h = await app({ planTransit: async () => { if (plans++) throw new h.errors.NavigateError('no-transit'); return [gone]; } }); t.after(h.close);
+  const departMs = Date.now() + 60_000; const arriveMs = departMs + 1_800_000;
+  const stop = (name, meters) => ({ name, stopId: name, point: point([0, meters]), arriveMs });
+  gone = { departMs, arriveMs, changes: 0, walkMeters: 0, legs: [{
+    kind: 'ride', vehicle: 'bus', line: '38', headsign: '', tripId: 't', fromName: 'First', fromStopId: 'First', from: point([0, 0]), track: '',
+    stops: [stop('Fifth', 2000)], stopMeters: [2000], coordinates: [point([0, 0]), point([0, 2000])],
+    departMs, plannedDepartMs: departMs, arriveMs, live: false }] };
+  await h.fix(START); await h.tool('start_route', { query: 'museum', profile: 'transit' });
+  assert.match(await h.status(), /^Waiting for bus 38/);
+  for (let minute = 0; minute < 120; minute++) await h.fix({ ...START, speedMps: 0 }, 60_000);
+  assert.equal(plans, 7, 'the first, and six more'); assert.match(await h.status(), /Click to look again/);
+  await h.press('click', 'click'); assert.equal(plans, 8);
 });

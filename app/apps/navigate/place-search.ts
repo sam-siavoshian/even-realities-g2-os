@@ -1,7 +1,7 @@
 import { isFarsi, latinQuery } from "./farsi-query";
 import type { Place } from "./route-types";
 
-/** Beyond this a place is only worth offering when nothing nearer matches. */
+/** Beyond this a place isn't nearby, unless there is nothing nearer. */
 const NEAR_METERS = 150_000;
 const MAX_RESULTS = 8;
 /** Two results this close with one name are the same place. */
@@ -25,15 +25,20 @@ export function searchQueries(query: string): string[] {
   return isFarsi(query) ? [latinQuery(query), query.trim()].filter(Boolean) : [query.trim()];
 }
 
-/** One list out of what each spelling found: nearby places first, each in the service's own order. */
+/**
+ * One list out of what each spelling found. A name or an address can be meant
+ * however far away it is, so the service's order stands; `nearestFirst` is for
+ * looking around.
+ */
 export function mergeResults(found: readonly Place[][], nearestFirst = false): Place[] {
   const merged: Place[] = [];
   for (const place of found.flat()) {
     if (merged.some((other) => other.name === place.name && samePlace(other, place))) continue;
     merged.push(place);
   }
+  if (!nearestFirst) return merged.slice(0, MAX_RESULTS);
   const distance = (place: Place): number => place.distanceMeters ?? Infinity;
-  if (nearestFirst) merged.sort((a, b) => distance(a) - distance(b));
+  merged.sort((a, b) => distance(a) - distance(b));
   const near = merged.filter((place) => distance(place) <= NEAR_METERS);
   return (near.length ? near : merged).slice(0, MAX_RESULTS);
 }

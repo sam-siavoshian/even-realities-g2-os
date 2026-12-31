@@ -13,6 +13,9 @@ const UTURN_SIDE_BEND = 175;
 /** What Apple Maps calls a way without a name; the turn itself says more. */
 const NAMELESS = /^(?:sidewalk|crosswalk|path|footpath|walkway|road|street|trail|bike path)$/i;
 
+/** English that asks for no turn by itself. */
+const CARRY_ON = /^(?:|(?:continue|proceed|cross|start|head|go|stay)\b.*)$/i;
+
 /** The turn a bend in the road amounts to (right is positive). */
 export function turnFromBend(bendDeg: number): Turn {
   const size = Math.abs(bendDeg);
@@ -41,9 +44,9 @@ function sideIn(lower: string): Side | null {
 /**
  * Read a turn out of Apple Maps' English instruction. The words win over the
  * road's shape, which at a junction is often drawn a few meters off. An
- * instruction that names no side, or one in another language, goes by the
- * bend. Null means there is nothing to do there: the road only changes its
- * name or crosses another.
+ * instruction that names no side goes by the bend. Null means there is nothing
+ * to do there: the road only changes its name or crosses another. One that
+ * isn't understood, such as any in another language, is shown as it is.
  */
 export function readInstruction(instruction: string, bendDeg: number): Pick<Maneuver, "turn" | "street" | "exit"> | null {
   const text = instruction.trim();
@@ -72,6 +75,7 @@ export function readInstruction(instruction: string, bendDeg: number): Pick<Mane
     return { turn, street, exit: null };
   }
   const turn = turnFromBend(bendDeg);
+  if (!CARRY_ON.test(text)) return { turn, street: text, exit: null };
   return turn === "straight" ? null : { turn, street, exit: null };
 }
 
