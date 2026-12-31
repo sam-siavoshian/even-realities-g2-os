@@ -114,7 +114,6 @@ test('a click shows its effect before Spotify answers, and takes it back if Spot
 
 test('next shows the queued song at once and ignores Spotify still reporting the old one', () => withApp({}, async (e) => {
   const player = e.service.player;
-  player.getQueue(); await e.settle();
   nowPlaying(e).selected = 'next';
   await e.send('click');
   assert.equal(player.snapshot().title, 'Song b');
@@ -131,7 +130,6 @@ test('next shows the queued song at once and ignores Spotify still reporting the
 
 test('previous right after next shows the song gone back to', () => withApp({}, async (e) => {
   const player = e.service.player;
-  player.getQueue(); await e.settle();
   nowPlaying(e).selected = 'next'; await e.send('click');
   assert.equal(player.snapshot().title, 'Song b');
   nowPlaying(e).selected = 'previous'; await e.send('click'); await e.settle();
@@ -149,6 +147,85 @@ test('a reading taken before a command does not undo it', () => withApp({}, asyn
   await player.sendCustomAction('shuffle');
   release(); await refresh; await e.settle();
   assert.equal(player.modes().shuffle, true);
+}));
+
+test('play and pause can be pressed again at once, whatever Spotify last said about them', () => withApp({}, async (e) => {
+  const { player, client } = e.service;
+  client.pause = client.play = () => new Promise(() => {});
+  const pressed = [];
+  for (let i = 0; i < 3; i++) { await e.send('click'); pressed.push(player.snapshot().playbackState); }
+  assert.deepEqual(pressed, ['paused', 'playing', 'paused']);
+  // Spotify still reports it playing, and so that it can't be resumed.
+  await player.refresh();
+  assert.equal(player.snapshot().playbackState, 'paused');
+  assert.equal(player.snapshot().canPlayPause, true);
+}));
+
+test('a command that fails late does not bring back what was playing before it', () => withApp({}, async (e) => {
+  const { player, client } = e.service;
+  let refuse;
+  client.setShuffle = () => new Promise((_resolve, reject) => { refuse = reject; });
+  void player.sendCustomAction('shuffle');
+  const playback = client.playback.bind(client);
+  client.playback = async () => ({ ...await playback(), item: { ...player.currentItem(), uri: 'spotify:track:z', name: 'Song z' } });
+  await player.refresh();
+  assert.equal(player.snapshot().title, 'Song z');
+  refuse(new Error('refused')); await e.settle();
+  assert.equal(player.snapshot().title, 'Song z');
+  e.timers.advance(0); await e.settle();
+  assert.equal(player.modes().shuffle, false);
+}));
+
+test('the queue says it is loading until it has been read, and gives up on a read that fails', () => withApp({}, async (e) => {
+  const { client, player } = e.service;
+  player.accountChanged();
+  let answer;
+  client.queue = () => new Promise((_resolve, reject) => { answer = reject; });
+  await player.refresh();
+  await open(e, 'Queue');
+  assert.equal(rows(e), null);
+  answer(new Error('down')); await e.settle();
+  assert.deepEqual(rows(e), []);
+}));
+
+test('a song that is in a list twice does not hold the selection back', () => withApp({ routes: {
+  'GET /playlists/p1/items': { body: { items: ['a', 'b', 'a', 'c'].map((id) => ({ item: detailed(id) })), next: null } },
+} }, async (e) => {
+  await open(e, 'Library'); await pick(e, 'Playlists'); await pick(e, 'Morning run');
+  const seen = [];
+  for (let i = 0; i < 5; i++) { await e.send('scroll-down'); e.app.stack.paint(); seen.push(e.top().selectedRow.title); }
+  assert.deepEqual(seen, ['Shuffle', 'Song a', 'Song b', 'Song a', 'Song c']);
+}));
+
+test('a list that is open shows what was added to it, and keeps its rows until then', () => {
+  const songs = ['a', 'b'], liked = ['a', 'b'];
+  return withApp({ routes: {
+    'GET /playlists/p1/items': () => ({ body: { items: songs.map((id) => ({ item: detailed(id) })), next: null } }),
+    'POST /playlists/p1/items': () => { songs.push('b'); return { status: 201, body: {} }; },
+    'GET /me/tracks': () => ({ body: { items: liked.map((id) => ({ track: detailed(id) })), next: null } }),
+    'PUT /me/library': () => { liked.unshift('c'); return { status: 200 }; },
+  } }, async (e) => {
+    await open(e, 'Library'); await pick(e, 'Playlists'); await pick(e, 'Morning run');
+    await select(e, 'Song b'); await e.send('short-then-long-press'); await pickItem(e, 'Add to playlist');
+    await e.send('click');
+    assert.ok(rows(e), 'not loading again');
+    await e.settle();
+    assert.deepEqual(rows(e), ['Play', 'Shuffle', 'Song a', 'Song b', 'Song b']);
+    await e.send('double-click', 'double-click'); await pick(e, 'Liked Songs');
+    await select(e, 'Song b'); await e.send('short-then-long-press'); await pickItem(e, 'Like song');
+    assert.deepEqual(rows(e), ['Play', 'Shuffle', 'Song c', 'Song a', 'Song b']);
+    assert.equal(e.top().selectedRow.title, 'Song b');
+  });
+});
+
+test('the setup help fits this app: signing in is not optional here, and there is no voice', () => withApp({ settings: fakeSettings() }, async (e) => {
+  await e.send('click'); await e.settle();
+  await pickItem(e, 'Account'); await pickItem(e, 'Setup help');
+  assert.match(e.top().documentText, /needs a Spotify developer app/);
+  assert.doesNotMatch(e.top().documentText, /optional|voice/i);
+  await e.send('double-click', 'double-click', 'double-click', 'short-then-long-press');
+  const account = e.top().items.find((item) => item.label === 'Account');
+  assert.doesNotMatch(account.description, /optional|voice/i);
 }));
 
 test('a playlist opens to its songs; a song plays in it, named at once, and leads back to the player', () => withApp({}, async (e) => {
@@ -329,11 +406,59 @@ test('a pick with nowhere to play is kept while a device is chosen and started',
     assert.equal(startStatus(e).detail, 'Song b');
     // Spotify names it otherwise, but it is the only computer to have shown up.
     devices = [computerDevice('new', 'Living room')];
-    await wait(e, 2_000);
+    await wait(e, 36_000);
     const play = e.requests('PUT', '/me/player/play').at(-1);
     assert.equal(play.query.device_id, 'new');
     assert.deepEqual(JSON.parse(play.body), { context_uri: 'spotify:playlist:p1', offset: { uri: 'spotify:track:b' } });
   });
+});
+
+test('another computer that comes online meanwhile is not taken for the one chosen, nor remembered as it', async () => {
+  const air = computerDevice('air', 'MacBook Air');
+  let devices = [];
+  const options = { computers: COMPUTERS, routes: { ...NOTHING_OPEN, 'GET /me/player/devices': () => ({ body: { devices } }) }, ssh: opened("Alex's Mac mini") };
+  const playedOn = (e) => e.requests('PUT', '/me/player/play').map((call) => call.query.device_id).filter(Boolean);
+  await withApp(options, async (e) => {
+    await press(e, 'play'); await pick(e, 'Mac mini');
+    devices = [air];
+    await wait(e, 20_000);
+    assert.deepEqual(playedOn(e), []);
+    devices = [air, computerDevice('mini', 'Alex’s Mac mini')];
+    await wait(e, 2_000);
+    assert.deepEqual(playedOn(e), ['mini']);
+  });
+  devices = [];
+  await withApp(options, async (e) => {
+    await press(e, 'play'); await pick(e, 'Mac mini');
+    devices = [air];
+    await wait(e, 36_000);
+    assert.deepEqual(playedOn(e), ['air'], 'at the last it is the best guess');
+    await open(e, 'Play on');
+    assert.deepEqual(rows(e), ['MacBook Air', 'Linux PC', 'MacBook', 'Mac mini'], 'but only a guess');
+  });
+  devices = [];
+  await withApp(options, async (e) => {
+    await press(e, 'play'); await pick(e, 'Mac mini');
+    devices = [air, computerDevice('pro', 'MacBook Pro')];
+    await wait(e, 47_000);
+    assert.deepEqual(playedOn(e), [], 'no guess between two');
+    assert.equal(startStatus(e).failed, true);
+  });
+});
+
+test('that a device did not start is said for a while, or until leaving, and then play resumes what is paused', async () => {
+  const paused = playbackBody({ item: detailed('a'), is_playing: false, actions: { disallows: { pausing: true } } });
+  for (const [name, pass] of [['time', (e) => wait(e, 31_000)], ['leaving', async (e) => { e.shell.focusWindow('launcher'); e.shell.focusWindow('spotify'); await e.settle(); }]]) {
+    await withApp({ computers: COMPUTERS, routes: { 'GET /me/player': { body: paused } }, ssh: () => [['onText', 'SPOTIFY-MISSING']] }, async (e) => {
+      await open(e, 'Play on'); await pick(e, 'Mac mini'); await e.settle();
+      assert.equal(startStatus(e).failed, true);
+      await pass(e);
+      assert.equal(startStatus(e), null, name);
+      await press(e, 'play');
+      assert.ok(e.app.stack.isAtBase());
+      assert.equal(e.service.player.snapshot().playbackState, 'playing');
+    });
+  }
 });
 
 test('a computer already running Spotify is played on without opening anything', () => withApp({ computers: COMPUTERS, routes: {
@@ -391,7 +516,7 @@ test('offline, rate limited or without Premium, starting a device says so', asyn
     const before = e.requests('GET', '/me/player/devices').length;
     await wait(e, 50_000);
     assert.match(startStatus(e).detail, /limiting requests/);
-    assert.ok(e.requests('GET', '/me/player/devices').length - before <= 11, 'asks less often once told to');
+    assert.ok(e.requests('GET', '/me/player/devices').length - before <= 5, 'asks less and less often once told to');
   });
   await withApp({ computers: COMPUTERS, ssh: opened('Mini'), routes: { ...NOTHING_OPEN,
     'GET /me/player/devices': [{ body: { devices: [] } }, { body: { devices: [] } }, { body: { devices: [computerDevice('mini', 'Mini')] } }],

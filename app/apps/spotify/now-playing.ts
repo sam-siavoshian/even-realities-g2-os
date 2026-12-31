@@ -140,7 +140,7 @@ export class NowPlayingLayer implements Layer {
       return;
     }
     if (!this.service.account()) {
-      if (event.type === "click" || event.type === "swipe-right") this.setup(ctx);
+      if (event.type === "click" || (event.type === "swipe-right" && !event.tilted)) this.setup(ctx);
       return;
     }
     const controls = this.controls(this.service.player.snapshot());

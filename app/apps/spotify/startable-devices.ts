@@ -18,8 +18,11 @@ import { NON_WORD_RUN } from "../../util/unicode-class";
 
 /** Longest a computer may take to connect and open an app. */
 const OPEN_TIMEOUT_MS = 20_000;
-/** What Spotify calls each computer, learned when it was started there: {connection id: device name}. */
-const DEVICE_NAMES_KEY = "music.spotify.computerNames";
+/**
+ * What Spotify calls each computer, learned when it was started there: {connection id: device name}.
+ * Not "music.spotify.computerNames", where another computer's name could end up.
+ */
+const DEVICE_NAMES_KEY = "music.spotify.startedComputerNames";
 
 /** What the script below prints. */
 const OUTPUT = {
