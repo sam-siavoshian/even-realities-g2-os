@@ -14,6 +14,8 @@ async function withApp(options, run) {
   const e = spotifyApp(options);
   // From the ring: taps on the glasses' arms in quick succession turn the display off.
   e.send = async (...types) => { for (const type of types) await e.shell.receiveInput(e.makeInputEvent({ type, source: 'ring' })); };
+  /** Finish the text field open on the phone with these words. */
+  e.type = async (text) => { e.settings.setStringSetting('music.spotify.searchQuery', text); e.typing.at(-1).done(); await e.settle(); };
   try {
     await e.ready();
     await run(e);
@@ -282,48 +284,32 @@ test('a list that fails to load says so and a click tries again', () => {
   });
 });
 
-test('search listens at once, finds by voice, and plays a result among the others', () => withApp({}, async (e) => {
+test('search opens the keyboard on the phone at once, and plays a result among the others', () => withApp({}, async (e) => {
   await open(e, 'Search');
-  assert.equal(e.voice.started, 1);
-  e.voice.say('daft', false);
+  assert.equal(e.typing.length, 1);
   assert.equal(e.requests('GET', '/search').length, 0);
-  e.voice.say('Daft punk.'); await e.settle();
-  assert.equal(e.voice.stopped, 1);
+  await e.type(' Daft  punk ');
   assert.equal(e.requests('GET', '/search')[0].query.q, 'Daft punk');
-  assert.deepEqual(rows(e), ['Song x', 'Song y', 'Daft Punk', 'Discovery', 'This Is Daft Punk', 'Speak again', 'Type on phone']);
+  assert.deepEqual(rows(e), ['Song x', 'Song y', 'Daft Punk', 'Discovery', 'This Is Daft Punk', 'Search again']);
   await pick(e, 'Song y');
   assert.deepEqual(JSON.parse(e.requests('PUT', '/me/player/play')[0].body), { uris: ['spotify:track:x', 'spotify:track:y'], offset: { uri: 'spotify:track:y' } });
 }));
 
-test('the search microphone closes on back, on the screen going off, and on leaving the app', () => withApp({}, async (e) => {
-  await open(e, 'Search'); await e.send('double-click');
-  assert.deepEqual([e.voice.started, e.voice.stopped, e.voice.transcript.size], [1, 1, 0]);
-  await open(e, 'Search'); e.shell.sleep(); 
-  assert.deepEqual([e.voice.started, e.voice.stopped, e.voice.transcript.size], [2, 2, 0]);
-  e.shell.wake('window'); await e.settle();
-  await e.send('click'); assert.equal(e.voice.started, 3);
-  e.shell.focusWindow('launcher');
-  assert.deepEqual([e.voice.stopped, e.voice.transcript.size], [3, 0]);
-}));
-
-test('a click before anything is heard types on the phone; a click after searches for it', () => withApp({}, async (e) => {
-  await open(e, 'Search'); await e.send('click');
-  assert.equal(e.typing.length, 1);
-  e.settings.setStringSetting('music.spotify.searchQuery', 'discovery');
-  e.typing[0].done(); await e.settle();
-  assert.equal(e.requests('GET', '/search')[0].query.q, 'discovery');
-  await pick(e, 'Speak again'); e.voice.say('one more', false);
-  await e.send('click'); await e.settle();
-  assert.equal(e.requests('GET', '/search')[1].query.q, 'one more');
-  // Backing out of a new search keeps the results.
-  await pick(e, 'Speak again'); await e.send('double-click');
+test('a search left empty waits for a click, and searching again without words keeps the results', () => withApp({}, async (e) => {
+  await open(e, 'Search'); await e.type('');
+  assert.equal(e.requests('GET', '/search').length, 0);
+  await e.send('click'); assert.equal(e.typing.length, 2);
+  await e.type('discovery');
+  await pick(e, 'Search again'); assert.equal(e.typing.length, 3);
+  await e.type('');
   assert.equal(rows(e)[0], 'Song x');
 }));
 
-test('text spoken to the app is a search', () => withApp({}, async (e) => {
-  e.app.window.receiveTextInput('around the world'); await e.settle();
-  assert.equal(e.requests('GET', '/search')[0].query.q, 'around the world');
-  assert.equal(rows(e)[0], 'Song x');
+test('nothing said reaches Spotify: the app takes no spoken words, and never opens the microphone', () => withApp({}, async (e) => {
+  await open(e, 'Search'); await e.type('daft punk');
+  assert.equal(e.app.window.longPressVoice, undefined);
+  assert.equal(e.app.window.receiveTextInput, undefined);
+  assert.equal(e.voice.started, 0);
 }));
 
 test("a song's menu queues it, adds it to a playlist and opens its album and artists", () => withApp({ routes: {
@@ -599,58 +585,6 @@ test('restricted devices are never offered, even alone', () => withApp({ routes:
   await e.send('swipe-left'); assert.ok(e.app.stack.isAtBase());
 }));
 
-// ---- speaking ----
-
-test('holding records words for the app; "play ..." starts the best match, on the device named', async () => {
-  await withApp({ computers: COMPUTERS }, async (e) => {
-    assert.equal(e.app.window.longPressVoice(), 'send');
-    e.app.window.receiveTextInput('Play around the world on MacBook.'); await e.settle();
-    assert.equal(e.requests('GET', '/search')[0].query.q, 'around the world');
-    const play = e.requests('PUT', '/me/player/play')[0];
-    assert.deepEqual([play.query.device_id, JSON.parse(play.body)], ['mac', { uris: ['spotify:track:x'] }]);
-    e.app.window.receiveTextInput('play Daft Punk'); await e.settle();
-    assert.deepEqual(JSON.parse(e.requests('PUT', '/me/player/play')[1].body), { context_uri: 'spotify:artist:ar' });
-    e.app.window.receiveTextInput('play the album discovery on my phone'); await e.settle();
-    const third = e.requests('PUT', '/me/player/play')[2];
-    assert.deepEqual([third.query.device_id, JSON.parse(third.body)], ['phone', { context_uri: 'spotify:album:al' }]);
-    e.app.window.receiveTextInput('play music on the mac mini'); await e.settle();
-    assert.equal(startStatus(e).title, 'Starting Spotify on Mac mini...');
-    assert.equal(e.requests('GET', '/search').length, 3);
-  });
-});
-
-test('"play ..." works in the search too, and a hold there stays out of the way', () => withApp({}, async (e) => {
-  await open(e, 'Search');
-  assert.equal(e.app.window.longPressVoice(), null);
-  e.voice.say('Play Song x'); await e.settle();
-  assert.ok(e.app.stack.isAtBase());
-  assert.equal(e.requests('PUT', '/me/player/play').length, 1);
-  await e.send('short-then-long-press');
-  assert.equal(e.app.window.longPressVoice(), null);
-}));
-
-test('something spoken that Spotify cannot find is said, not played', () => withApp({ routes: { 'GET /search': { body: {} } } }, async (e) => {
-  e.app.window.receiveTextInput('play xyzzy'); await e.settle();
-  assert.match(e.service.player.snapshot().notice, /no song matching "xyzzy"/);
-  assert.equal(nowPlaying(e).starting, null);
-}));
-
-test('spoken requests come apart into what, which kind and where', () => withApp({}, async (e) => {
-  const { parsePlayRequest } = e.load('apps/spotify/spoken-request');
-  const devices = [{ key: 'mini', names: ['Mac mini'] }, { key: 'book', names: ['MacBook'] }, { key: 'phone', names: ["Jim's iPhone", 'phone'] }];
-  const parse = (text) => { const request = parsePlayRequest(text, devices); return request && [request.query, request.kind, request.deviceKey]; };
-  assert.deepEqual(parse('Play Daft Punk on Mac mini'), ['Daft Punk', null, 'mini']);
-  assert.deepEqual(parse('play knocking on heavens door'), ['knocking on heavens door', null, null]);
-  assert.deepEqual(parse('play knocking on heavens door on my mac book'), ['knocking on heavens door', null, 'book']);
-  assert.deepEqual(parse('play on my phone'), ['', null, 'phone']);
-  assert.deepEqual(parse('Play some music.'), ['', null, null]);
-  assert.deepEqual(parse('play'), ['', null, null]);
-  assert.deepEqual(parse('play songs by the beatles on the mac mini'), ['the beatles', 'artist', 'mini']);
-  assert.deepEqual(parse('play my playlist Morning run'), ['Morning run', 'playlist', null]);
-  assert.equal(parse('playground love'), null);
-  assert.equal(parse('daft punk'), null);
-}));
-
 test('a computer is known by its name however it is punctuated', () => withApp({}, (e) => {
   const { comparable } = e.load('apps/spotify/startable-devices');
   assert.equal(comparable("Jim's Mac-mini.local"), 'jimsmacmini');
@@ -816,8 +750,8 @@ const PLACES = {
   'the jump panel': async (e) => { await open(e, 'This song'); await e.send('click'); await e.settle(); },
   'the queue': (e) => open(e, 'Queue'),
   'the devices': (e) => open(e, 'Play on'),
-  'a listening search': (e) => open(e, 'Search'),
-  'the search results': async (e) => { await open(e, 'Search'); e.voice.say('daft punk'); await e.settle(); },
+  'an empty search': (e) => open(e, 'Search'),
+  'the search results': async (e) => { await open(e, 'Search'); await e.type('daft punk'); },
   'a playlist': async (e) => { await open(e, 'Library'); await pick(e, 'Playlists'); await pick(e, 'Morning run'); },
   'the account': (e) => open(e, 'Account'),
   'the menu over a song': async (e) => { await PLACES['a playlist'](e); await select(e, 'Song b'); await e.send('short-then-long-press'); await e.settle(); },

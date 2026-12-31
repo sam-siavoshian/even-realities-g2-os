@@ -6,7 +6,6 @@ import { isDeviceType } from "../../native/spotify-player";
 import { getSshSecret, openSshChannel, type SshChannel, type SshFailure } from "../../native/ssh";
 import {
   connectionDisplayName,
-  type HostIcon,
   loadConnections,
   type ParsedSshConnection,
   parseSshConnectionString,
@@ -61,7 +60,7 @@ const OPEN_ON_LINUX = [
   "fi",
 ].join("; ");
 
-/** Opens Spotify on the computer it runs on. Fixed text: nothing typed, spoken or received goes in. */
+/** Opens Spotify on the computer it runs on. Fixed text: nothing typed or received goes in. */
 export function openSpotifyCommand(): string {
   return hostCommand(`case "$(uname -s)" in Darwin) ${OPEN_ON_MAC};; Linux) ${OPEN_ON_LINUX};; *) echo ${OUTPUT.missing};; esac`);
 }
@@ -70,16 +69,7 @@ export type StartableDevice = SpotifyStartable & {
   icon: IconName;
   /** What choosing it does or takes. */
   hint: string;
-  /** Other things it may be called aloud. */
-  spokenNames: readonly string[];
 };
-
-const SPOKEN_NAMES: Record<HostIcon, readonly string[]> = {
-  laptop: ["laptop"],
-  "mac-mini": ["mini"],
-  linux: ["linux", "pc", "desktop"],
-};
-export const PHONE_SPOKEN_NAMES: readonly string[] = ["phone", "iphone"];
 
 /** The computers the Terminal app reaches over SSH, then this phone, which takes a hand to open Spotify on. */
 export function startableDevices(opener: SpotifyOpener | null): StartableDevice[] {
@@ -97,7 +87,6 @@ function phone(opener: SpotifyOpener): StartableDevice {
     type: "Smartphone",
     icon: "speaker",
     hint: "Open it by hand",
-    spokenNames: PHONE_SPOKEN_NAMES,
     isDevice: (device) => isDeviceType(device, "Smartphone"),
     open: async (waiting) => {
       const opened = await opener.open(() => waiting("Open Spotify on your iPhone. The music starts by itself."));
@@ -118,7 +107,6 @@ function computer(connection: TerminalConnection, endpoint: ParsedSshConnection)
     type: "Computer",
     icon: connection.icon ?? "terminal",
     hint: "Opens Spotify",
-    spokenNames: connection.icon ? SPOKEN_NAMES[connection.icon] : [],
     isDevice: (device) => isDeviceType(device, "Computer") && names.has(comparable(device.name)),
     open: () => new Promise<void>((resolve, reject) => {
       const finish = (error?: Error) => {

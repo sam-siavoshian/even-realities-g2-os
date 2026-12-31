@@ -9,7 +9,7 @@ import type { SpotifyStartStatus } from "../../native/spotify-starter";
 import type { MediaControllerState } from "../../native/media-types";
 import { spotifyClientIdSetting } from "../../ui/dashboard-settings";
 import { isValidSpotifyClientId } from "../../native/spotify-auth";
-import { GESTURE_CLICK, GESTURE_LONG_PRESS, gestureHints, type InputEvent } from "../../ui/gestures";
+import { GESTURE_CLICK, type InputEvent } from "../../ui/gestures";
 import { type Layer, type LayerContext } from "../../ui/layers";
 import { drawSelectionHighlight } from "../../ui/menu";
 import { lineStep } from "../../ui/metrics";
@@ -250,7 +250,7 @@ export class NowPlayingLayer implements Layer {
     }
     const starting = this.starting;
     const title = starting?.title || media.title || (media.available ? SPOTIFY_APP_NAME : "Nothing playing");
-    const artist = starting?.subtitle ?? (media.available ? media.artist : gestureHints([[GESTURE_LONG_PRESS, "say what to play"]]));
+    const artist = starting?.subtitle ?? media.artist;
     // Two small lines always fit under the title: the artist, and the notice or device.
     const titleRoom = timeY - top - 2 * lineStep(small) - LINE_GAP;
     const titleLines = clamp(Math.floor(titleRoom / lineStep(medium)), 1, TITLE_MAX_LINES);

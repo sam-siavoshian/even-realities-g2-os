@@ -1,11 +1,10 @@
-import { errorMessage, isDeviceType } from "../../native/spotify-player";
+import { errorMessage } from "../../native/spotify-player";
 import type { SpotifyPick, SpotifyService } from "../../native/spotify-service";
 import { SpotifyStarter } from "../../native/spotify-starter";
 import type { SpotifyDevice } from "../../native/spotify-web-api";
 import type { LayerContext } from "../../ui/layers";
 import { SpotifyListLayer, type SpotifyRow } from "./list-layer";
-import { parsePlayRequest } from "./spoken-request";
-import { PHONE_SPOKEN_NAMES, type StartableDevice, startableDevices } from "./startable-devices";
+import { type StartableDevice, startableDevices } from "./startable-devices";
 
 const DEVICE_TYPE_LABELS: Record<string, string> = {
   smartphone: "Phone",
@@ -30,8 +29,8 @@ export type PlayOnHost = {
  */
 export class PlayOn {
   readonly starter: SpotifyStarter;
-  /** Only the latest spoken request counts. */
-  private spokenSerial = 0;
+  /** Only the latest start counts. */
+  private startSerial = 0;
 
   constructor(
     private readonly service: SpotifyService,
@@ -42,7 +41,7 @@ export class PlayOn {
 
   /** Forget what was about to start. */
   cancel(): void {
-    this.spokenSerial++;
+    this.startSerial++;
     this.starter.cancel();
   }
 
@@ -63,9 +62,9 @@ export class PlayOn {
     const done = pick?.shuffle ? player.startShuffled(request, device) : player.startPlayback(request, device);
     if (pick) this.host.onStarting(pick, done);
     else if (!player.currentItem()) this.host.onStarting({ title: "Your last music", subtitle: "" }, done);
-    const serial = this.spokenSerial;
+    const serial = this.startSerial;
     void done.then((ok) => {
-      if (ok || !player.needsDevice || serial !== this.spokenSerial || !ctx.stack.isAtBase()) return;
+      if (ok || !player.needsDevice || serial !== this.startSerial || !ctx.stack.isAtBase()) return;
       // The page of devices says as much; that the one chosen has gone it doesn't.
       if (!device) player.showNotice("");
       this.openDevices(ctx, pick);
@@ -110,43 +109,9 @@ export class PlayOn {
     }, () => player.snapshot().notice ?? ""));
   }
 
-  /** "Play Daft Punk on Mac mini": find it and start it there. */
-  async playSpoken(ctx: LayerContext, text: string): Promise<void> {
-    ctx.stack.clearToBase();
-    this.cancel();
-    const serial = this.spokenSerial;
-    let found: (ok: boolean) => void = () => {};
-    this.host.onStarting({ title: text, subtitle: "" }, new Promise((resolve) => { found = resolve; }));
-    try {
-      const startable = startableDevices(this.service.opener);
-      // Unlisted devices are still known by the names Faceclaw has for them.
-      const listed = / on /i.test(text) ? await this.service.client.devices().catch(() => []) : [];
-      const usable = listed.filter((device) => device.id && !device.restricted);
-      const request = parsePlayRequest(text, [
-        ...usable.map((device) => ({ key: device.id, names: namesOf(device, startable) })),
-        ...startable.map((each) => ({ key: each.key, names: [each.name, ...each.spokenNames] })),
-      ]);
-      const pick = request?.query ? await this.service.findPick(request.query, request.kind) : null;
-      if (serial !== this.spokenSerial || !request) return;
-      const target = startable.find((each) => each.key === request.deviceKey);
-      if (target) this.startOn(ctx, target, pick);
-      else this.play(ctx, pick, usable.find((device) => device.id === request.deviceKey) ?? null);
-    } catch (error) {
-      if (serial !== this.spokenSerial) return;
-      found(false);
-      this.service.player.showNotice(errorMessage(error));
-    }
-  }
-
   private startOn(ctx: LayerContext, target: StartableDevice, pick: SpotifyPick | null): void {
     ctx.stack.clearToBase();
     this.cancel();
     void this.starter.start(target, pick);
   }
-}
-
-/** What a listed device may be called aloud: also what the computer it runs on is. */
-function namesOf(device: SpotifyDevice, startable: StartableDevice[]): string[] {
-  const same = startable.filter((each) => each.isDevice(device)).flatMap((each) => [each.name, ...each.spokenNames]);
-  return [device.name, ...same, ...(isDeviceType(device, "Smartphone") ? PHONE_SPOKEN_NAMES : [])];
 }

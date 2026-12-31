@@ -11,7 +11,7 @@ import { APP_NAME } from "../../version";
 
 const SETUP_INTRO = `${APP_NAME} controls Spotify through Spotify's Web API, which needs a Spotify developer app of your own. Creating one is free; Spotify requires its owner to have Premium, and controlling playback needs Premium too.`;
 /** For the Music app on Android, which controls Spotify's media session without it. */
-const OPTIONAL_SETUP_INTRO = `${APP_NAME} already shows and controls Spotify on this phone, like any music app. Signing in to Spotify's Web API is optional and adds browsing your Spotify library, playing from Spotify by voice, shuffle / repeat / like, and Spotify playing on your other devices. It needs a Spotify developer app of your own: creating one is free, Spotify requires its owner to have Premium, and controlling playback through it needs Premium too.`;
+const OPTIONAL_SETUP_INTRO = `${APP_NAME} already shows and controls Spotify on this phone, like any music app. Signing in to Spotify's Web API is optional and adds browsing your Spotify library, shuffle / repeat / like, and Spotify playing on your other devices. It needs a Spotify developer app of your own: creating one is free, Spotify requires its owner to have Premium, and controlling playback through it needs Premium too.`;
 
 const SETUP_STEPS = [
   "",
@@ -35,7 +35,7 @@ export function spotifyMenuItem(service: SpotifyService, label = "Spotify", need
   return submenuItem(label, (ctx) => ctx.stack.push(new SpotifyMenuLayer(service, needed)), {
     description: needed
       ? "Sign in to Spotify to show and control it from the glasses."
-      : "Optional: sign in to Spotify to browse its library and play from it by voice.",
+      : "Optional: sign in to Spotify to browse its library and play from it.",
   });
 }
 

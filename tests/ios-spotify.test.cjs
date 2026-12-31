@@ -306,19 +306,6 @@ test('the library tree lists owned playlists as browsable and plays tracks withi
   await assert.rejects(library.browse('root'), /Not connected/);
 });
 
-test('search-and-play starts the best match and explains failures', async () => {
-  const p = playerFixture({ routes: {
-    'GET /search': call => ({ body: call.query.type === 'album'
-      ? { albums: { items: [{ id: 'al', name: 'Discovery', uri: 'spotify:album:al', artists: [{ name: 'Daft Punk' }] }] } }
-      : { tracks: { items: [] } } }),
-    'PUT /me/player/play': { status: 204 },
-  } });
-  assert.equal(await p.service.playSearch('discovery', 'album'), 'the album Discovery by Daft Punk');
-  const play = p.f.calls.find(call => call.path === '/me/player/play');
-  assert.deepEqual(JSON.parse(play.body), { context_uri: 'spotify:album:al' });
-  await assert.rejects(p.service.playSearch('nothing'), /found no track/);
-});
-
 test('the service resets the player when the signed-in account changes, not when tokens refresh', async () => {
   const p = playerFixture();
   const reset = [];
@@ -394,18 +381,13 @@ test('the iOS bridge follows whichever player is playing and routes commands to 
   assert.equal(idle.bridge.snapshot().status, 'Nothing is playing.');
 });
 
-test('the assistant offers Spotify search-and-play once signed in and refreshes before reading media state', async () => {
-  let account = null; const searches = []; const refreshes = [];
-  const spotify = {
-    account: () => account,
-    playSearch: async (query, kind) => { searches.push([query, kind]); if (query === 'fail') throw new Error('No device'); return 'Song by Band'; },
-  };
+test('the assistant refreshes before reading media state, and offers nothing to play on Spotify', async () => {
+  const refreshes = [];
   const registered = new Map(); const systemTools = new Map();
   const { registerSystemTools } = load('app/assistant/system-tools.ts', {
     '../native/calendar': {}, '../native/calendar-permissions': {},
     '../native/media-controller': { mediaControllerBridge: { start: async () => {}, refresh: async () => refreshes.push('refresh'),
       snapshot: () => ({ accessEnabled: true, playbackState: 'playing', title: 'Song', artist: 'Band', appName: 'Spotify' }) } },
-    '../native/spotify': { spotifyService: () => spotify },
     '../native/notification-icons': {}, '../ui/shell/shell': {}, './tool-registry': {},
     '../ui/dashboard-settings': { timeFormatSetting: { get: () => '12h' } },
     './date-format': load('app/assistant/date-format.ts', { '../util/date-util': load('app/util/date-util.ts') }),
@@ -417,16 +399,7 @@ test('the assistant offers Spotify search-and-play once signed in and refreshes 
   assert.match((await systemTools.get('media.now_playing')()).content, /Playing: Song by Band in Spotify/);
   assert.deepEqual(refreshes, ['refresh']);
 
-  const tool = registered.get('media.spotify_play');
-  assert.equal(tool.spec.availability, 'always');
-  assert.equal(tool.isAvailable(), false);
-  account = { userId: 'jim' };
-  assert.equal(tool.isAvailable(), true);
-  assert.equal((await tool.handler({ query: ' discovery ', kind: 'album' })).content, 'Playing Song by Band on Spotify.');
-  await tool.handler({ query: 'x', kind: 'podcast' });
-  assert.deepEqual(plain(searches), [['discovery', 'album'], ['x', 'track']]);
-  assert.equal((await tool.handler({ query: 'fail' })).error, 'No device');
-  assert.equal((await tool.handler({ query: '  ' })).ok, false);
+  assert.equal(registered.size, 0);
 });
 
 test('a song from an artist page plays by itself, since Spotify starts only albums and playlists at a song', () => {

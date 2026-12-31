@@ -12,10 +12,8 @@ import {
 } from "./spotify-auth";
 import { SpotifyLibrary } from "./spotify-library";
 import { errorMessage, SpotifyPlayer } from "./spotify-player";
-import { SpotifyClient, type SpotifyFetch, type SpotifyPlayRequest, type SpotifySearchResults, type SpotifySearchType } from "./spotify-web-api";
+import { SpotifyClient, type SpotifyFetch, type SpotifyPlayRequest } from "./spotify-web-api";
 
-/** Search results read to play the best of. */
-const MATCHES_READ = 3;
 /** Give up on a sign-in nobody finished on the phone. */
 const SIGN_IN_TIMEOUT_MS = 10 * 60_000;
 
@@ -52,7 +50,7 @@ export type SpotifySignInState =
   | { phase: "waiting"; error: "" };
 
 /**
- * Spotify for the Music and Spotify apps, the media bridges and the assistant: the
+ * Spotify for the Music and Spotify apps and the media bridges: the
  * account and its sign-in, the Web API client, the player and the library.
  */
 export class SpotifyService {
@@ -144,51 +142,8 @@ export class SpotifyService {
     this.emit();
   }
 
-  /**
-   * Search Spotify and play the best match: a track, or the album, artist or
-   * playlist when the request names that kind. Resolves to what started, or
-   * rejects with why not.
-   */
-  async playSearch(query: string, kind: SpotifySearchType = "track"): Promise<string> {
-    if (!readSpotifyAccount()) throw new Error("Not signed in to Spotify. Open Spotify on the glasses to sign in.");
-    const pick = bestMatch(await this.client.search(query, [kind], MATCHES_READ), kind);
-    if (!pick) throw notFound(query, kind);
-    if (!(await this.player.startPlayback(pick.request))) {
-      throw new Error(this.player.snapshot().notice || "Spotify didn't start playback.");
-    }
-    const by = pick.subtitle ? ` by ${pick.subtitle}` : "";
-    return kind === "album" || kind === "playlist" ? `the ${kind} ${pick.title}${by}` : `${pick.title}${by}`;
-  }
-
-  /** What someone asking to hear `query` means: with no kind said, the artist of that name, else the best matching song. */
-  async findPick(query: string, kind: SpotifySearchType | null): Promise<SpotifyPick> {
-    const results = await this.client.search(query, kind ? [kind] : ["track", "artist"], MATCHES_READ);
-    const named = kind === null && results.artists[0]?.name.toLowerCase() === query.toLowerCase();
-    const pick = bestMatch(results, kind ?? (named ? "artist" : "track"));
-    if (!pick) throw notFound(query, kind ?? "song");
-    return pick;
-  }
-
   private emit(): void {
     for (const listener of this.listeners) listener();
-  }
-}
-
-function notFound(query: string, kind: string): Error {
-  return new Error(`Spotify found no ${kind} matching "${query}".`);
-}
-
-function bestMatch(results: SpotifySearchResults, kind: SpotifySearchType): SpotifyPick | null {
-  const track = results.tracks[0], album = results.albums[0], artist = results.artists[0], playlist = results.playlists[0];
-  switch (kind) {
-    case "track":
-      return track ? { request: { uris: [track.uri] }, title: track.name, subtitle: track.artists } : null;
-    case "album":
-      return album ? { request: { contextUri: album.uri }, title: album.name, subtitle: album.artists } : null;
-    case "artist":
-      return artist ? { request: { contextUri: artist.uri }, title: artist.name, subtitle: "" } : null;
-    case "playlist":
-      return playlist ? { request: { contextUri: playlist.uri }, title: playlist.name, subtitle: "" } : null;
   }
 }
 

@@ -13,7 +13,6 @@ import { menuRow, SpotifyPages } from "./pages";
 import { PlayOn } from "./play-on";
 import { SpotifySearchLayer } from "./search-layer";
 import { SeekModalLayer } from "./seek-modal";
-import { isPlayRequest } from "./spoken-request";
 
 export const SPOTIFY_WINDOW_ID = "spotify";
 export const SPOTIFY_SURFACE_ID = "window:spotify";
@@ -57,7 +56,7 @@ export function createSpotifyAppWindow(options: InProcessAppOptions, service: Sp
   const pages = new SpotifyPages(service, playOn);
 
   const openSearch = (ctx: LayerContext): SpotifySearchLayer => {
-    const layer = new SpotifySearchLayer(service, pages, ctx.actions, (text) => void playOn.playSpoken(ctx, text));
+    const layer = new SpotifySearchLayer(service, pages, ctx.actions);
     ctx.stack.push(layer);
     return layer;
   };
@@ -87,7 +86,7 @@ export function createSpotifyAppWindow(options: InProcessAppOptions, service: Sp
   const nowPlaying = new NowPlayingLayer(service, {
     playPause: (ctx) => playOn.playPause(ctx),
     openMore: (ctx) => openMorePage(ctx, service, {
-      search: (moreCtx) => openSearch(moreCtx).listen(),
+      search: (moreCtx) => openSearch(moreCtx).type(),
       library: (moreCtx) => pages.openLibrary(moreCtx),
       queue: (moreCtx) => pages.openQueue(moreCtx),
       devices: (moreCtx) => playOn.openDevices(moreCtx, null),
@@ -107,7 +106,6 @@ export function createSpotifyAppWindow(options: InProcessAppOptions, service: Sp
       unsubscribePlayer?.();
       unsubscribePlayer = null;
       stopProgressTimer();
-      if (app.stack.top instanceof SpotifySearchLayer) app.stack.top.suspend();
       return;
     }
     if (unsubscribePlayer) return;
@@ -138,18 +136,6 @@ export function createSpotifyAppWindow(options: InProcessAppOptions, service: Sp
     setSurfaceVisible: options.setSurfaceVisible,
     removeSurface: options.removeSurface,
     reconfigureSurface: options.reconfigureSurface,
-    // Text spoken to the app is something to play ("play ... on Mac mini") or a search.
-    receiveTextInput: (text) => {
-      if (!service.account()) return;
-      const ctx: LayerContext = { stack: app.stack, actions: { ...options.actions, requestRender: app.requestRender } };
-      if (isPlayRequest(text)) {
-        void playOn.playSpoken(ctx, text);
-        return;
-      }
-      if (!(app.stack.top instanceof SpotifySearchLayer)) app.stack.clearToBase();
-      const top = app.stack.top;
-      (top instanceof SpotifySearchLayer ? top : openSearch(ctx)).receiveTextInput(text);
-    },
     onForegroundChanged: (now) => {
       foreground = now;
       updateWatching();
@@ -168,13 +154,6 @@ export function createSpotifyAppWindow(options: InProcessAppOptions, service: Sp
       options.onClosed();
     },
   });
-
-  // Hold to talk, except where a hold has a use already: the menu, and a search that is listening.
-  app.window.longPressVoice = () => {
-    const top = app.stack.top;
-    const isTaken = top instanceof WindowMenuLayer || (top instanceof SpotifySearchLayer && top.isListening);
-    return service.account() && !isTaken ? "send" : null;
-  };
 
   const unsubscribeService = service.onChange(() => {
     const nextId = service.account()?.userId;

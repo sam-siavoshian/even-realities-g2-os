@@ -69,22 +69,19 @@ function spotifyApp({ settings = signedIn(), routes = {}, art = null, computers 
     setImmediate(() => { for (const [event, value] of ssh(call)) call.emit(event, value); });
     return { send: () => true, close: () => { call.closed = true; } };
   };
-  const voice = { started: 0, stopped: 0, status: new Set(), transcript: new Set(),
-    say(text, isFinal = true) { for (const listener of [...this.transcript]) listener({ text, isFinal }); } };
-  const listen = (set) => (listener) => { set.add(listener); return () => set.delete(listener); };
+  const voice = { started: 0 };
   const typing = [];
   const env = shellEnv({ ...shellOptions, native: {
     'native/settings-store': settings, 'native/media-types': spotify.types, 'native/spotify-web-api': spotify.api, 'native/spotify-auth': spotify.auth,
     'native/spotify-starter': spotify.starter, 'native/ssh': { openSshChannel, getSshSecret: () => '' },
     'native/spotify-player': spotify.player, 'native/spotify-library': spotify.library, 'native/spotify-service': spotify.service,
-    'native/voice-control': { voiceControlBridge: { onStatus: listen(voice.status), onTranscript: listen(voice.transcript) } },
     ...shellOptions.native,
   } });
   const { createSpotifyAppWindow } = env.load('apps/spotify/spotify-app');
   const { noopLayerActions } = env.load('ui/layers');
   const app = createSpotifyAppWindow({
     actions: { ...noopLayerActions,
-      startVoiceCapture: () => { voice.started++; }, stopVoiceCapture: () => { voice.stopped++; },
+      startVoiceCapture: () => { voice.started++; },
       startTextSettingsEdit: (settingsEdited, _title, done, _toggle, cancel) => { typing.push({ setting: settingsEdited[0], done, cancel }); } },
     submitFrame: async (planes) => { env.frames.set('spotify', planes); }, setSurfaceVisible() {}, removeSurface() {}, onClosed() {},
   }, service);
