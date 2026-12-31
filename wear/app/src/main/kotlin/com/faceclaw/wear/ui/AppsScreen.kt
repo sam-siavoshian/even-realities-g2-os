@@ -79,7 +79,7 @@ fun AppsScreen(link: PhoneLink, haptics: Haptics, onDone: () -> Unit) {
             if (apps.isEmpty()) {
                 item {
                     Text(
-                        "Open Faceclaw on the phone and connect the glasses.",
+                        "Open SamOS on the phone and connect the glasses.",
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         style = androidx.wear.compose.material.MaterialTheme.typography.caption2,
                     )

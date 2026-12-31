@@ -352,7 +352,7 @@ class FaceclawWearBridge private constructor(context: Context) {
                 pending.addLast(PendingMessage(path, json, nodeId, now))
             }
         }
-        sendAck(nodeId, readSeq(json), false, false, "Faceclaw is not running on the phone. Open it to connect the glasses.")
+        sendAck(nodeId, readSeq(json), false, false, "$APP_NAME is not running on the phone. Open it to connect the glasses.")
     }
 
     /** Entry point for FaceclawWearListenerService's capability callback. */

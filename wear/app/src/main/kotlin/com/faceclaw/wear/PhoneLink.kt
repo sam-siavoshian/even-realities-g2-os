@@ -234,7 +234,7 @@ class PhoneLink(context: Context) :
                 return@launch
             }
             if (!_link.value.phoneAppInstalled) {
-                if (!quiet) showNotice("Faceclaw isn't installed on the phone.", isError = true)
+                if (!quiet) showNotice("SamOS isn't installed on the phone.", isError = true)
                 return@launch
             }
             try {

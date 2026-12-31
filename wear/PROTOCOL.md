@@ -23,7 +23,7 @@ carries `seq` (monotonic per watch process) and is answered on `/faceclaw/ack`.
 
 | Path | Payload | Effect |
 | --- | --- | --- |
-| `/faceclaw/input` | `{gesture, steps?}` | A ring gesture through the same path as the phone UI's test buttons. `gesture` ∈ `click`, `double-click`, `scroll-up`, `scroll-down`, `long-press` (complete short hold), `long-press-start`, `long-press-release`, `short-then-long-press` (tap then hold: the app's context menu; a plain `long-press` is the glasses' system menu), `wakeword` ("Hey Even"), `swipe-up`, `swipe-down`, `swipe-left`, `swipe-right` (spatial input only a watch can produce: delivered to the glasses UI as `swipe-*` events for components that navigate spatially — launcher grid, settings columns, sidebar, Music — with a scroll / click / double-click fallback elsewhere). `steps` (1–12) repeats a scroll. Refused while the glasses are disconnected. The lock screen is honoured exactly as for the ring. While the display is off, a double-click wakes the display, a `click` shows the phone's Glanceboard for a few seconds, and `long-press-start`/`long-press-release` hold it up; everything else is ignored. |
+| `/faceclaw/input` | `{gesture, steps?, by?}` | A ring gesture through the same path as the phone UI's test buttons. `gesture` ∈ `click`, `double-click`, `scroll-up`, `scroll-down`, `long-press` (complete short hold), `long-press-start`, `long-press-release`, `short-then-long-press` (tap then hold: the app's context menu; a plain `long-press` is the glasses' system menu), `wakeword` ("Hey Even"), `swipe-up`, `swipe-down`, `swipe-left`, `swipe-right` (spatial input only a watch can produce: delivered to the glasses UI as `swipe-*` events for components that navigate spatially — launcher grid, settings columns, sidebar, Music — with a scroll / click / double-click fallback elsewhere), `tilt-up`, `tilt-down`, `tilt-left`, `tilt-right` (Apple Watch only: the hand tilted in the air: like the swipes, except that up and down always go through the app switcher, and right does nothing where it would be a click with an effect, since tilts happen by accident), `click-began` (Apple Watch only: a click or the first of a double one, sent before it's known which; the phone clicks at once where that only opens something, and then ignores the `click` that follows, or goes back from there on a `double-click`). `steps` (1–12) repeats a scroll. `by: "hand"` marks a gesture made in the air (also on `/faceclaw/command`): for a few seconds after the glasses, the ring, the phone or the watch's own screen or crown was used, the phone ignores those, except for a `long-press-release`. Refused while the glasses are disconnected. The lock screen is honoured exactly as for the ring. While the display is off, a double-click wakes the display, a `click` shows the phone's Glanceboard for a few seconds, and `long-press-start`/`long-press-release` hold it up; everything else is ignored. |
 | `/faceclaw/press` | none | A finger landed on the pad (each first-finger touch-down, the second tap of a double-tap included) or the stem button went down: delivered on the glasses as a `ring-press` from source `watch`, exactly like the R1 ring's touch-down, ahead of whatever gesture the touch becomes (which is still sent on `/faceclaw/input`). Components that act on touch-down (Flappy, Pinball) then ignore the gesture that follows. Sent only while the mirrored state says the glasses are connected with the display on. Carries no `seq` and is never acked; the phone drops it silently wherever the following gesture would be refused. |
 | `/faceclaw/command` | `{command, …}` | `launch-app {appId}`, `focus-window {windowId}`, `close-window {windowId}`, `sidebar`, `wake`, `sleep`, `lock`, `unlock`, `connect`, `disconnect`, `close-assistant`. Everything but connect/disconnect needs a connection; everything but lock/unlock is refused while locked; `unlock` also needs the phone's "Watch can unlock glasses" setting. |
 | `/faceclaw/assistant` | `{text}` | Send a query to the assistant (`shell.sendToAssistant`) — the reply shows on the glasses and streams back to the watch as events. |
@@ -127,9 +127,30 @@ drops.** The watch can wake the phone app, and does so with any message.
 | --- | --- |
 | `/faceclaw/state` is a Data Layer item | The application context, `{json, updatedAt}`, for the app's next wake. While the app is in front it's also sent live as `{path: "/faceclaw/state", json, updatedAt}`, since context delivery can lag. Whichever `updatedAt` is newer wins. |
 | `/faceclaw/event` is lost if the app is closed | Also sent live, with `at`. All but `streaming` snapshots also stay in the context as `{event, eventAt}`, so a reply that finished with the wrist down is there on the next raise. The watch drops anything not newer than the last `at`, and ignores a stale context event (assistant after 10 minutes, alert after 1). |
-| `/faceclaw/battery/request` wakes a listener service | Only reaches an app in front. The app reports on open, every minute while open, and when the system grants it background time (asked for every 30 minutes), leaving `{battery: <json>}` in its own context for the phone to find. The payload adds `at` (ms), and the phone treats a level over 4 hours old as unknown. |
+| `/faceclaw/battery/request` wakes a listener service | Only reaches an app in front. The app reports on open, every minute while open, and when the system grants it background time (asked for every 30 minutes), leaving `{battery: <json>}` in its own context for the phone to find. The payload adds `at` (ms), and the phone treats a level over 4 hours old as unknown. It also adds `handControl` (bool): unless false, the phone has watchOS run the watch app when the glasses are put on. |
 | "Reachable" is a capability query | `isPaired && isWatchAppInstalled`, whether or not the app is running. Live reachability changes also fire the connection callback, which is what pushes fresh state to an app coming to the front. |
 | `nodeId` routes acks | Unused: a session has one counterpart. |
+
+### Direct link for input
+
+WatchConnectivity takes 100 ms or more each way, so `/faceclaw/input`, `/faceclaw/press` and
+`/faceclaw/command` are also sent over a Bluetooth link of their own while the glasses are in
+use: `apple-watch/Faceclaw/PhoneRadio.swift` is the central,
+`App_Resources/iOS/src/FaceclawWatchRadio.m` the peripheral. Both copies carry the same `id` in
+their payload, and the phone acts on the first. Acks and everything else stay on
+WatchConnectivity, and without the direct link input is only slower.
+
+A frame is written without response to the one characteristic:
+
+| Bytes | Content |
+| --- | --- |
+| 1 | 0 hello (says the link works), 1 input, 2 press, 3 command |
+| 8 | counter, big-endian: the payload's `id`, from the watch's clock in ms. The phone drops a frame that isn't higher than every input before it, by either way, or is over 5 s old |
+| 16 | the first half of HMAC-SHA256 over the other parts |
+| rest | the JSON payload |
+
+The key is random, new with each launch of the phone app, and reaches the watch as `radioKey`
+(base64) beside `json` in live states and in the application context.
 
 `isReachable` lags a moment behind a wrist raise, so the watch holds gestures for up
 to 1.5 s rather than failing them. Touch-downs (`/faceclaw/press`) are never held.

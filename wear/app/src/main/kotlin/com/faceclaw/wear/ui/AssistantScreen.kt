@@ -93,7 +93,7 @@ fun AssistantScreen(link: PhoneLink, haptics: Haptics) {
                     "streaming" -> "Replying…"
                     "error" -> "Error"
                     "done" -> "Reply"
-                    else -> if (available) "Ask something" else "Set up the assistant in Faceclaw's Settings"
+                    else -> if (available) "Ask something" else "Set up the assistant in SamOS's Settings"
                 }
                 Text(
                     label,

@@ -61,6 +61,14 @@ final class PadUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Apps"].waitForExistence(timeout: 3))
     }
 
+    /** The first turn used to get the app killed for its memory use. */
+    func testCrownTurnsLeaveTheAppRunning() {
+        XCUIDevice.shared.rotateDigitalCrown(delta: 0.5, velocity: 1)
+        XCUIDevice.shared.rotateDigitalCrown(delta: -0.5, velocity: 1)
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertTrue(pad.exists)
+    }
+
     func testStatusScreenReachesSettings() {
         revealTray()
         let more = app.buttons["Status and settings"]
@@ -69,7 +77,17 @@ final class PadUITests: XCTestCase {
         let settings = app.buttons["Watch settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 3))
         settings.tap()
-        XCTAssertTrue(app.switches["Vibrate on input"].waitForExistence(timeout: 3))
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Crown sensitivity")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+    }
+
+    func testHandControlIsOnFromTheStart() {
+        revealTray()
+        app.buttons["Status and settings"].tap()
+        app.buttons["Watch settings"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Hand control")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        XCTAssertTrue(row.label.contains("On"), row.label)
     }
 
     /** The whole path: pad gesture -> phone -> shell -> mirrored state -> pad status line. */

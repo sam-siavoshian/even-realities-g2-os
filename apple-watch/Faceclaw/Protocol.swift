@@ -34,11 +34,15 @@ enum WireKey {
     static let eventAt = "eventAt"
     /** Application context, watch -> phone: the battery report, as JSON. */
     static let battery = "battery"
+    /** Phone -> watch, with every state: the key that signs input sent over PhoneRadio, in base64. */
+    static let radioKey = "radioKey"
 }
 
 /** Ring-style gestures, as the phone's synthetic ring input understands them. */
 enum RingGesture: String {
     case click
+    /** Sent at once when a click or a double one follows: the phone may act on it where a click only opens something. */
+    case clickBegan = "click-began"
     case doubleClick = "double-click"
     case scrollUp = "scroll-up"
     case scrollDown = "scroll-down"
@@ -58,6 +62,11 @@ enum RingGesture: String {
     case swipeDown = "swipe-down"
     case swipeLeft = "swipe-left"
     case swipeRight = "swipe-right"
+    /** The hand tilted in the air: up and down move, left goes back, right goes in where that is harmless. */
+    case tiltLeft = "tilt-left"
+    case tiltRight = "tilt-right"
+    case tiltUp = "tilt-up"
+    case tiltDown = "tilt-down"
 }
 
 /** Shell commands; things the ring cannot express. */

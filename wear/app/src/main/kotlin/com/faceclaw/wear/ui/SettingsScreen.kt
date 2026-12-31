@@ -45,7 +45,7 @@ fun SettingsScreen(prefs: Prefs, store: WatchPrefs) {
                     checked = prefs.keepScreenOn,
                     onCheckedChange = { on -> store.update { it.copy(keepScreenOn = on) } },
                     label = { Text("Keep screen on") },
-                    secondaryLabel = { Text("while Faceclaw is in front") },
+                    secondaryLabel = { Text("while SamOS is in front") },
                     toggleControl = { Switch(checked = prefs.keepScreenOn) },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -100,7 +100,7 @@ fun SettingsScreen(prefs: Prefs, store: WatchPrefs) {
             }
             item {
                 Text(
-                    "Faceclaw watch v${BuildConfig.VERSION_NAME}",
+                    "SamOS watch v${BuildConfig.VERSION_NAME}",
                     style = MaterialTheme.typography.caption3,
                     color = MaterialTheme.colors.onSurfaceVariant,
                     textAlign = TextAlign.Center,

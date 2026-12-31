@@ -35,9 +35,9 @@ struct StatusLine: Equatable {
  */
 func padLine(state: PhoneState?, link: LinkStatus) -> StatusLine {
     guard link.activated else { return StatusLine(text: "Waiting for phone", tone: .busy) }
-    guard link.phoneAppInstalled else { return StatusLine(text: "Install Faceclaw on phone", tone: .problem) }
+    guard link.phoneAppInstalled else { return StatusLine(text: "Install SamOS on phone", tone: .problem) }
     guard link.phoneReachable else { return StatusLine(text: "No phone", tone: .problem) }
-    if link.appRunning == false { return StatusLine(text: "Open Faceclaw on phone", tone: .problem) }
+    if link.appRunning == false { return StatusLine(text: "Open SamOS on phone", tone: .problem) }
     guard let state else { return StatusLine(text: "Waiting for phone", tone: .busy) }
     if !state.remoteEnabled { return StatusLine(text: "Watch control off", tone: .problem) }
     if state.connected {
@@ -45,7 +45,7 @@ func padLine(state: PhoneState?, link: LinkStatus) -> StatusLine {
             return StatusLine(text: chargingLine(state), tone: .busy, detail: caseLine(state))
         }
         if state.silentMode { return StatusLine(text: "Silent mode", tone: .off) }
-        if state.locked { return StatusLine(text: "Locked", tone: .off) }
+        if state.locked { return StatusLine(text: "Locked", tone: .off, detail: "Unlock your phone") }
         if !state.screenOn { return StatusLine(text: "●● Wake", tone: .off) }
         if state.listening { return StatusLine(text: "Listening…", tone: .busy) }
         return StatusLine(text: state.foreground?.title ?? "Launcher", tone: .good)
@@ -57,7 +57,7 @@ func padLine(state: PhoneState?, link: LinkStatus) -> StatusLine {
     default: break
     }
     if state.preview {
-        if state.locked { return StatusLine(text: "Locked", tone: .off) }
+        if state.locked { return StatusLine(text: "Locked", tone: .off, detail: "Unlock your phone") }
         if !state.screenOn { return StatusLine(text: "●● Wake", tone: .off) }
         return StatusLine(text: state.foreground?.title ?? "Launcher", tone: .good, detail: "Phone preview")
     }

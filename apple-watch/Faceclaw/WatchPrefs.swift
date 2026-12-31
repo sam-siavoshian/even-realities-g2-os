@@ -13,17 +13,21 @@ enum CrownSensitivity: String, CaseIterable {
         return all[(all.firstIndex(of: self)! + 1) % all.count]
     }
 
-    var digitalCrown: DigitalCrownRotationalSensitivity {
+    /**
+     How far the crown turns for one step, in the dial's own units: a full turn is 13 of
+     them at medium sensitivity (measured on a Series 8 with rotateDigitalCrown).
+     */
+    var detent: Double {
         switch self {
-        case .low: return .low
-        case .normal: return .medium
-        case .high: return .high
+        case .low: return 3
+        case .normal: return 2
+        case .high: return 1.25
         }
     }
 }
 
 /**
- Crown sensitivity is the watch's own. Vibration and sound follow Settings > Watch on
+ Crown sensitivity, double-tap and staying open are the watch's own. Vibration and sound follow Settings > Watch on
  the glasses, through the mirrored state, which the application context keeps for
  when the phone is out of reach.
  */
@@ -40,16 +44,40 @@ final class WatchPrefs {
         didSet { store.set(crownSensitivity.rawValue, forKey: Keys.crown) }
     }
 
+    /** Double-tap is back. Off: each tap acts as the finger lifts, with no wait for a second. */
+    var doubleTapBack: Bool {
+        didSet { store.set(doubleTapBack, forKey: Keys.doubleTapBack) }
+    }
+
+    /** A crown press selects and the remote comes back, instead of leaving it; see CrownPress. */
+    var crownPressSelects: Bool {
+        didSet { store.set(crownPressSelects, forKey: Keys.crownPressSelects) }
+    }
+
+    /** Move and select with the hand wearing the watch; see HandControl. Not kept: off until asked for. */
+    var handControl = false
+
+    /** Stay in front between glances instead of returning to the clock; see StayOpen. */
+    var stayOpen: Bool {
+        didSet { store.set(stayOpen, forKey: Keys.stayOpen) }
+    }
+
     @ObservationIgnored private let link: PhoneLink
     @ObservationIgnored private let store = UserDefaults.standard
 
     private enum Keys {
         static let crown = "crownSensitivity"
+        static let doubleTapBack = "doubleTapBack"
+        static let crownPressSelects = "crownPressSelects"
+        static let stayOpen = "stayOpen"
     }
 
     init(link: PhoneLink) {
         self.link = link
         crownSensitivity = store.string(forKey: Keys.crown).flatMap(CrownSensitivity.init(rawValue:)) ?? .normal
+        doubleTapBack = store.object(forKey: Keys.doubleTapBack) as? Bool ?? true
+        crownPressSelects = store.object(forKey: Keys.crownPressSelects) as? Bool ?? true
+        stayOpen = store.object(forKey: Keys.stayOpen) as? Bool ?? false
     }
 }
 
@@ -73,8 +101,9 @@ struct Haptics {
     /** A reply finished arriving. */
     func done() { play(.success) }
 
-    /** The phone refused or did not answer; always plays, and never feels like a sent gesture. */
+    /** The phone refused or did not answer; never feels like a sent gesture. */
     func error() {
+        guard prefs.soundEffects || prefs.haptics else { return }
         let device = WKInterfaceDevice.current()
         if prefs.soundEffects {
             device.play(.failure)

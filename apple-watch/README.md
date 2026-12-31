@@ -14,11 +14,16 @@ standalone app: without Faceclaw on the iPhone it only tells you to install it.
 | --- | --- |
 | tap | select |
 | double-tap | **back**, everywhere: closes menus, leaves a settings column, leaves a folder or the launcher grid, returns to the sidebar (and from the sidebar turns the display off, as the ring does) |
-| press and hold | the system menu: Focus app switcher, Voice input, Close window (held until you lift your finger; games that use a long press as a move get it instead) |
+| press and hold | the system menu: Switch app, Voice input, Close window, and the app's own menu (held until you lift your finger; games that use a long press as a move get it instead) |
 | tap, then press and hold | the app's context menu |
-| swipe ↑ ↓ ← → | **spatial navigation**: the launcher moves one app by a row or a column, the settings panel moves between its columns and down its lists, the sidebar moves up and down, Music skips tracks. Right goes *into* things and left comes back *out*. Anywhere without a spatial meaning, up/down scroll, right selects and left goes back. One step per swipe. |
-| turn the crown | previous / next; clockwise is previous. Don't count on it: on a real watch the crown has triggered watchOS's own actions instead of reaching the app. Sensitivity is in the watch's own settings. |
+| swipe ↑ ↓ ← → | **spatial navigation**: the launcher moves one app by a row or a column, the settings panel moves between its columns and down its lists, the sidebar moves up and down, Music skips tracks. Right goes *into* things and left comes back *out*. Anywhere without a spatial meaning, up/down scroll, right selects and left goes back. One step per swipe, sent once the finger has moved far enough to tell the direction, not when it lifts. |
+| turn the crown | previous / next; clockwise is previous. Sensitivity is in the watch's own settings. |
 | the Double Tap hand gesture (Series 9, Ultra 2, SE 3 and later, watchOS 11) | select |
+
+The watch buzzes as soon as a tap lifts, but the glasses hear of it 0.3 seconds later,
+once no second tap has followed. **Double tap for back**, in the watch's own settings
+(Status > Watch settings), takes that wait away when switched off: every tap acts at once,
+and swiping left or the menu is the way back. A double-tap still wakes a dark display.
 
 Swipe up from the bottom edge to reveal the buttons, and down from them to hide them:
 
@@ -41,18 +46,50 @@ gesture, and the pill at the bottom says why.
 With no glasses connected, the pad drives the iPhone's on-screen preview instead, so
 all of this can be tried without them.
 
+**Hand control** moves the glasses with the hand wearing the watch, wrist down included. It
+is experimental, and off until you press the hand button at the top left of the pad:
+
+| The hand | On the glasses |
+| --- | --- |
+| tip the forearm up or down | move up or down |
+| roll the forearm, or sweep the hand, to the left | back out, as a swipe to the left |
+| roll or sweep to the right | go in, as a swipe to the right; nothing where that would be a click |
+| pinch, firmly | select |
+| pinch twice | back, or wake a dark display |
+| pinch, then lift the hand | a long press, until the hand comes down |
+
+A quick flick and a slow small tilt both count, once each, and coming back doesn't. The arm
+can rest anywhere. The pad names what it read; the watch doesn't buzz. Touching the glasses,
+the ring, the phone or the pad pauses it for 1.5 seconds. It switches itself off after ten
+minutes in front of a dark display or away from the pad. While it is on, the Double Tap
+gesture does nothing on the pad, since both read the same pinches.
+
 ### What's different from Wear OS
 
 These come from what watchOS allows apps to do:
 
 - **No two-finger gestures.** SwiftUI on watchOS only reports one finger.
-- **No side buttons.** The crown press and side button belong to the system.
+- **Hand control has limits.** The watch sits on the forearm, so bending only the hand or the
+  fingers can't give a direction. Up is the hardest to read, an arm that walks makes a few
+  stray moves a minute, and light pinches are missed. The tuning comes from one person's wrist
+  (`Tuning` in AirGestureRecognizer.swift and FlickRecognizer.swift). Apple's own flick and
+  pinch detectors report themselves unavailable on a Series 8.
+- **Hand control needs the remote in front** (HandControl.swift). Only a workout session could
+  keep the sensors on behind another app, and that turns on the Fitness Focus and measures the
+  pulse.
+- **No side button**, and the crown press is a workaround. watchOS closes the app on a
+  press, so the remote sends a select and reopens itself, about a second in all. To leave,
+  swipe up for the buttons first, then press. It uses a private call, so an App Store
+  build must leave out CrownPress.swift. Turn it off with Crown press selects.
 - **Vibration and sound come as a pair.** watchOS has no call that plays only one, and
   only the watch's own Silent Mode mutes the sound. With sound effects off, every input
   gets a light tap rather than its own cue; with them on, inputs vibrate even if
   Vibrate on input is off.
-- **The display can't be kept on.** To keep the remote open between glances, set
-  Settings > General > Return to Clock > Faceclaw on the watch to a longer time.
+- **The display can't be kept on**, but the remote stays in front between glances. It
+  holds an extended runtime session, an hour at a time, until you press the crown. Turn
+  it off with Stay open in the watch settings. To cover a session that runs out with the
+  wrist down, also set Settings > General > Return to Clock > Faceclaw on the watch to
+  its longest time.
 - **The tap that wakes the display does nothing.** The system consumes it, and an
   app can't tell it from a wrist raise, so it can't stand in for a first tap.
 - **Holding near the top edge opens Notification Center.** The system takes that
@@ -177,6 +214,7 @@ to Public Beta.
 ## Testing
 
 ```bash
+node tests/apple-watch-hands-native.cjs       # hand gestures, with made-up motion
 node tests/apple-watch-native.cjs             # gestures, wire format, status line, on the Mac
 node --test tests/ios-watch-remote.test.cjs   # the phone side
 ```

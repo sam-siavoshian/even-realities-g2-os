@@ -2,6 +2,7 @@ import { Dialogs } from "@nativescript/core";
 
 import { WATCH_APP_INSTALLERS } from "../g2/watch-app-install-guide";
 import { watchAppInstall } from "../native/watch-app-install";
+import { APP_NAME } from "../version";
 
 /**
  * What a phone page shows about the Apple Watch app: nothing, that the watch
@@ -19,7 +20,7 @@ export type WatchAppPrompt = {
 };
 
 /** Only a build from source can lack the watch app, so this is for whoever built it. */
-const NOT_BUNDLED_HINT = "This build of Faceclaw was made without its watch app. See apple-watch/README.md.";
+const NOT_BUNDLED_HINT = `This build of ${APP_NAME} was made without its watch app. See apple-watch/README.md.`;
 
 export function watchAppPrompt(): WatchAppPrompt {
   const state = watchAppInstall.getState();

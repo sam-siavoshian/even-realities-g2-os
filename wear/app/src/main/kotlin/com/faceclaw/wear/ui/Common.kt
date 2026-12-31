@@ -75,8 +75,8 @@ enum class StatusTone { GOOD, BUSY, OFF, PROBLEM }
  */
 fun padLine(state: PhoneState?, link: LinkStatus): StatusLine = when {
     !link.phoneReachable -> StatusLine("No phone", StatusTone.PROBLEM)
-    !link.phoneAppInstalled -> StatusLine("Install Faceclaw on phone", StatusTone.PROBLEM)
-    link.appRunning == false -> StatusLine("Open Faceclaw on phone", StatusTone.PROBLEM)
+    !link.phoneAppInstalled -> StatusLine("Install SamOS on phone", StatusTone.PROBLEM)
+    link.appRunning == false -> StatusLine("Open SamOS on phone", StatusTone.PROBLEM)
     state == null -> StatusLine("Waiting for phone", StatusTone.BUSY)
     state.remoteEnabled == false -> StatusLine("Watch control off", StatusTone.PROBLEM)
     state.connected -> when {

@@ -41,9 +41,10 @@ import {
   watchSoundEffectsSetting,
   watchVibrateOnInputSetting,
 } from "../ui/dashboard-settings";
+import { isWatchInput, type InputEvent } from "../ui/gestures";
 import { shell, type AssistantActivityEvent } from "../ui/shell/shell";
 import { voiceActivity } from "../ui/shell/voice-activity";
-import { FACECLAW_VERSION } from "../version";
+import { APP_NAME, FACECLAW_VERSION } from "../version";
 
 /** Protocol revision carried in the state item; bump on incompatible changes. */
 export const WEAR_PROTOCOL_VERSION = 1;
@@ -80,6 +81,35 @@ const INPUT_KINDS: readonly WearRemoteInputKind[] = [
   "swipe-up",
   "swipe-down",
 ];
+
+/** A hand tilted sideways: out of or into things, or across what lies side by side (see Shell.tiltInput). */
+const TILTS: Record<string, "left" | "right" | "up" | "down"> = {
+  "tilt-left": "left",
+  "tilt-right": "right",
+  "tilt-up": "up",
+  "tilt-down": "down",
+};
+
+/** Sent as soon as a click or a double one has begun; the click or double-click itself follows. Keep in sync with Gesture in apple-watch/Faceclaw/Protocol.swift. */
+const CLICK_BEGAN = "click-began";
+/** The gesture that says what it was comes well within this, or was lost. */
+const EARLY_CLICK_MAX_AGE_MS = 2000;
+
+/** Marks a message from a movement in the air. Keep in sync with byHand in apple-watch/Faceclaw/PhoneLink.swift. */
+const BY_HAND = "hand";
+/**
+ * How long after a touch of the glasses, the ring, a watch's screen or the
+ * phone the hand is taken to be busy there: whatever it does in the air
+ * meanwhile isn't meant. Keep in sync with touchTime in
+ * apple-watch/Faceclaw/AirGestures.swift.
+ */
+const HAND_YIELDS_MS = 1500;
+/** A message's id is about when the watch made it (InputCounter in PhoneRadio.swift), in epoch ms. */
+const HAND_STALE_MS = 1500;
+/** The same for waking dark glasses, which is still welcome a little late. */
+const HAND_WAKE_STALE_MS = 5000;
+/** Where input went at some moment. */
+type InputPlace = { inSwitcher: boolean; windowId: string | null; atMs: number };
 
 const COMMANDS = [
   "launch-app",
@@ -150,12 +180,16 @@ export class WearRemote {
   private assistantStreamTimer: ReturnType<typeof setTimeout> | null = null;
   private assistantPendingText: string | null = null;
   private lastAssistantSentAtMs = 0;
+  private touchedAtMs = Number.NEGATIVE_INFINITY;
   private lastWatchBatteryPollAtMs = 0;
   private watchBatteryKnown = false;
   private watchBatteryReportedAtMs = 0;
   // Urgent polls that got no answer; a watch app too old to answer them
   // must not be poked every publish, so after a few the cadence drops back.
   private watchBatteryPollsUnanswered = 0;
+  private glassesInUse = false;
+  /** Where a click was made ahead of the gesture that will say whether it was one. */
+  private earlyClick: InputPlace | null = null;
 
   constructor(private readonly host: WearRemoteHost) {
     this.active = wearBridge.isAvailable();
@@ -272,9 +306,14 @@ export class WearRemote {
     } catch (error) {
       this.host.appendLog(`watch: state publish failed: ${formatError(error)}`);
     }
+    const { phase, glassesWorn } = this.host.getState();
+    const inUse = phase === "connected" && glassesWorn !== false;
+    if (inUse !== this.glassesInUse) {
+      this.glassesInUse = inUse;
+      wearBridge.setDirectLink(inUse && watchRemoteEnabledSetting.get());
+    }
     // The indicator is only ever drawn while the glasses are connected, so
     // a still-unknown level is worth asking for as soon as they are.
-    const phase = this.host.getState().phase;
     if (phase === "connected" || phase === "charging") this.pollWatchBattery(true);
   }
 
@@ -361,7 +400,7 @@ export class WearRemote {
       return;
     }
     if (!watchRemoteEnabledSetting.get()) {
-      ack(false, "Watch control is turned off in Faceclaw's Settings > Watch.");
+      ack(false, `Watch control is turned off in ${APP_NAME}'s Settings > Watch.`);
       return;
     }
 
@@ -380,7 +419,7 @@ export class WearRemote {
           return;
         }
         if (!shell.isAssistantAvailable()) {
-          ack(false, "Set up the assistant in Faceclaw's Settings first.");
+          ack(false, `Set up the assistant in ${APP_NAME}'s Settings first.`);
           return;
         }
         this.host.appendLog(`watch: assistant query (${text.length} chars)`);
@@ -410,8 +449,50 @@ export class WearRemote {
     }
   }
 
+  /** Something was touched: movements in the air don't count for a while. */
+  noteTouch(): void {
+    this.touchedAtMs = Date.now();
+  }
+
+  /** Every input the glasses or ring make, for noteTouch; the watch's own are told apart in handleInput. */
+  noteInput(event: InputEvent): void {
+    const isTouch = event.type !== "display-wake" && event.type !== "wakeword" && event.type !== "system-menu-opened";
+    if (isTouch && !isWatchInput(event)) this.noteTouch();
+  }
+
+  private handYields(payload: Record<string, unknown>, named: string): boolean {
+    if (payload.by !== BY_HAND) {
+      this.noteTouch();
+      return false;
+    }
+    if (shell.isSilentMode()) return true;
+    // Held up on the way, as while this app was starting: by now the hand means something else.
+    const age = Date.now() - readNumber(payload.id, Date.now());
+    // Dark glasses aren't in use, whatever was touched before.
+    if (!shell.isScreenOn() && (named === "wake" || named === "double-click")) return age > HAND_WAKE_STALE_MS;
+    if (age > HAND_STALE_MS) return true;
+    return Date.now() - this.touchedAtMs < HAND_YIELDS_MS;
+  }
+
   private async handleInput(payload: Record<string, unknown>, ack: (ok: boolean, text?: string) => void): Promise<void> {
-    const gesture = String(payload.gesture ?? "");
+    const named = String(payload.gesture ?? "");
+    const tilt = Object.hasOwn(TILTS, named) ? TILTS[named] : undefined;
+    // The end of a hold always counts, or the microphone would stay on.
+    if (this.handYields(payload, named) && named !== "long-press-release") {
+      this.earlyClick = null;
+      ack(true);
+      return;
+    }
+    if (named === CLICK_BEGAN) {
+      await this.clickEarly();
+      ack(true);
+      return;
+    }
+    const gesture = tilt ? shell.tiltInput(tilt) : named;
+    if (gesture === null) {
+      ack(true);
+      return;
+    }
     if (!(INPUT_KINDS as readonly string[]).includes(gesture)) {
       ack(false, `Unknown gesture: ${gesture}`);
       return;
@@ -425,10 +506,41 @@ export class WearRemote {
     // the ring does (handled inside the controller).
     const repeatable = kind === "scroll-up" || kind === "scroll-down" || kind === "swipe-up" || kind === "swipe-down";
     const steps = repeatable ? Math.min(MAX_SCROLL_STEPS, Math.max(1, Math.round(readNumber(payload.steps, 1)))) : 1;
-    for (let i = 0; i < steps; i++) {
-      await this.host.injectInput(kind);
+    const early = this.earlyClick && Date.now() - this.earlyClick.atMs < EARLY_CLICK_MAX_AGE_MS ? this.earlyClick : null;
+    this.earlyClick = null;
+    if (early && kind === "double-click") {
+      await this.goBackFrom(early);
+    } else if (!early || kind !== "click") {
+      for (let i = 0; i < steps; i++) {
+        await this.host.injectInput(kind);
+      }
     }
     ack(true);
+  }
+
+  /** A click or a double one is coming: act now if that click only opens something. */
+  private async clickEarly(): Promise<void> {
+    this.earlyClick = null;
+    if (!this.takesInput() || this.host.getState().glassesLocked || !shell.clickOnlyOpens()) return;
+    this.earlyClick = this.inputPlace();
+    await this.host.injectInput("click");
+  }
+
+  /** It was a double click after all: undo what the early one opened, then go back from where it was made. */
+  private async goBackFrom(place: InputPlace): Promise<void> {
+    if (place.inSwitcher) {
+      shell.yieldFocusToSidebar();
+    } else if (place.windowId !== null && place.windowId !== this.inputPlace().windowId) {
+      shell.focusWindow(place.windowId);
+    } else {
+      await this.host.injectInput("double-click");
+      if (this.inputPlace().inSwitcher) return;
+    }
+    await this.host.injectInput("double-click");
+  }
+
+  private inputPlace(): InputPlace {
+    return { inSwitcher: shell.getFocus() === "sidebar", windowId: shell.foregroundWindow()?.windowId ?? null, atMs: Date.now() };
   }
 
   private async handleCommand(payload: Record<string, unknown>, ack: (ok: boolean, text?: string) => void): Promise<void> {
@@ -440,6 +552,10 @@ export class WearRemote {
     const state = this.host.getState();
     const connected = state.phase === "connected" || state.phase === "charging";
     this.host.appendLog(`watch: ${command}`);
+    if (this.handYields(payload, command)) {
+      ack(true);
+      return;
+    }
     switch (command as WearCommand) {
       case "connect":
         if (connected) {
@@ -495,6 +611,7 @@ export class WearRemote {
         }
         shell.wake("window");
         shell.focusWindow(windowId);
+        window.requestRender();
         this.host.requestShellRender();
         this.schedulePublish();
         ack(true);
@@ -524,6 +641,11 @@ export class WearRemote {
         ack(true);
         return;
       case "wake":
+        if (shell.isSilentMode()) {
+          shell.showSilentNotice(true);
+          ack(true);
+          return;
+        }
         if (!shell.wake("sidebar")) {
           ack(true, "The display is already on.");
           return;

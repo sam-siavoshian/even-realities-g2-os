@@ -117,15 +117,15 @@ fun StatusScreen(link: PhoneLink, haptics: Haptics, onOpenSettings: () -> Unit) 
             item {
                 val phoneLabel = when {
                     !linkStatus.phoneReachable -> "No phone connected"
-                    !linkStatus.phoneAppInstalled -> "Faceclaw not installed"
-                    linkStatus.appRunning == false -> "Faceclaw not running"
+                    !linkStatus.phoneAppInstalled -> "SamOS not installed"
+                    linkStatus.appRunning == false -> "SamOS not running"
                     else -> linkStatus.phoneName.ifBlank { "Phone" }
                 }
                 val detail = when {
                     !linkStatus.phoneReachable -> "check Bluetooth"
                     !linkStatus.phoneAppInstalled -> "install it on the phone"
                     linkStatus.appRunning == false -> "open it on the phone"
-                    state?.version?.isNotBlank() == true -> "Faceclaw v${state?.version}"
+                    state?.version?.isNotBlank() == true -> "SamOS v${state?.version}"
                     else -> "tap to refresh"
                 }
                 Chip(
@@ -140,7 +140,7 @@ fun StatusScreen(link: PhoneLink, haptics: Haptics, onOpenSettings: () -> Unit) 
             if (state?.remoteEnabled == false) {
                 item {
                     Text(
-                        "Watch control is turned off in Faceclaw's Settings > Watch.",
+                        "Watch control is turned off in SamOS's Settings > Watch.",
                         style = androidx.wear.compose.material.MaterialTheme.typography.caption2,
                     )
                 }

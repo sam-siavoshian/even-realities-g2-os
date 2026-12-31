@@ -3,27 +3,35 @@ import SwiftUI
 /**
  The touchpad. The whole screen is the pad: tap = select, double-tap = back, hold
  = long press (released when the finger lifts), tap then hold = the app's menu,
- swipes in four directions = spatial navigation, crown = plain scrolling. An upward
+ swipes in four directions = spatial navigation, crown = one item at a
+ time, crown press = select. With hand control on, flicks and tilts of
+ the forearm move, a pinch selects and two go back. An upward
  swipe that begins at the bottom edge reveals the otherwise-hidden action buttons.
  */
 struct RemoteScreen: View {
     let link: PhoneLink
     let prefs: WatchPrefs
+    let hand: HandControl
+    /** No other screen is pushed over the pad. */
+    let isOnTop: Bool
     let open: (Destination) -> Void
 
     @Environment(\.isLuminanceReduced) private var isDimmed
     @Environment(\.scenePhase) private var scenePhase
     @State private var pad: PadController
     @State private var crownValue = 0.0
+    @State private var crownPress = CrownPress()
     /** When the touch in progress began; nil once it's over, however it ended. */
     @GestureState private var touchStart: Date?
     @FocusState private var crownFocused: Bool
 
-    init(link: PhoneLink, prefs: WatchPrefs, open: @escaping (Destination) -> Void) {
+    init(link: PhoneLink, prefs: WatchPrefs, hand: HandControl, isOnTop: Bool, open: @escaping (Destination) -> Void) {
         self.link = link
         self.prefs = prefs
+        self.hand = hand
+        self.isOnTop = isOnTop
         self.open = open
-        _pad = State(initialValue: PadController(link: link, prefs: prefs))
+        _pad = State(initialValue: PadController(link: link, prefs: prefs, hand: hand))
     }
 
     var body: some View {
@@ -31,8 +39,10 @@ struct RemoteScreen: View {
             ZStack {
                 padSurface
                 primaryActionShortcut
-                clockAndStatus.allowsHitTesting(false)
+                clockAndStatus
+                    .allowsHitTesting(false)
                 if pad.controlsVisible && !isDimmed { tray }
+                if AirGestures.isAvailable { handSwitch }
             }
             .onChange(of: geometry.size.height, initial: true) { _, height in pad.padHeight = height }
         }
@@ -45,28 +55,36 @@ struct RemoteScreen: View {
         .focusEffectDisabled()
         .digitalCrownRotation(
             $crownValue,
-            from: -Self.crownRange,
-            through: Self.crownRange,
-            by: 1,
-            sensitivity: prefs.crownSensitivity.digitalCrown,
+            from: -crownRange,
+            through: crownRange,
+            by: prefs.crownSensitivity.detent,
+            sensitivity: .medium,
             isContinuous: true,
             isHapticFeedbackEnabled: prefs.haptics
         )
         .digitalCrownAccessory(.hidden)
         .onChange(of: crownValue) { old, new in
-            // A jump across the whole range is the value wrapping, not a turn.
-            let delta = new - old
-            if abs(delta) < Self.crownRange { pad.crownTurned(by: delta) }
+            pad.crownTurned(by: crownDelta(from: old, to: new) / prefs.crownSensitivity.detent)
         }
         // A touch-up also clears this, which arrives late enough to fall inside the next
         // touch of a quick double-tap; the pad checks which touch it's being told about.
         .onChange(of: touchStart) { old, new in
             if new == nil, let old { pad.touchWentAway(startedAt: old) }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase) { old, phase in
             if phase == .active { crownFocused = true } else { pad.touchCancelled() }
+            trackCrownPress(from: old, to: phase)
         }
         .onAppear { crownFocused = true }
+    }
+
+    /** With the buttons showing or another screen open, a press leaves the app as it does everywhere else. */
+    private func trackCrownPress(from old: ScenePhase, to phase: ScenePhase) {
+        if phase == .active { crownPress.becameActive() }
+        if old == .active { crownPress.resigned(inUse: prefs.crownPressSelects && isOnTop && !pad.controlsVisible && !isDimmed) }
+        guard phase == .background, crownPress.wasPressed(), !isDimmed else { return }
+        pad.click()
+        crownPress.reopen()
     }
 
     private var padSurface: some View {
@@ -93,7 +111,7 @@ struct RemoteScreen: View {
         if #available(watchOS 11.0, *) {
             Button("Select") { pad.click() }
                 .buttonStyle(.plain)
-                .handGestureShortcut(.primaryAction)
+                .handGestureShortcut(.primaryAction, isEnabled: !prefs.handControl) // Hand control reads the same pinches, as back.
                 .frame(width: 1, height: 1)
                 .opacity(0.01)
                 .allowsHitTesting(false)
@@ -120,7 +138,12 @@ struct RemoteScreen: View {
                         .font(.headline)
                         .foregroundStyle(statusColor(status.tone))
                         .accessibilityIdentifier("padStatus")
-                    if let detail = status.detail {
+                    if status.detail == nil, let read = hand.justRead?.label {
+                        Label(read.text, systemImage: read.symbol)
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .accessibilityIdentifier("handRead")
+                    } else if let detail = status.detail ?? handHint {
                         Text(detail)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -133,6 +156,29 @@ struct RemoteScreen: View {
                 .transition(.opacity)
             }
         }
+    }
+
+    /** On the pad itself, so that whether the hand counts is never a question. */
+    private var handSwitch: some View {
+        Button { hand.toggle() } label: {
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(prefs.handControl ? .black : .gray)
+                .frame(width: 40, height: 40)
+                .background(Circle().fill(prefs.handControl ? Color.white : Color(white: 0.15)))
+        }
+        .buttonStyle(.plain)
+        .opacity(isDimmed && !prefs.handControl ? 0 : 1)
+        .accessibilityLabel("Hand control")
+        .accessibilityValue(prefs.handControl ? "On" : "Off")
+        .accessibilityIdentifier("handControl")
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var handHint: String? {
+        guard hand.isListening, let state = link.state else { return nil }
+        return state.screenOn ? "Flick or tilt, pinch to select" : "Pinch twice to wake"
     }
 
     private func statusColor(_ tone: StatusTone) -> Color {
@@ -180,8 +226,17 @@ struct RemoteScreen: View {
         link.sendText(trimmed)
     }
 
-    /** Far more detents than a session will ever turn; only the changes matter. */
-    private static let crownRange = 1_000_000.0
+    /**
+     The dial wraps, so it only has to be wider than any single turn. Keep it small: watchOS
+     uses memory for every detent in the range, and a range of a million got the app killed
+     at the first turn.
+     */
+    private var crownRange: Double { 50 * prefs.crownSensitivity.detent }
+
+    /** How far the crown turned, taking the short way round when the value wrapped. */
+    private func crownDelta(from old: Double, to new: Double) -> Double {
+        (new - old).remainder(dividingBy: 2 * crownRange)
+    }
 }
 
 private struct TrayButton: View {

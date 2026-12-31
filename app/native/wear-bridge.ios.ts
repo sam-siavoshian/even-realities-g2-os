@@ -114,6 +114,11 @@ class WearBridge {
     this.native()?.sendToWatchJson(path, JSON.stringify(payload))
   }
 
+  /** Offer the watch a direct, faster link for its input. */
+  setDirectLink(wanted: boolean): void {
+    this.native()?.setDirectLink(wanted)
+  }
+
   /** Acknowledge a watch message; `seq` echoes the watch's sequence number. */
   sendAck(_nodeId: string, seq: number, ok: boolean, message = ''): void {
     this.native()?.sendAckOkJsReadyMessage(seq, ok, true, message)

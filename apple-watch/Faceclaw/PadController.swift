@@ -20,14 +20,21 @@ final class PadController {
     @ObservationIgnored private var deadlineTask: Task<Void, Never>?
     @ObservationIgnored private var longPressSent = false
     @ObservationIgnored private var touchStartedAt: Date?
-    @ObservationIgnored private var crownRemainder = 0.0
+    @ObservationIgnored private var crown = CrownDial()
+    @ObservationIgnored private let hand: HandControl
     /** Pad height in points, for the edge-reveal zone. */
     @ObservationIgnored var padHeight: CGFloat = 200
 
-    init(link: PhoneLink, prefs: WatchPrefs) {
+    init(link: PhoneLink, prefs: WatchPrefs, hand: HandControl) {
         self.link = link
+        self.hand = hand
         self.haptics = Haptics(prefs: prefs)
         recognizer.onEvent = { [weak self] event in self?.handle(event) }
+        // A dark or locked display takes a double-tap whatever the preference.
+        recognizer.waitsForSecondTap = {
+            guard !prefs.doubleTapBack, let state = link.state else { return true }
+            return !state.screenOn || state.locked
+        }
     }
 
     // MARK: - Touch input
@@ -38,11 +45,13 @@ final class PadController {
             recognizer.touchDown(at: start, time: now())
         }
         recognizer.touchMoved(to: location)
+        hand.watchTouched()
         syncDeadline()
     }
 
     func touchEnded(location: CGPoint) {
         recognizer.touchUp(at: location, time: now())
+        hand.watchTouched()
         syncDeadline()
     }
 
@@ -100,8 +109,13 @@ final class PadController {
         switch event {
         case .press:
             link.sendPress()
+        case .tapLifted:
+            // Felt at once, though the phone hears of the tap only when no second one follows.
+            guard gestureAllowed(.click) else { return }
+            if recognizer.waitsForSecondTap(), !glassesScreenIsOff { link.sendGesture(.clickBegan) }
+            haptics.click()
         case .tap:
-            click()
+            if gestureAllowed(.click) { link.sendGesture(.click) }
         case .doubleTap:
             haptics.doubleClick()
             link.sendGesture(.doubleClick)
@@ -126,7 +140,7 @@ final class PadController {
         }
     }
 
-    /** The system's double-tap hand gesture lands here too. */
+    /** The system's double-tap hand gesture: a select with no touch behind it. */
     func click() {
         guard gestureAllowed(.click) else { return }
         haptics.click()
@@ -166,20 +180,17 @@ final class PadController {
     // MARK: - Crown
 
     /** A crown turn, in detents; positive is clockwise seen from the crown's end. */
-    func crownTurned(by delta: Double) {
-        crownRemainder += delta
-        let steps = Int(crownRemainder.rounded(.towardZero))
-        guard steps != 0 else { return }
-        crownRemainder -= Double(steps)
+    func crownTurned(by detents: Double) {
+        hand.watchTouched()
+        let step = crown.turned(by: detents, at: now())
+        guard step != 0 else { return }
         // Clockwise moves to the previous item.
-        let gesture: RingGesture = steps > 0 ? .scrollUp : .scrollDown
+        let gesture: RingGesture = step > 0 ? .scrollUp : .scrollDown
         guard gestureAllowed(gesture) else { return }
-        // Capped low: a fast twirl otherwise outruns the display. The crown's
-        // own detent haptics are the feedback, so there's no buzz here.
-        link.sendGesture(gesture, steps: min(abs(steps), Self.maxCrownSteps))
+        // The crown's own detent haptics are the feedback, so there's no buzz here.
+        link.sendGesture(gesture)
     }
 
     static let edgeRevealZone: CGFloat = 28
     static let buttonTrayHeight: CGFloat = 56
-    private static let maxCrownSteps = 2
 }

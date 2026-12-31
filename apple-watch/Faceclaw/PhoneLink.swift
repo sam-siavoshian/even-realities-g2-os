@@ -16,7 +16,7 @@ struct Notice: Equatable {
  gestures, commands and text as messages, receives acks and events, and mirrors
  the phone's state. The twin of wear/.../PhoneLink.kt, with these differences:
 
- - Live messages only work while this app is in front. The iPhone app can't wake
+ - Live messages only work while this app runs (in front). The iPhone app can't wake
    us, so the phone also leaves its state and latest event in the application
    context, which is delivered whenever we next run.
  - `isReachable` lags a moment behind a wrist raise, which is exactly when a
@@ -29,6 +29,8 @@ final class PhoneLink: NSObject {
     private(set) var link = LinkStatus()
     private(set) var assistant = AssistantMirror()
     private(set) var notice: Notice?
+    /** The direct Bluetooth link works, which it may do while WatchConnectivity calls the phone unreachable. */
+    private(set) var radioConnected = false
 
     @ObservationIgnored private let log = Logger(subsystem: "com.faceclaw.watch", category: "PhoneLink")
     @ObservationIgnored private var nextSeq: Int64 = 1
@@ -39,10 +41,16 @@ final class PhoneLink: NSObject {
     @ObservationIgnored private var batteryTimer: Task<Void, Never>?
     @ObservationIgnored private var lastBatteryReported: WatchBatteryReading?
     @ObservationIgnored private var lastEventAt: Int64 = 0
+    @ObservationIgnored private let radio = PhoneRadio()
+    @ObservationIgnored private var radioKey: Data?
+    /** The hand or a finger may be used now, so a fast link is worth its power. */
+    @ObservationIgnored var wantsRadio = false {
+        didSet { if wantsRadio != oldValue { updateRadio() } }
+    }
 
     private struct Outgoing {
         var path: String
-        var json: String
+        var body: [String: Any]
         var seq: Int64
         var quiet: Bool
     }
@@ -51,6 +59,7 @@ final class PhoneLink: NSObject {
 
     /** Activate the session. Called during launch, including a background launch. */
     func start() {
+        radio.onConnection = { [weak self] connected in Task { @MainActor in self?.radioConnected = connected } }
         guard WCSession.isSupported() else { return }
         session.delegate = self
         session.activate()
@@ -61,6 +70,7 @@ final class PhoneLink: NSObject {
     /** The app came to the front: catch up on everything that happened while suspended. */
     func becameActive() {
         refresh()
+        updateRadio()
         batteryTimer?.cancel()
         // watchOS has no battery-change notification, and the app is only awake to be polled here.
         batteryTimer = Task { [weak self] in
@@ -100,8 +110,11 @@ final class PhoneLink: NSObject {
 
     // MARK: - Outbound
 
-    func sendGesture(_ gesture: RingGesture, steps: Int = 1) {
-        send(WirePath.input, ["gesture": gesture.rawValue, "steps": steps])
+    /** `byHand`: made in the air, so the phone drops it while something else is being used; see HandControl. */
+    func sendGesture(_ gesture: RingGesture, steps: Int = 1, byHand: Bool = false) {
+        var body: [String: Any] = ["gesture": gesture.rawValue, "steps": steps]
+        if byHand { body[Self.byHand.key] = Self.byHand.value }
+        send(WirePath.input, body)
     }
 
     /**
@@ -112,11 +125,12 @@ final class PhoneLink: NSObject {
      */
     func sendPress() {
         guard let state, state.takesInput, state.screenOn, session.isReachable else { return }
-        transmit(path: WirePath.press, json: "{}")
+        transmit(path: WirePath.press, body: [:])
     }
 
-    func sendCommand(_ command: String, extras: [String: String] = [:]) {
+    func sendCommand(_ command: String, extras: [String: String] = [:], byHand: Bool = false) {
         var body: [String: Any] = ["command": command]
+        if byHand { body[Self.byHand.key] = Self.byHand.value }
         for (key, value) in extras { body[key] = value }
         send(WirePath.command, body)
     }
@@ -143,10 +157,13 @@ final class PhoneLink: NSObject {
         nextSeq += 1
         var body = body
         body["seq"] = seq
-        guard let json = encodeJSON(body) else { return }
-        let message = Outgoing(path: path, json: json, seq: seq, quiet: quiet)
+        let message = Outgoing(path: path, body: body, seq: seq, quiet: quiet)
         if session.activationState == .activated && session.isReachable {
             transmit(message)
+        } else if PhoneRadio.code(for: path) != nil, radio.isConnected {
+            let counter = InputCounter.next()
+            body["id"] = counter
+            if let json = encodeJSON(body) { radio.send(path: path, json: json, counter: counter) }
         } else if quiet {
             // Only state requests are quiet, and reachability returning sends a fresh one.
         } else {
@@ -178,12 +195,12 @@ final class PhoneLink: NSObject {
         heldExpiry = nil
         guard !held.isEmpty else { return }
         held = []
-        showNotice(link.phoneAppInstalled ? "The phone is out of range." : "Faceclaw isn't installed on the phone.", isError: true)
+        showNotice(link.phoneAppInstalled ? "The phone is out of range." : "SamOS isn't installed on the phone.", isError: true)
     }
 
     private func transmit(_ message: Outgoing) {
         log.debug("send \(message.path, privacy: .public) seq=\(message.seq)")
-        transmit(path: message.path, json: message.json) { [weak self] error in
+        transmit(path: message.path, body: message.body) { [weak self] error in
             self?.sendFailed(message, error)
         }
         // The phone acks every message; silence means its app process never received it.
@@ -193,6 +210,25 @@ final class PhoneLink: NSObject {
             if self.link.appRunning == nil { self.link.appRunning = false }
             if !message.quiet { self.showNotice("No reply from the phone.", isError: true) }
         }
+    }
+
+    private func transmit(path: String, body: [String: Any], onError: (@MainActor (Error) -> Void)? = nil) {
+        let isInput = PhoneRadio.code(for: path) != nil, counter = InputCounter.next()
+        var body = body
+        if isInput { body["id"] = counter }
+        guard let json = encodeJSON(body) else { return }
+        if isInput { radio.send(path: path, json: json, counter: counter) }
+        transmit(path: path, json: json, onError: onError)
+    }
+
+    private func updateRadio() {
+        radio.update(key: radioKey, wanted: wantsRadio, mayAsk: WKApplication.shared().applicationState == .active)
+    }
+
+    private func applyRadioKey(_ message: [String: Any]) {
+        guard let text = message[WireKey.radioKey] as? String, let key = Data(base64Encoded: text), key != radioKey else { return }
+        radioKey = key
+        updateRadio()
     }
 
     private func transmit(path: String, json: String, onError: (@MainActor (Error) -> Void)? = nil) {
@@ -209,7 +245,7 @@ final class PhoneLink: NSObject {
         let code = (error as? WCError)?.code
         switch code {
         case .notReachable: showNotice("The phone is out of range.", isError: true)
-        case .companionAppNotInstalled: showNotice("Faceclaw isn't installed on the phone.", isError: true)
+        case .companionAppNotInstalled: showNotice("SamOS isn't installed on the phone.", isError: true)
         default: showNotice("Couldn't reach the phone.", isError: true)
         }
     }
@@ -277,6 +313,7 @@ final class PhoneLink: NSObject {
     }
 
     private func applyContext(_ context: [String: Any]) {
+        applyRadioKey(context)
         if let json = context[WireKey.json] as? String {
             applyState(json: json, updatedAt: (context[WireKey.updatedAt] as? NSNumber)?.int64Value ?? 0)
         }
@@ -326,6 +363,8 @@ final class PhoneLink: NSObject {
         }
     }
 
+    /** Keep in sync with BY_HAND in app/g2/wear-remote.ts. */
+    private static let byHand = (key: "by", value: "hand")
     private static let ackTimeoutNanos: UInt64 = 4_000_000_000
     /** How long a message waits for reachability, e.g. right after a wrist raise. */
     private static let holdNanos: UInt64 = 1_500_000_000
@@ -358,7 +397,11 @@ extension PhoneLink: WCSessionDelegate {
         let json = message[WireKey.json] as? String ?? "{}"
         let updatedAt = (message[WireKey.updatedAt] as? NSNumber)?.int64Value ?? 0
         let at = (message[WireKey.at] as? NSNumber)?.int64Value ?? 0
-        Task { @MainActor in self.handleMessage(path: path, json: json, updatedAt: updatedAt, at: at) }
+        let radioKey = (message[WireKey.radioKey] as? String).map { [WireKey.radioKey: $0] }
+        Task { @MainActor in
+            if let radioKey { self.applyRadioKey(radioKey) }
+            self.handleMessage(path: path, json: json, updatedAt: updatedAt, at: at)
+        }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {

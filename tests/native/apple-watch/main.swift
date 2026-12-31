@@ -29,20 +29,20 @@ do {
     // A lone tap is only known to be one once the double-tap window closes.
     let h = Harness()
     h.down(); h.up()
-    check(h.events == [.press], "a tap waits out the double-tap window: \(h.events)")
+    check(h.events == [.press, .tapLifted], "the wrist can answer at once, but a tap waits out the double-tap window: \(h.events)")
     h.wait(0.2)
-    check(h.events == [.press], "still inside the window")
+    check(h.events == [.press, .tapLifted], "still inside the window")
     h.wait(0.2)
-    check(h.events == [.press, .tap], "tap after the window: \(h.events)")
+    check(h.events == [.press, .tapLifted, .tap], "tap after the window: \(h.events)")
     check(h.recognizer.deadline == nil, "nothing left to wait for")
 }
 
 do {
     let h = Harness()
     h.down(); h.up(); h.wait(0.1); h.down(); h.wait(0.05); h.up()
-    check(h.events == [.press, .press, .doubleTap], "double-tap reports both presses: \(h.events)")
+    check(h.events == [.press, .tapLifted, .press, .doubleTap], "double-tap reports both presses: \(h.events)")
     h.wait(1)
-    check(h.events.count == 3, "no late tap after a double-tap")
+    check(h.events.count == 4, "no late tap after a double-tap")
 }
 
 do {
@@ -66,9 +66,9 @@ do {
 do {
     let h = Harness()
     h.down(); h.up(); h.wait(0.1); h.down(); h.wait(0.5)
-    check(h.events == [.press, .press, .shortThenLongPress], "tap then hold: \(h.events)")
+    check(h.events == [.press, .tapLifted, .press, .shortThenLongPress], "tap then hold: \(h.events)")
     h.up(); h.wait(1)
-    check(h.events.count == 3, "no double-tap or release after tap-then-hold: \(h.events)")
+    check(h.events.count == 4, "no double-tap or release after tap-then-hold: \(h.events)")
 }
 
 do {
@@ -79,10 +79,47 @@ do {
 }
 
 do {
+    // A swipe counts as soon as it has gone far enough, once, however much further the finger goes.
+    let h = Harness()
+    h.down(); h.move(CGPoint(x: 0, y: 12))
+    check(h.events == [.press], "too short to be sure of the direction: \(h.events)")
+    h.move(CGPoint(x: 0, y: 30))
+    check(h.events == [.press, .swipe(start: .zero, dx: 0, dy: 30)], "reported with the finger still down: \(h.events)")
+    h.move(CGPoint(x: 0, y: 140)); h.wait(1); h.up(CGPoint(x: 0, y: 140)); h.wait(1)
+    check(h.events.count == 2 && !h.recognizer.isTouching, "and only once: \(h.events)")
+    h.down(); h.move(CGPoint(x: 0, y: 30)); h.recognizer.cancel(); h.down()
+    check(h.events.count == 5 && h.recognizer.isTouching, "a cancelled one leaves the pad ready: \(h.events)")
+}
+
+do {
+    // A short flick that lifts before the swipe distance is still a swipe.
+    let h = Harness()
+    h.down(); h.move(CGPoint(x: 12, y: 0)); h.up(CGPoint(x: 14, y: 0))
+    check(h.events == [.press, .swipe(start: .zero, dx: 14, dy: 0)], "short flick: \(h.events)")
+}
+
+do {
+    // With double-tap given up, a tap is reported as the finger lifts and a second one is another tap.
+    let h = Harness()
+    var waits = false
+    h.recognizer.waitsForSecondTap = { waits }
+    h.down(); h.up()
+    check(h.events == [.press, .tapLifted, .tap] && h.recognizer.deadline == nil, "at once: \(h.events)")
+    h.down(); h.up()
+    check(h.events.suffix(3) == [.press, .tapLifted, .tap], "a second tap: \(h.events)")
+    h.down(); h.wait(0.5); h.up()
+    check(h.events.suffix(2) == [.longPressStart, .longPressEnd], "a hold still is one: \(h.events)")
+    waits = true
+    h.events = []
+    h.down(); h.up(); h.wait(0.1); h.down(); h.up()
+    check(h.events == [.press, .tapLifted, .press, .doubleTap], "asked again for every tap: \(h.events)")
+}
+
+do {
     // A small wobble under the slop is still a tap.
     let h = Harness()
     h.down(.zero); h.move(CGPoint(x: 3, y: 3)); h.up(CGPoint(x: 3, y: 3)); h.wait(0.4)
-    check(h.events == [.press, .tap], "wobble is a tap: \(h.events)")
+    check(h.events == [.press, .tapLifted, .tap], "wobble is a tap: \(h.events)")
 }
 
 do {
@@ -103,9 +140,9 @@ do {
     // The wrist dropped after a complete tap: it was still a tap, and there's no touch left to wait for.
     let h = Harness()
     h.down(); h.up(); h.recognizer.cancel()
-    check(h.events == [.press, .tap], "a finished tap survives cancel: \(h.events)")
+    check(h.events == [.press, .tapLifted, .tap], "a finished tap survives cancel: \(h.events)")
     h.wait(1)
-    check(h.events.count == 2, "and isn't reported twice")
+    check(h.events.count == 3, "and isn't reported twice")
 }
 
 do {
@@ -183,10 +220,10 @@ do {
     state.foreground = AppEntry(appId: "music", title: "Music")
 
     check(padLine(state: nil, link: LinkStatus()).text == "Waiting for phone", "before activation")
-    check(padLine(state: state, link: LinkStatus(activated: true, phoneAppInstalled: false)).text == "Install Faceclaw on phone", "no phone app")
+    check(padLine(state: state, link: LinkStatus(activated: true, phoneAppInstalled: false)).text == "Install SamOS on phone", "no phone app")
     check(padLine(state: state, link: LinkStatus(activated: true, phoneAppInstalled: true)).text == "No phone", "unreachable")
     up.appRunning = false
-    check(padLine(state: state, link: up).text == "Open Faceclaw on phone", "dashboard not up")
+    check(padLine(state: state, link: up).text == "Open SamOS on phone", "dashboard not up")
     up.appRunning = true
     check(padLine(state: nil, link: up).text == "Waiting for phone", "no state yet")
     check(padLine(state: state, link: up) == StatusLine(text: "Music", tone: .good), "foreground app")
@@ -194,7 +231,7 @@ do {
     state.screenOn = false
     check(padLine(state: state, link: up).text == "●● Wake", "display off")
     state.locked = true
-    check(padLine(state: state, link: up).text == "Locked", "locked beats display off")
+    check(padLine(state: state, link: up) == StatusLine(text: "Locked", tone: .off, detail: "Unlock your phone"), "locked beats display off, and says what to do")
     state.charging = true
     state.battery = 50
     state.caseBattery = 64

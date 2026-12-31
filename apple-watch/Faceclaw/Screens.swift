@@ -108,7 +108,7 @@ struct AppsScreen: View {
                     .accessibilityIdentifier("app:\(app.appId)")
                 }
                 if apps.isEmpty {
-                    Text("Open Faceclaw on the phone and connect the glasses.")
+                    Text("Open SamOS on the phone and connect the glasses.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -218,7 +218,7 @@ struct AssistantScreen: View {
         case "streaming": return "Replying…"
         case "error": return "Error"
         case "done": return "Reply"
-        default: return available ? "Ask something" : "Set up the assistant in Faceclaw's Settings"
+        default: return available ? "Ask something" : "Set up the assistant in SamOS's Settings"
         }
     }
 }
@@ -271,7 +271,7 @@ struct StatusScreen: View {
                         haptics.click()
                         link.sendCommand(PhoneCommand.sidebar)
                     } label: {
-                        RowLabel(title: "On screen: \(foreground.title)", detail: "tap to open the sidebar")
+                        RowLabel(title: "On screen: \(foreground.title)", detail: "tap to switch apps")
                     }
                     .disabled(!takesInput)
                 }
@@ -289,7 +289,7 @@ struct StatusScreen: View {
                 }
 
                 if state?.remoteEnabled == false {
-                    Text("Watch control is turned off in Faceclaw's Settings > Watch.")
+                    Text("Watch control is turned off in SamOS's Settings > Watch.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -322,9 +322,9 @@ struct StatusScreen: View {
 
     private var phoneLabel: String {
         let status = link.link
-        if !status.phoneAppInstalled { return "Faceclaw not installed" }
+        if !status.phoneAppInstalled { return "SamOS not installed" }
         if !status.phoneReachable { return "No phone connected" }
-        if status.appRunning == false { return "Faceclaw not running" }
+        if status.appRunning == false { return "SamOS not running" }
         return "iPhone"
     }
 
@@ -333,7 +333,7 @@ struct StatusScreen: View {
         if !status.phoneAppInstalled { return "install it on the phone" }
         if !status.phoneReachable { return "check Bluetooth" }
         if status.appRunning == false { return "open it on the phone" }
-        if let version = state?.version, !version.isEmpty { return "Faceclaw v\(version)" }
+        if let version = state?.version, !version.isEmpty { return "SamOS v\(version)" }
         return "tap to refresh"
     }
 }
@@ -352,17 +352,38 @@ struct SettingsScreen: View {
                 } label: {
                     RowLabel(title: "Crown sensitivity", detail: prefs.crownSensitivity.rawValue)
                 }
+                Button {
+                    prefs.doubleTapBack.toggle()
+                } label: {
+                    RowLabel(title: "Double tap for back", detail: prefs.doubleTapBack ? "On" : "Off, so a tap acts sooner")
+                }
+                Button {
+                    prefs.crownPressSelects.toggle()
+                } label: {
+                    RowLabel(title: "Crown press selects", detail: prefs.crownPressSelects ? "Swipe up first to leave" : "Off, leaves the remote")
+                }
+                Button {
+                    prefs.stayOpen.toggle()
+                } label: {
+                    RowLabel(title: "Stay open", detail: prefs.stayOpen ? "On" : "Off, returns to the clock")
+                }
+                if !prefs.doubleTapBack {
+                    Text("Swipe left to go back, or hold for the menu. Double tap still wakes the glasses.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 Text("Vibration and sound effects are in Settings > Watch on the glasses.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.top, 6)
-                Text("To keep the remote open between glances, set Settings > General > Return to Clock > Faceclaw on the watch.")
+                Text("To keep the remote open for longer, also set Settings > General > Return to Clock > SamOS on the watch.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.top, 6)
-                Text("Faceclaw watch v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")")
+                Text("SamOS watch v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
