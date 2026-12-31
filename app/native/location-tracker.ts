@@ -9,7 +9,7 @@ import { Utils } from "@nativescript/core";
 declare const com: any;
 declare const global: any;
 
-import { type LocationTrackerCallbacks } from "./location-types";
+import { type LocationTrackerCallbacks, type TrackingActivity } from "./location-types";
 export { type LocationTrackerCallbacks, type TrackedLocation } from "./location-types";
 
 export class LocationTracker {
@@ -22,7 +22,7 @@ export class LocationTracker {
     return this.running;
   }
 
-  start(intervalMs = 1000): void {
+  start(intervalMs = 1000, _activity: TrackingActivity = "walk"): void {
     if (!global.isAndroid) {
       this.callbacks.onError("Location tracking is only available on Android.");
       return;
@@ -63,6 +63,8 @@ export class LocationTracker {
     this.running = true;
     this.tracker.start(intervalMs);
   }
+
+  setActivity(_activity: TrackingActivity): void {}
 
   stop(): void {
     if (!this.running) return;
