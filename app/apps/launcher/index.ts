@@ -55,6 +55,8 @@ const launcherApp: AppDefinition = {
   // The launcher window is pinned and always open; launching means focusing.
   launch: async (ctx) => {
     shell.focusWindow(LAUNCHER_WINDOW_ID);
+    // Its selection highlight shows the focus.
+    shell.foregroundWindow()?.requestRender();
     ctx.requestShellRender();
   },
 };

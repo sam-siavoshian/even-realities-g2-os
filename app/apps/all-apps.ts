@@ -1,5 +1,4 @@
 import { type AppDefinition } from "./app-definition";
-import aiChatApp from "./ai-chat";
 import launcherApp from "./launcher";
 import timerApp from "./timer";
 import calculatorApp from "./calculator";
@@ -7,6 +6,7 @@ import terminalApp from "./terminal";
 import t3codeApp from "./t3code";
 import filesApp from "./files";
 import musicApp from "./music";
+import spotifyApp from "./spotify";
 import nightscoutApp from "./nightscout";
 import healthApp from "./health";
 import transcribeApp from "./transcribe";
@@ -37,13 +37,13 @@ import onboardingApp from "./onboarding";
  */
 export const ALL_APPS: readonly AppDefinition[] = [
   launcherApp,
-  aiChatApp,
   timerApp,
   calculatorApp,
   terminalApp,
   t3codeApp,
   filesApp,
   musicApp,
+  spotifyApp,
   nightscoutApp,
   healthApp,
   transcribeApp,

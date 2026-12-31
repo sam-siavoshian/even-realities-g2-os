@@ -48,13 +48,13 @@ function load(file, deps) {
   return exports;
 }
 
-function loadIconGrid({ lastInputWasWatch = false } = {}) {
-  const font = stubFont();
+function loadIconGrid({ lastInputWasWatch = false, scale = 1, font = stubFont(), unscaledFont } = {}) {
   const state = { replayable: true };
   const common = {
     '../graphics/image': build('graphics/image'),
     '../graphics/textwrap': build('graphics/textwrap'),
-    '../graphics/ui-fonts': { getDefaultSmallFont: () => font },
+    '../graphics/ui-fonts': { getDefaultSmallFont: () => font, getUnscaledSmallFont: () => unscaledFont ?? font },
+    '../graphics/ui-scale': { scaledUi: (size) => Math.round(size * scale) },
     '../util/numeric-util': build('util/numeric-util'),
     './gestures': build('ui/gestures'),
     './menu-core': build('ui/menu-core'),
@@ -317,6 +317,26 @@ test('watch: four-way cells, left from the first column backs out and stays in i
   assert.deepEqual(log.activated, [{ item: 'only', index: 0 }]);
 });
 
+test('watch: the crown goes along each row, then on to the next', async () => {
+  const items = ['notice', ...Array.from({ length: 12 }, (_, i) => `item${i}`)];
+  const { grid, log } = makeGrid({ items, isWide: (item) => item === 'notice' });
+  const seen = [];
+  for (let i = 0; i < 12; i++) {
+    await grid.handleInput(watch('scroll-down'), null);
+    seen.push(grid.selectedItem);
+  }
+  assert.deepEqual(seen, items.slice(1), 'every item once, in reading order');
+  await grid.handleInput(watch('scroll-down'), null);
+  assert.equal(grid.selectedItem, 'item11', 'it stops at the end');
+  for (const item of [...items].reverse().slice(1)) {
+    await grid.handleInput(watch('scroll-up'), null);
+    assert.equal(grid.selectedItem, item);
+  }
+  await grid.handleInput(watch('scroll-up'), null);
+  assert.equal(grid.selectedItem, 'notice', 'and at the start');
+  assert.equal(log.backs, 0);
+});
+
 test('activating or backing out of the grid returns it to row mode', async () => {
   const { grid } = makeGrid({ onActivate: async () => true, onBack: () => true });
   await grid.handleInput(watch('swipe-right'), null);
@@ -353,4 +373,96 @@ test('hitTest opens the cell under the touch, including the peeking row', async 
   assert.equal(grid.selectedItem, 'item10', 'the touched cell becomes the selection');
   assert.equal(await grid.hitTest(250, 5, null), false, 'above the box');
   assert.equal(await grid.hitTest(250, 10 + 2 * ROW_H + 5, null), false, 'past the last cell of a short row');
+});
+
+test('at a larger UI scale rows grow with their icons, and a label too wide for it drops the scale before it is cut', () => {
+  // Two sizes of the same face: 9px and 6px a character, in columns 60 wide that leave labels 52.
+  const sized = (advance, id) => ({ ...stubFont(), fingerprintId: id, measureText: (text) => text.length * advance,
+    drawText(_image, _x, _y, text) { drawn.push([advance, text]); } });
+  const drawn = [];
+  const { IconGrid, iconGridIconSize } = loadIconGrid({ scale: 1.125, font: sized(9, 1), unscaledFont: sized(6, 2) });
+  assert.equal(iconGridIconSize(), 50);
+  const grid = new IconGrid({ items: () => ['Mail', 'Calendar', 'Teleprompter'], describe: (label) => ({ label }), onActivate() {}, onBack() {} });
+  grid.paint(new GrayImage(300, 200), { x: 0, y: 0, width: 300, height: 200 }, true);
+  assert.deepEqual(drawn.slice(0, 2), [[9, 'Mail'], [6, 'Calendar']]);
+  assert.equal(drawn[2][0], 6);
+  assert.ok(drawn[2][1].length < 'Teleprompter'.length && drawn[2][1].startsWith('Tele'));
+});
+
+/** A grid with one item picked up; `move` puts it at another index the way a host does. */
+function makeCarrying(count, from, extra = {}) {
+  const items = Array.from({ length: count }, (_, i) => `item${i}`);
+  const lifted = items[from];
+  const { IconGrid, state } = loadIconGrid(extra);
+  // Icons of their own, so a frame tells which item is where.
+  const icons = new Map(items.map((item, i) => {
+    const icon = new GrayImage(44, 44, 0);
+    icon.fillRect(10, 10, 24, 24, 80 + 10 * i);
+    return [item, icon];
+  }));
+  const grid = new IconGrid({ items: () => items, onActivate: () => {}, onBack: () => false,
+    describe: (item) => ({ label: item, icon: icons.get(item), lifted: item === lifted }) });
+  const move = (to) => {
+    const at = items.indexOf(lifted);
+    items.splice(at, 1);
+    items.splice(to, 0, lifted);
+    grid.itemMoved(at, to);
+  };
+  grid.stepTo(from);
+  return { grid, state, move, items };
+}
+
+test('a lifted cell stands above its place', () => {
+  const { grid } = makeCarrying(4, 1);
+  const image = paint(grid, 1000);
+  const icons = image.draws.filter((d) => d.kind === 'image' && !d.presentation);
+  const [first, lifted, third] = icons;
+  assert.equal(first.y, third.y);
+  assert.ok(lifted.y < first.y);
+});
+
+for (const [name, count, from, to] of [['along a row', 12, 1, 3], ['back over the end of a row', 12, 6, 3], ['by a whole row', 12, 1, 6],
+  ['on to a row that has to scroll into view', 15, 7, 12]]) {
+  test(`moving an item ${name} slides it and the ones it passes from the old paint to the new`, () => {
+    const { grid, move } = makeCarrying(count, from);
+    paint(grid, 500);
+    const before = shown(paint(grid, 1000), 1000);
+    move(to);
+    const moving = paint(grid, 2000);
+    assert.ok(animation(moving), 'animated');
+    assert.deepEqual(shown(moving, 2000), before, 'starts as it was');
+    const end = 2000 + MENU_HIGHLIGHT_DURATION_MS;
+    const settled = paint(grid, end);
+    assert.equal(animation(settled), undefined);
+    assert.deepEqual(shown(moving, end), shown(settled, end), 'ends as it stays');
+    const middle = shown(moving, 2000 + MENU_HIGHLIGHT_DURATION_MS / 2);
+    assert.notDeepEqual(middle, before);
+    assert.notDeepEqual(middle, shown(settled, end));
+  });
+}
+
+test('a move that cannot be replayed snaps, and the next step is an ordinary one', () => {
+  const { grid, state, move } = makeCarrying(12, 1);
+  paint(grid, 1000);
+  state.replayable = false;
+  move(2);
+  assert.equal(animation(paint(grid, 2000)), undefined);
+  state.replayable = true;
+  const rest = shown(paint(grid, 3000), 3000);
+  grid.stepTo(3);
+  const list = animation(paint(grid, 4000));
+  assert.equal(list.calls.filter((call) => call.op === DrawOp.DRAWS).length, 1, 'only the highlight slides');
+  assert.ok(rest);
+});
+
+test('a second move while the first still slides starts from its own places', () => {
+  const { grid, move } = makeCarrying(12, 1);
+  paint(grid, 1000);
+  move(2);
+  paint(grid, 2000);
+  move(3);
+  const moving = paint(grid, 2000 + MENU_HIGHLIGHT_DURATION_MS / 2);
+  assert.ok(animation(moving));
+  const end = 2000 + 2 * MENU_HIGHLIGHT_DURATION_MS;
+  assert.deepEqual(shown(moving, end), shown(paint(grid, end), end));
 });
