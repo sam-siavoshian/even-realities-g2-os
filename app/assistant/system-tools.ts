@@ -165,7 +165,7 @@ export function registerSystemTools(registry: ToolRegistry = toolRegistry): void
           return err(String((error as Error)?.message ?? error));
         }
       },
-      // Offered once signed in from the Music app menu.
+      // Offered once signed in from the Spotify app.
       isAvailable: () => spotify.account() !== null,
     });
   }

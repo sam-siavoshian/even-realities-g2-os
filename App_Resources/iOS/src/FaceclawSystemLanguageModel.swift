@@ -563,7 +563,7 @@ final class LanguageModelEngine {
             case .unsupportedLanguageOrLocale:
                 return failure("language", "The on-device model doesn't support this language.")
             case .rateLimited:
-                return failure("rateLimited", "iOS is limiting the on-device model while Faceclaw is in the background. Try again in a moment, or with the phone unlocked.")
+                return failure("rateLimited", "iOS is limiting the on-device model while SamOS is in the background. Try again in a moment, or with the phone unlocked.")
             case .concurrentRequests:
                 return failure("busy", "The on-device model is busy with another request. Try again in a moment.")
             case .decodingFailure, .unsupportedGuide:

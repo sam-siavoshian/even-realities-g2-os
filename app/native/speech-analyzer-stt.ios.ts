@@ -1,4 +1,9 @@
+import { fromAppleLanguage, toAppleLanguage } from "./apple-languages";
 import { CLOUD_STT_SAMPLE_RATE, type CloudSttClient, type CloudSttOptions } from "./cloud-stt";
+import { formatSpokenRequest, parseSpokenRequest } from "../speech/languages";
+import { hasWords } from "../util/unicode-class";
+import { HeardLanguagePicker } from "./heard-language";
+import { LiveTranscript, type LiveWord } from "./live-transcript";
 import { ReconnectingSttClient } from "./reconnecting-stt";
 import { TRANSCRIPT_PAUSE_MS } from "./speech-pause";
 
@@ -9,6 +14,7 @@ declare const FaceclawSpeechAnalyzer: any;
  * the few seconds of audio it hadn't finalized yet.
  */
 export const SPEECH_ANALYZER_FINAL_TIMEOUT_MS = 10000;
+const LISTENING_STATUS = "Listening (on-device)...";
 
 /**
  * A pause is detected TRANSCRIPT_PAUSE_MS after the last loud audio. A final
@@ -27,9 +33,12 @@ type AnalyzerEvent = {
   start?: number | null;
   end?: number | null;
   speechEnd?: number | null;
+  language?: string;
+  confidence?: number | null;
+  words?: LiveWord[];
 };
 
-/** Whether Apple's SpeechAnalyzer (iOS 26+, supported hardware) can run continuous capture. */
+/** Whether Apple's SpeechAnalyzer (iOS 26+, supported hardware) can run. */
 export function speechAnalyzerSupported(): boolean {
   try {
     return typeof FaceclawSpeechAnalyzer !== "undefined" && Boolean(FaceclawSpeechAnalyzer.isSupported());
@@ -38,8 +47,33 @@ export function speechAnalyzerSupported(): boolean {
   }
 }
 
+/** Whether its model is on the phone, so that a short dictation needn't wait for a download. */
+export function speechAnalyzerReady(): boolean {
+  return speechAnalyzerSupported() && Boolean(FaceclawSpeechAnalyzer.isModelInstalled);
+}
+
+/** Look for the language's model, and with `install` download it in the background. */
+export function checkSpeechAnalyzerModel(language: string, install: boolean): void {
+  if (speechAnalyzerSupported()) FaceclawSpeechAnalyzer.checkModelWithLanguageInstall(analyzerLanguages(language)[0] ?? "", install);
+}
+
+/** The languages to give the analyzer: words of others in the one spoken have no transcriber of their own. */
+function analyzerLanguages(language: string | undefined): readonly string[] {
+  const { languages, mixed } = parseSpokenRequest(language);
+  return (mixed ? languages.slice(0, 1) : languages).map(toAppleLanguage);
+}
+
+/** Ask the phone which languages (ISO 639-1) it can transcribe by itself. */
+export function loadSpeechAnalyzerLanguages(done: (languages: string[]) => void): void {
+  if (!speechAnalyzerSupported()) return;
+  FaceclawSpeechAnalyzer.loadLanguagesWithCompletion(() => {
+    const list = FaceclawSpeechAnalyzer.languages;
+    done(Array.from({ length: Number(list.count) }, (_, index) => String(list.objectAtIndex(index))));
+  });
+}
+
 /**
- * On-device long-form transcription for continuous capture, wrapped like a
+ * On-device transcription, wrapped like a
  * cloud provider: it buffers audio until the model is ready (downloading it on
  * first use) and gets pause commits.
  */
@@ -57,6 +91,8 @@ export function createSpeechAnalyzerClient(
 
 /**
  * Transcribes PCM with FaceclawSpeechAnalyzer (FaceclawSpeechAnalyzer.swift).
+ * A quicker, less accurate run of the same model supplies the text not
+ * finalized yet (LiveTranscript).
  * The model finalizes text in its own pieces, a few seconds behind, and can't
  * be made to settle at a pause; this gathers its pieces into paragraphs ended
  * by pauses, like the cloud providers' segments. A paragraph is shown as
@@ -79,8 +115,20 @@ export class SpeechAnalyzerSttClient implements CloudSttClient {
   private paragraph: string[] = [];
   private paragraphEnd: number | null = null;
   private volatile = "";
+  private live = new LiveTranscript();
+  private heardFinal = false;
+  // Several languages listened for at once: phrases come settled, one language each.
+  private readonly picker: HeardLanguagePicker | null;
+  private undecided = false;
+  private readonly languages: readonly string[];
 
-  constructor(private readonly options: CloudSttOptions) {}
+  constructor(private readonly options: CloudSttOptions) {
+    this.languages = analyzerLanguages(options.language);
+    this.picker = this.languages.length < 2 ? null : new HeardLanguagePicker(this.languages, (text, language) => {
+      this.setUndecided(false);
+      if (text) this.options.onTranscript({ text, language: fromAppleLanguage(language), isFinal: true, paragraphBreakAfter: true });
+    });
+  }
 
   start(): void {
     if (this.native) return;
@@ -89,7 +137,9 @@ export class SpeechAnalyzerSttClient implements CloudSttClient {
       if (this.native === native) this.receive(JSON.parse(json));
     };
     this.native = native;
-    native.startWithLanguage(this.options.language ?? "");
+    // Audio is kept from here on (ReconnectingSttClient) while the model loads.
+    this.options.onStatus(LISTENING_STATUS);
+    native.startWithLanguage(formatSpokenRequest({ languages: this.languages, mixed: false }));
   }
 
   acceptPcm(pcm: Uint8Array): void {
@@ -101,9 +151,9 @@ export class SpeechAnalyzerSttClient implements CloudSttClient {
 
   /** A pause: it ends the paragraph once the words before it are final. */
   commitSegment(): void {
-    if (!this.native || this.finishing) return;
+    if (!this.native || this.finishing || this.picker) return;
     this.pauses.push(this.samples / CLOUD_STT_SAMPLE_RATE);
-    if (this.endCompleteParagraph() && this.volatile) this.options.onTranscript({ text: this.liveText(), isFinal: false });
+    if (this.endCompleteParagraph() && this.provisional) this.options.onTranscript({ text: this.liveText(), isFinal: false });
   }
 
   finish(): void {
@@ -115,6 +165,7 @@ export class SpeechAnalyzerSttClient implements CloudSttClient {
   stop(): void {
     const native = this.native;
     this.native = null;
+    this.picker?.stop();
     native?.cancel();
   }
 
@@ -124,14 +175,22 @@ export class SpeechAnalyzerSttClient implements CloudSttClient {
         this.options.onStatus(event.message ?? "");
         break;
       case "ready":
-        this.options.onStatus("Listening (on-device)...");
+        this.options.onStatus(LISTENING_STATUS);
         this.options.onReady?.();
         break;
       case "transcript":
-        this.transcript(event);
+        if (this.picker) this.heard(this.picker, event);
+        else this.transcript(event);
+        break;
+      case "live":
+        this.live.accept({ text: event.text ?? "", final: Boolean(event.final), start: event.start ?? null, words: event.words ?? [] });
+        this.options.onTranscript({ text: this.liveText(), isFinal: false });
         break;
       case "finished": {
-        const text = this.liveText();
+        this.picker?.settle();
+        this.setUndecided(false);
+        // Everything is settled now; the live text only stands in for a model that settled nothing.
+        const text = this.heardFinal ? this.paragraph.join(" ") : this.liveText();
         this.paragraph = [];
         this.volatile = "";
         this.stop();
@@ -145,14 +204,32 @@ export class SpeechAnalyzerSttClient implements CloudSttClient {
     }
   }
 
+  /** Something said in one of several languages: which one, only the finals tell. */
+  private heard(picker: HeardLanguagePicker, event: AnalyzerEvent): void {
+    const text = event.text ?? "";
+    if (event.final) picker.accept({ text, end: event.end ?? 0, language: event.language ?? "", confidence: event.confidence ?? 0 });
+    else if (hasWords(text)) this.setUndecided(true);
+  }
+
+  /** Show that words are being heard whose language isn't settled. */
+  private setUndecided(undecided: boolean): void {
+    if (undecided === this.undecided) return;
+    this.undecided = undecided;
+    this.options.onTranscript({ text: undecided ? "…" : "", isFinal: false });
+  }
+
   private transcript(event: AnalyzerEvent): void {
     const text = (event.text ?? "").trim();
     let ended = false;
     if (!event.final) {
+      // Only sent without a quicker run, so that one has failed if it said anything.
       this.volatile = text;
+      this.live = new LiveTranscript();
     } else {
       this.volatile = "";
+      this.live.settle(text, event.end ?? 0);
       if (text) {
+        this.heardFinal = true;
         const end = event.speechEnd ?? event.end ?? null;
         // Words ending after a pause come after it. (One whose words run
         // across it, if the model didn't split there, breaks a little early.)
@@ -166,7 +243,7 @@ export class SpeechAnalyzerSttClient implements CloudSttClient {
       }
     }
     // The paragraph's final already cleared the provisional text.
-    if (!ended || this.volatile) this.options.onTranscript({ text: this.liveText(), isFinal: false });
+    if (!ended || this.provisional) this.options.onTranscript({ text: this.liveText(), isFinal: false });
   }
 
   /** End the paragraph if its last word ends just before a pause. */
@@ -187,7 +264,12 @@ export class SpeechAnalyzerSttClient implements CloudSttClient {
     if (text) this.options.onTranscript({ text, isFinal: true, paragraphBreakAfter: true });
   }
 
+  /** Text the model hasn't finalized: its own guess, or the quicker run's. */
+  private get provisional(): string {
+    return this.volatile || this.live.text;
+  }
+
   private liveText(): string {
-    return [...this.paragraph, this.volatile].filter(Boolean).join(" ");
+    return [...this.paragraph, this.provisional].filter(Boolean).join(" ");
   }
 }

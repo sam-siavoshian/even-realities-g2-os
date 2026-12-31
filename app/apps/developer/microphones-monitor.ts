@@ -21,6 +21,7 @@ import { GESTURE_DOUBLE_CLICK, type InputEvent } from "../../ui/gestures";
 import { type MenuItem } from "../../ui/menu";
 import { Layer, type LayerContext } from "../../ui/layers";
 import { shell } from "../../ui/shell/shell";
+import { APP_NAME } from "../../version";
 
 // Packet rate / byte rate / largest gap are measured over this trailing window.
 const RATE_WINDOW_MS = 2_000;
@@ -242,7 +243,7 @@ export class MicrophonesMonitorLayer implements Layer {
     const footerY = height - padding.bottom - line;
 
     image.drawText(font, left, titleY, "Microphones (passive)", 230);
-    const capture = isFaceclawAudioCaptureActive() ? "Faceclaw capture: on" : "Faceclaw capture: off";
+    const capture = isFaceclawAudioCaptureActive() ? `${APP_NAME} capture: on` : `${APP_NAME} capture: off`;
     image.drawText(font, right - font.measureText(capture), titleY, capture, 170);
 
     if (!this.communicator) {

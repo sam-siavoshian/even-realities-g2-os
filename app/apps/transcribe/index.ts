@@ -2,6 +2,7 @@ import { type AppContext, type AppDefinition } from "../app-definition";
 import {
   createTranscribeAppWindow,
   createTranscribeReplayWindow,
+  type TranscribeAppWindow,
   TRANSCRIBE_SURFACE_ID,
   TRANSCRIBE_WINDOW_ID,
 } from "./transcribe-app";
@@ -28,18 +29,27 @@ export function openRecordingInTranscribe(ctx: AppContext, path: string, name: s
   return true;
 }
 
+let openWindow: TranscribeAppWindow | null = null;
+
 const transcribeApp: AppDefinition = {
   appId: "transcribe",
   title: "Transcribe",
   icon: "mic",
-  launch: (ctx) =>
-    ctx.launchInProcessApp(TRANSCRIBE_WINDOW_ID, TRANSCRIBE_SURFACE_ID, (options) =>
-      createTranscribeAppWindow({
+  launch: async (ctx) => {
+    // Opening it means listening, also when its window is still open but had stopped.
+    openWindow?.startListening();
+    await ctx.launchInProcessApp(TRANSCRIBE_WINDOW_ID, TRANSCRIBE_SURFACE_ID, (options) =>
+      (openWindow = createTranscribeAppWindow({
         ...options,
         startContinuousVoiceCapture: (capture) => void options.actions.startContinuousVoiceCapture("transcribe", capture),
         stopContinuousVoiceCapture: () => void options.actions.stopContinuousVoiceCapture("transcribe"),
-      }),
-    ),
+        onClosed: () => {
+          openWindow = null;
+          options.onClosed();
+        },
+      })),
+    );
+  },
 };
 
 export default transcribeApp;

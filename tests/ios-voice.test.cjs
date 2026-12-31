@@ -11,6 +11,7 @@ function harness() {
   // Stands in for cloud-stt-provider: any provider but "onboard" is a keyed cloud one.
   const provider = {
     usesCloudStt: voice => voice.provider !== 'onboard',
+    transcriptionFor: ({ provider, language = '' }) => ({ provider, language }),
     createCloudSttClient(voice, options, continuous) {
       if (voice.provider === 'onboard') return null;
       const client = { options, continuous, pcm: [], started: false, finished: 0, stopped: false,
@@ -20,9 +21,12 @@ function harness() {
     },
   };
   // Stands in for speech-analyzer-stt: SpeechAnalyzer (iOS 26+) when the test says the device has it.
-  let analyzerSupported = false;
+  let analyzerSupported = false, analyzerReady = false;
+  const modelChecks = [];
   const analyzer = {
     speechAnalyzerSupported: () => analyzerSupported,
+    speechAnalyzerReady: () => analyzerSupported && analyzerReady,
+    checkSpeechAnalyzerModel: (language, install) => { modelChecks.push([language, install]); },
     createSpeechAnalyzerClient(options, continuous) {
       const client = { options, continuous, pcm: [], started: false, finished: 0, stopped: false,
         start() { this.started = true; }, acceptPcm(bytes) { this.pcm.push([...bytes]); },
@@ -62,7 +66,7 @@ function harness() {
   const onboard = { provider: 'onboard', elevenLabsApiKey: '', openAiApiKey: '', sonioxApiKey: '' };
   return { bridge, native, session, audio, commands, text, timers, clouds, analyzers, recordings, release: () => release(),
     failRecordings: value => { failRecordings = value; }, recordingAttempts: () => recordingAttempts,
-    analyzerSupported: value => { analyzerSupported = value; },
+    analyzerSupported: value => { analyzerSupported = value; }, analyzerReady: value => { analyzerReady = value; }, modelChecks,
     onboard, cloud: { ...onboard, provider: 'soniox', sonioxApiKey: 'key' },
     microphoneAuthorization: value => { microphoneAuthorization = value; }, microphoneRequests: () => microphoneRequests,
     authorization: value => { authorization = value; }, permissionRequests: () => permissionRequests,
@@ -267,7 +271,7 @@ test('continuous capture needs a cloud provider, shares its mic with push-to-tal
   assert.ok(ends >= 1);
 });
 
-test('on-device continuous capture runs on SpeechAnalyzer where supported; push-to-talk keeps the dictation recognizer', async () => {
+test('on-device continuous capture runs on SpeechAnalyzer where supported; push-to-talk without its model keeps the dictation recognizer', async () => {
   const h = harness();
   assert.equal(h.bridge.supportsContinuous(h.onboard), false, 'before iOS 26 on-device needs a cloud provider');
   h.analyzerSupported(true);
@@ -293,10 +297,61 @@ test('on-device continuous capture runs on SpeechAnalyzer where supported; push-
   assert.equal(h.analyzers.length, 1); assert.equal(h.native.endpointing, false);
 });
 
+test('push-to-talk runs on SpeechAnalyzer once its model is installed, keeping the end-of-speech detector', async () => {
+  const h = harness(); h.analyzerSupported(true); h.analyzerReady(true);
+  const start = h.bridge.startGlassesCapture(h.session, h.onboard, () => {}, true); h.release(); await start;
+  assert.deepEqual({ ...h.native.pcmCapture }, { endpointing: true, phone: false });
+  assert.equal(h.native.endpointing, undefined, "Apple's dictation recognizer stays idle");
+  const [analyzer] = h.analyzers;
+  assert.equal(analyzer.continuous(), false);
+  h.native.pcmHandler(new Uint8Array([1, 2]));
+  assert.deepEqual(analyzer.pcm, [[1, 2]]);
+  const stopped = h.bridge.stopPushToTalk();
+  h.event({ kind: 'ended', message: '' });
+  assert.equal(analyzer.finished, 1);
+  analyzer.options.onTranscript({ text: 'Run the tests.', isFinal: true });
+  await stopped;
+  assert.deepEqual(h.text.map(event => [event.text, event.isFinal]), [['Run the tests.', true]]);
+  assert.deepEqual(h.modelChecks, [], 'nothing left to download');
+});
+
+test('push-to-talk without the model uses the dictation recognizer and fetches the model for later', async () => {
+  const h = harness(); h.analyzerSupported(true);
+  const start = h.bridge.startGlassesCapture(h.session, { ...h.onboard, language: 'es' }, () => {}); h.release(); await start;
+  assert.equal(h.analyzers.length, 0); assert.equal(h.native.endpointing, false);
+  assert.deepEqual(h.modelChecks, [['es', true]]);
+});
+
+test('launch looks for the on-device model without downloading it, and not for a cloud provider', () => {
+  const h = harness();
+  h.bridge.warmUp({ ...h.onboard, language: 'en' }); h.bridge.warmUp(h.cloud);
+  assert.deepEqual(h.modelChecks, [['en', false]]);
+});
+
+test('after SpeechAnalyzer fails a dictation, the next one uses the dictation recognizer', async () => {
+  const h = harness(); h.analyzerSupported(true); h.analyzerReady(true);
+  const first = h.bridge.startGlassesCapture(h.session, h.onboard, () => {}); h.release(); await first;
+  h.analyzers[0].options.onError('On-device transcription failed.');
+  assert.equal(h.bridge.statusText, 'On-device transcription failed.');
+  const second = h.bridge.startGlassesCapture(h.session, h.onboard, () => {}); h.release(); await second;
+  assert.equal(h.analyzers.length, 1); assert.equal(h.native.endpointing, false);
+});
+
 test('a cloud provider keeps continuous capture even where SpeechAnalyzer is supported', async () => {
   const h = harness(); h.analyzerSupported(true);
   const start = h.bridge.startGlassesCapture(h.session, h.cloud, () => {}, false, true); h.release(); await start;
   assert.equal(h.clouds.length, 1); assert.equal(h.analyzers.length, 0);
+});
+
+test('the bridge tells what the running capture transcribes with, until it listens no more', async () => {
+  const h = harness();
+  assert.equal(h.bridge.transcription, null);
+  const start = h.bridge.startGlassesCapture(h.session, { ...h.cloud, language: 'ja' }, () => {}, false, true); h.release(); await start;
+  // Push-to-talk set to another provider joins it, which changes nothing.
+  await h.bridge.startGlassesCapture(h.session, h.onboard, () => {});
+  assert.deepEqual({ ...h.bridge.transcription }, { provider: 'soniox', language: 'ja' });
+  void h.bridge.stopContinuousCapture();
+  assert.equal(h.bridge.transcription, null);
 });
 
 test('push-to-talk after Transcribe closed starts its own capture instead of joining the finalizing one', async () => {
@@ -401,4 +456,48 @@ test('backgrounding drains a continuous phone capture', async () => {
   assert.equal(h.bridge.continuousActive, false);
   assert.equal(h.text.at(-1).text, 'Tail.');
   assert.match(h.bridge.statusText, /background/);
+});
+
+test('closing push-to-talk that shared a continuous capture leaves that one listening', async () => {
+  const h = harness();
+  const start = h.bridge.startGlassesCapture(h.session, h.cloud, () => {}, false, true); h.release(); await start;
+  h.session.packet(new Uint8Array([1]));
+  await h.bridge.startGlassesCapture(h.session, h.cloud, () => {});
+  await h.bridge.stopPushToTalk(); h.bridge.cancelPushToTalk();
+  assert.equal(h.bridge.continuousSource, 'glasses'); assert.deepEqual(h.commands, [true]); assert.equal(h.clouds[0].stopped, false);
+  // Its own capture it does drop, and says so to whoever waits for the microphone.
+  h.bridge.stop();
+  let ends = 0; h.bridge.onSpeechEnd(() => ends++);
+  const own = h.bridge.startGlassesCapture(h.session, h.cloud, () => {}); h.release(); await own;
+  assert.equal(h.bridge.pushToTalkActive, true);
+  h.bridge.cancelPushToTalk();
+  assert.equal(h.bridge.pushToTalkActive, false); assert.equal(h.clouds[1].stopped, true); assert.equal(ends, 1);
+});
+
+test('it claims to listen only once audio arrives, then shows what the recognizer said meanwhile', async () => {
+  const h = harness(), states = []; h.bridge.onStatus(state => states.push({ ...state }));
+  const start = h.bridge.startGlassesCapture(h.session, h.cloud, () => {}); h.release(); await start;
+  h.clouds[0].options.onStatus('Listening (Soniox)...');
+  assert.deepEqual(states.at(-1), { status: 'Starting microphone...', listening: false, detail: '', notListening: 'starting' });
+  h.session.packet(new Uint8Array([1]));
+  assert.deepEqual(states.at(-1), { status: 'Listening (Soniox)...', listening: true, detail: '' });
+  h.clouds[0].options.onError('Key rejected.');
+  assert.deepEqual(states.at(-1), { status: 'Key rejected.', listening: false, detail: '', notListening: 'failed' });
+  h.bridge.announce('Waiting for the glasses to connect.');
+  assert.deepEqual(states.at(-1), { status: 'Waiting for the glasses to connect.', listening: false, detail: '' });
+});
+
+test('audio that stops arriving ends the capture with what was heard, and says why', async () => {
+  const h = harness(), states = []; let ends = 0;
+  h.bridge.onStatus(state => states.push({ ...state })); h.bridge.onSpeechEnd(() => ends++);
+  const timeout = () => { for (const fn of [...h.timers.values()]) { h.timers.delete(fn); fn(); } };
+  const start = h.bridge.startGlassesCapture(h.session, h.cloud, () => {}, false, true); h.release(); await start;
+  h.session.packet(new Uint8Array([1])); timeout();
+  assert.equal(h.bridge.continuousSource, 'glasses', 'audio came since the last look');
+  timeout();
+  assert.equal(h.bridge.continuousSource, null); assert.equal(states.at(-1).notListening, 'finishing');
+  h.event({ kind: 'ended', message: 'Ready to send' });
+  h.clouds[0].options.onTranscript({ text: 'Half a thought', isFinal: true });
+  assert.equal(h.text.at(-1).text, 'Half a thought');
+  assert.match(states.at(-1).status, /No microphone audio/); assert.equal(states.at(-1).notListening, 'failed'); assert.equal(ends, 1);
 });

@@ -1,4 +1,5 @@
 #import "FaceclawSpeech.h"
+#import "FaceclawAppName.h"
 #import "FaceclawLc3Decoder.h"
 #import "FaceclawSpeechTranscript.h"
 #import <FaceclawKit/FaceclawKit.h>
@@ -75,11 +76,11 @@ static NSData *resampleToPcm(AVAudioConverter *converter, AVAudioPCMBuffer *inpu
 - (NSString *)startWithEndpointing:(BOOL)endpointing phone:(BOOL)phone pcm:(BOOL)pcm {
     [self cancel];
     if (phone && [FaceclawSpeech microphoneAuthorizationStatus] != AVAuthorizationStatusAuthorized)
-        return @"Allow Microphone access for Faceclaw in iPhone Settings.";
+        return @"Allow Microphone access for " FACECLAW_APP_NAME @" in iPhone Settings.";
     NSString *language = NSLocale.preferredLanguages.firstObject ?: @"en-US";
     if (!pcm) {
         if (SFSpeechRecognizer.authorizationStatus != SFSpeechRecognizerAuthorizationStatusAuthorized)
-            return @"Allow Speech Recognition for Faceclaw in iPhone Settings.";
+            return @"Allow Speech Recognition for " FACECLAW_APP_NAME @" in iPhone Settings.";
         self.recognizer = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:language]];
         if (!self.recognizer.supportsOnDeviceRecognition)
             return [NSString stringWithFormat:@"On-device speech is unavailable for %@. Enable Dictation for that language in iPhone Settings → General → Keyboard, then retry.", language];

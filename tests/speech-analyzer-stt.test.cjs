@@ -54,7 +54,8 @@ test('starts in the requested language and reports readiness as a provider would
   assert.equal(h.native.language, 'es');
   h.native.emit({ kind: 'status', message: 'Downloading on-device speech model… 40%' });
   h.native.emit({ kind: 'ready', locale: 'es_ES' });
-  assert.deepEqual(h.statuses, ['Downloading on-device speech model… 40%', 'Listening (on-device)...']);
+  // Listening from the start: audio is kept while the model loads.
+  assert.deepEqual(h.statuses, ['Listening (on-device)...', 'Downloading on-device speech model… 40%', 'Listening (on-device)...']);
   assert.equal(h.ready(), 1);
 });
 
@@ -159,4 +160,101 @@ test('the wrapped client holds audio until the model is ready, then streams it',
   assert.deepEqual(native.pcm, [[1, 0, 2, 0], [3, 0]]);
   wrapped.stop();
   assert.equal(native.cancelled, 1);
+});
+
+/** A result of the quicker run; finals carry word times. */
+const live = (text, start, words) => ({ kind: 'live', text, final: Boolean(words), start, end: null,
+  words: (words ?? []).map(([word, from, to]) => ({ text: word, start: from, end: to })) });
+const shown = h => h.events.at(-1).text;
+
+// Shortened from a recording of both runs on macOS 27.2: their word times differ by up to 0.4 s.
+test('the quicker run is shown at once and gives way to the accurate text, no word twice or lost', () => {
+  const h = client();
+  h.native.emit({ kind: 'ready', locale: 'en_US' });
+  h.native.emit(live('had a new', 0));
+  assert.deepEqual(h.events, [{ text: 'had a new', isFinal: false }]);
+  h.native.emit(live('had a new endpoint as JSON.', 0, [['had', 0.06, 0.36], ['a', 0.36, 0.48], ['new', 0.48, 0.6], ['endpoint', 0.6, 1.14], ['as', 3.3, 3.48], ['JSON.', 3.48, 4.86]]));
+  assert.equal(shown(h), 'had a new endpoint as JSON.');
+  h.native.emit(live(' Remind me to', 4.92));
+  assert.equal(shown(h), 'had a new endpoint as JSON. Remind me to');
+  h.native.emit(result('Add a new endpoint as JSON.', true, 0, 4.56, 4.44));
+  assert.equal(shown(h), 'Add a new endpoint as JSON. Remind me to');
+  // The accurate run settles the second sentence while the quicker one is still revising it.
+  h.native.emit(live(' Remind me to call my dentist', 4.92));
+  h.native.emit(result(' Remind me to call', true, 6.3, 7.4, 7.3));
+  assert.equal(shown(h), 'Add a new endpoint as JSON. Remind me to call my dentist');
+  assert.equal(finals(h).length, 0);
+  h.c.finish();
+  h.native.emit(result(' my dentist.', true, 7.4, 8.1, 8));
+  h.native.emit({ kind: 'finished' });
+  assert.deepEqual(finals(h), [{ text: 'Add a new endpoint as JSON. Remind me to call my dentist.', isFinal: true }]);
+});
+
+test('live text that never settled is still the result, and leftovers of settled speech are not', () => {
+  const unsettled = client();
+  unsettled.native.emit(live('Yes', 0));
+  unsettled.native.emit({ kind: 'finished' });
+  assert.deepEqual(finals(unsettled), [{ text: 'Yes', isFinal: true }]);
+  const settled = client();
+  settled.native.emit(live('Yes no', 0));
+  settled.native.emit(result('Yes', true, 0, 0.5));
+  settled.native.emit({ kind: 'finished' });
+  assert.deepEqual(finals(settled), [{ text: 'Yes', isFinal: true }]);
+});
+
+test('when the quicker run fails, the accurate one\'s provisional text takes over', () => {
+  const h = client();
+  h.native.emit(live('Yes no', 0));
+  h.native.emit(result('Yes, now', false, 0, 4));
+  assert.equal(shown(h), 'Yes, now');
+  h.native.emit(result('Yes, now', true, 0, 4));
+  assert.equal(shown(h), 'Yes, now');
+});
+
+// Confidences as measured with FaceclawSpeechAnalyzer.swift on macOS 27.2, synthesized speech.
+const spoken = (language, text, confidence, end) => ({ kind: 'transcript', text, final: true, start: 0, end, speechEnd: end, language, confidence });
+
+test('of two languages listened for, the one heard with more confidence is kept', () => {
+  const h = client('ru,en');
+  assert.equal(h.native.language, 'ru,en');
+  h.native.emit({ kind: 'transcript', text: 'Доброе', final: false, language: 'ru', confidence: null });
+  h.native.emit({ kind: 'transcript', text: 'Dob', final: false, language: 'en', confidence: null });
+  assert.deepEqual(h.events, [{ text: '…', isFinal: false }], 'only that something is being said, once');
+  h.native.emit(spoken('en', 'Dobroye utro', 0.34, 2.1));
+  h.native.emit(spoken('ru', 'Доброе утро', 0.85, 2));
+  h.native.emit(spoken('ru', 'Гуд морнинг', 0.27, 5));
+  h.native.emit(spoken('en', 'Good morning', 0.95, 5.1));
+  assert.deepEqual(h.events.slice(1), [
+    { text: '', isFinal: false },
+    { text: 'Доброе утро', language: 'ru', isFinal: true, paragraphBreakAfter: true },
+    { text: 'Good morning', language: 'en', isFinal: true, paragraphBreakAfter: true },
+  ]);
+});
+
+test('a sure one waits only so long for the other, whose late version is dropped', () => {
+  const { SpeechAnalyzerSttClient, timers } = load();
+  const events = [];
+  const c = new SpeechAnalyzerSttClient({ apiKey: '', language: 'fr,en', onTranscript: event => events.push(event.text), onStatus() {}, onError() {} });
+  c.start();
+  const native = FakeAnalyzer.instances[0];
+  native.emit(spoken('fr', 'Bonjour à tous', 0.9, 3));
+  assert.deepEqual(events, []);
+  for (const run of [...timers]) run();
+  assert.deepEqual(events, ['Bonjour à tous']);
+  native.emit(spoken('en', 'Bone jaw to', 0.4, 3.2));
+  assert.deepEqual(events, ['Bonjour à tous']);
+});
+
+test('noise that no transcriber is confident of adds nothing, and the end leaves no dots behind', () => {
+  const h = client('ru,en');
+  h.native.emit({ kind: 'transcript', text: 'hm', final: false, language: 'en', confidence: null });
+  h.native.emit(spoken('en', '.', null, 1));
+  h.native.emit(spoken('ru', 'ну', 0.1, 1));
+  h.c.finish();
+  h.native.emit({ kind: 'finished' });
+  assert.deepEqual(h.events, [{ text: '…', isFinal: false }, { text: '', isFinal: false }, { text: '', isFinal: true }]);
+});
+
+test('words of another language in the one spoken need no transcriber of their own', () => {
+  assert.equal(client('no+en').native.language, 'nb', "by Apple's code");
 });

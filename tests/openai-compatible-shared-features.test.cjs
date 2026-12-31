@@ -34,7 +34,7 @@ function sharedEnv() {
     '../../prompts': {
       CALCULATOR_REWRITE_SYSTEM_PROMPT: 'calculator system',
       buildCalculatorRewriteUserMessage: spoken => `rewrite: ${spoken}`,
-      TRANSLATE_SYSTEM_PROMPT: 'translate system',
+      translateSystemPrompt: () => 'translate system',
       buildTranslateUserMessage: speech => `translate: ${speech}`,
     },
   });
@@ -78,8 +78,8 @@ test('Translate resolves and streams through the compatible provider without cha
   assert.equal(options.model, 'compatible-model');
   assert.equal(options.maxTokens, 1024);
   assert.equal(options.messages[0].content, 'translate: Hola');
-  options.onTextDelta('Hello', '<english>Hello</english>');
-  options.onDone({ text: '<english>Hello</english>', content: [], stopReason: 'end_turn' });
+  options.onTextDelta('Hello', '<translation>Hello</translation>');
+  options.onDone({ text: '<translation>Hello</translation>', content: [], stopReason: 'end_turn' });
   assert.deepEqual(progress, ['Hello']);
   assert.deepEqual(answers, ['Hello']);
   assert.deepEqual(errors, []);

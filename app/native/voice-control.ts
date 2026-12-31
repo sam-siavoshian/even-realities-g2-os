@@ -1,11 +1,12 @@
 import { Utils } from "@nativescript/core";
 
 import { type CloudSttTranscriptEvent, CloudSttClient, toJavaBytes } from "./cloud-stt";
-import { createCloudSttClient, transcriptionKey } from "./cloud-stt-provider";
+import { createCloudSttClient, transcriptionFor, transcriptionKey, type Transcription } from "./cloud-stt-provider";
 import { newRecordingPath } from "./mic-recording";
 import { SpeechPauseDetector } from "./speech-pause";
 import { toUint8Array } from "../util/array-util";
 import { pcmLevel } from "../util/audio-level";
+import { APP_NAME } from "../version";
 
 declare const com: any;
 
@@ -18,6 +19,12 @@ export type VoiceControlState = {
    * prompt, and after an error, so a dialog must not claim to be listening.
    */
   listening: boolean;
+  /**
+   * What a capture that isn't listening is doing, where the platform says
+   * (iOS): on its way, transcribing its last audio, or ended by the problem
+   * `status` names.
+   */
+  notListening?: "starting" | "finishing" | "failed";
   /**
    * Longer guidance to show in place of the (still empty) transcript, e.g.
    * what the user has to do on the phone. Empty when there is nothing to say.
@@ -127,6 +134,8 @@ export type VoiceEventSource = {
   onMicLevel(listener: (level: number) => void): () => void;
   readonly recording: boolean;
   readonly recordingFailed: boolean;
+  /** What the running capture really transcribes with, whoever asked for it; null when none runs. */
+  readonly transcription: Transcription | null;
 };
 
 /** Who currently wants the mic running. */
@@ -253,7 +262,7 @@ export class FaceclawVoiceControlBridge {
   reportPermissionDenied(): void {
     this.setStatus(
       "Microphone access denied.",
-      "Enable the microphone for Faceclaw in the phone's app settings, then try again.",
+      `Enable the microphone for ${APP_NAME} in the phone's app settings, then try again.`,
     );
   }
 
@@ -278,6 +287,11 @@ export class FaceclawVoiceControlBridge {
       ? this.nativeCaptureFinished : undefined;
     this.releaseCapture("ptt", true);
     return finished;
+  }
+
+  /** Drop push-to-talk without waiting for its transcript. A continuous capture it shared goes on. */
+  cancelPushToTalk(): void {
+    this.releaseCapture("ptt", false);
   }
 
   /** Begin continuous capture (Transcribe): the mic stays on until released. */
@@ -670,6 +684,11 @@ export class FaceclawVoiceControlBridge {
   /** Whether a capture is parked waiting for a session to come back. */
   hasSuspendedCapture(): boolean {
     return this.suspendedHolders.size > 0 || this.suspendedRaw;
+  }
+
+  /** See VoiceEventSource. */
+  get transcription(): Transcription | null {
+    return this.captureHolders.size > 0 && this.streamOptions ? transcriptionFor(this.streamOptions) : null;
   }
 
   /** Whether `holder` holds the mic, including across a session outage. */

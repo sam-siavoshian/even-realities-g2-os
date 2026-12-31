@@ -38,6 +38,7 @@ import {
   translateEnabledSetting,
   wearerCommandsOnlySetting,
 } from "./mic-settings";
+import { APP_NAME } from "../../version";
 
 export const MICROPHONES_WINDOW_ID = "microphones";
 export const MICROPHONES_SURFACE_ID = "window:microphones";
@@ -159,7 +160,7 @@ function micSetupMenu(): MenuLayer {
               "Array status",
               micControlSupported()
                 ? `${describe("Left", left)}\n${describe("Right", right)}\n${consistency}`
-                : "Mic-control is disabled. Turn on Settings > Developer > Use microphone control to control the four mics individually; while it is off the glasses stream one mixed channel with a firmware-computed direction of arrival.",
+                : "Mic-control is off: the glasses stream one mixed channel with a firmware-computed direction of arrival.",
             ),
           );
         },
@@ -404,12 +405,12 @@ function storageMenu(): MenuLayer {
       {
         label: "Review on phone",
         description:
-          "Saved conversations, transcripts, speakers, and recordings are reviewed in the Faceclaw phone app: Conversations in the top-right menu.",
+          `Saved conversations, transcripts, speakers, and recordings are reviewed in the ${APP_NAME} phone app: Conversations in the top-right menu.`,
         onSelect: (ctx) => {
           ctx.stack.push(
             new TextPageLayer(
               "Review on phone",
-              "Open the Faceclaw app on your phone and choose Conversations from the top-right menu to search captions, filter by speaker, play linked recordings, rename/merge speakers, re-diarize sessions, and see the tone/sentiment graph of each conversation.",
+              `Open the ${APP_NAME} app on your phone and choose Conversations from the top-right menu to search captions, filter by speaker, play linked recordings, rename/merge speakers, re-diarize sessions, and see the tone/sentiment graph of each conversation.`,
             ),
           );
         },

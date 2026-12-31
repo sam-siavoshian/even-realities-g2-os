@@ -1,3 +1,4 @@
+import { isSpokenLanguage, parseSpokenRequest, singleSpokenLanguage, SPOKEN_LANGUAGE_CODES, SPOKEN_LANGUAGES } from "../speech/languages";
 import { CLOUD_STT_SAMPLE_RATE, type CloudSttClient, type CloudSttOptions } from "./cloud-stt";
 
 /**
@@ -16,7 +17,7 @@ export type WhisperServerConfig = {
   baseUrl: string;
   /** Model id to request; empty uses the first one the server lists. */
   model: string;
-  /** ISO-639-1 language code; empty lets Whisper detect it. */
+  /** Language or languages to expect (speech/languages.ts, SpokenRequest); empty lets Whisper detect it. */
   language: string;
 };
 
@@ -87,6 +88,8 @@ export class WhisperServerSttClient implements CloudSttClient {
   private model: string;
   private ready = false;
   private closed = false;
+  /** Whether the server can say which language it heard. */
+  private namesLanguage = true;
   private readonly segments: Segment[] = [];
 
   constructor(
@@ -297,8 +300,25 @@ export class WhisperServerSttClient implements CloudSttClient {
   }
 
   private async transcribe(segment: Segment, bytes: number, timeoutMs: number): Promise<string> {
-    const fields: Record<string, string> = { model: this.model, response_format: "json", temperature: "0" };
-    const language = this.config.language.trim().toLowerCase();
+    const single = singleSpokenLanguage(this.config.language);
+    const { languages } = parseSpokenRequest(this.config.language);
+    if (single || !languages.length || !this.namesLanguage) return parseTranscript(await this.request(segment, bytes, timeoutMs, single));
+    // Whisper finds out which one is spoken, but not among how few: anything
+    // else it takes short or noisy speech for is transcribed again as the first.
+    let body: string;
+    try {
+      body = await this.request(segment, bytes, timeoutMs, "", true);
+    } catch (error) {
+      if (!(error instanceof WhisperRequestError)) throw error;
+      this.namesLanguage = false;
+      return parseTranscript(await this.request(segment, bytes, timeoutMs, ""));
+    }
+    const heard = parseHeardLanguage(body);
+    return parseTranscript(!heard || languages.includes(heard) ? body : await this.request(segment, bytes, timeoutMs, languages[0]!));
+  }
+
+  private async request(segment: Segment, bytes: number, timeoutMs: number, language: string, nameLanguage = false): Promise<string> {
+    const fields: Record<string, string> = { model: this.model, response_format: nameLanguage ? "verbose_json" : "json", temperature: "0" };
     if (language) fields.language = language;
     const boundary = `faceclaw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     const body = multipartBody(boundary, fields, wavFile(segment.chunks, bytes));
@@ -313,9 +333,10 @@ export class WhisperServerSttClient implements CloudSttClient {
       throw new WhisperAuthError(`Whisper server rejected the key (${response.status}).`);
     }
     if (response.status < 200 || response.status >= 300) {
-      throw new Error(`HTTP ${response.status}: ${response.text.slice(0, 200)}`);
+      const message = `HTTP ${response.status}: ${response.text.slice(0, 200)}`;
+      throw response.status === 400 || response.status === 422 ? new WhisperRequestError(message) : new Error(message);
     }
-    return parseTranscript(response.text);
+    return response.text;
   }
 
   private authHeaders(): Record<string, string> {
@@ -325,6 +346,22 @@ export class WhisperServerSttClient implements CloudSttClient {
 }
 
 class WhisperAuthError extends Error {}
+/** The server doesn't take the request as it was made. */
+class WhisperRequestError extends Error {}
+
+/** Whisper's name for a language where it isn't the one in SPOKEN_LANGUAGES. */
+const WHISPER_LANGUAGE_NAMES: Record<string, string> = { persian: "fa" };
+
+/** The language (ISO 639-1) a verbose_json response names, by code or in English; "" when it doesn't. */
+export function parseHeardLanguage(body: string): string {
+  try {
+    const value = String(JSON.parse(body)?.language ?? "").trim().toLowerCase();
+    return isSpokenLanguage(value) ? value
+      : WHISPER_LANGUAGE_NAMES[value] ?? SPOKEN_LANGUAGE_CODES.find((code) => SPOKEN_LANGUAGES[code].name.toLowerCase() === value) ?? value;
+  } catch {
+    return "";
+  }
+}
 
 /** The transcript from a JSON response; tolerates servers that send plain text. */
 export function parseTranscript(body: string): string {

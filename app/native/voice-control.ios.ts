@@ -1,10 +1,11 @@
 import type { VoiceControlState, VoiceTranscriptEvent } from './voice-control'
 import type { CloudSttTranscriptEvent } from './cloud-stt'
 import type { ReconnectingSttClient } from './reconnecting-stt'
-import { createCloudSttClient, usesCloudStt, type VoiceProviderSelection } from './cloud-stt-provider'
-import { createSpeechAnalyzerClient, speechAnalyzerSupported } from './speech-analyzer-stt.ios'
+import { createCloudSttClient, transcriptionFor, usesCloudStt, type Transcription, type VoiceProviderSelection } from './cloud-stt-provider'
+import { checkSpeechAnalyzerModel, createSpeechAnalyzerClient, speechAnalyzerReady, speechAnalyzerSupported } from './speech-analyzer-stt.ios'
 import { MicRecorder } from './mic-recorder.ios'
 import { pcmLevel } from '../util/audio-level'
+import { APP_NAME } from '../version'
 
 declare const FaceclawSpeech: any
 export type IosMicrophoneSession = {
@@ -12,6 +13,13 @@ export type IosMicrophoneSession = {
 }
 /** How long a cloud provider gets, after the last audio, to send its final transcript. */
 const CLOUD_FINAL_TIMEOUT_MS = 5000
+/** Glasses audio comes every 50 ms while the microphone is on; none for this long means it isn't. */
+const AUDIO_TIMEOUT_MS = 5000
+const READY_STATUS = 'Voice input ready.'
+const STARTING_STATUS = 'Starting microphone...'
+const LISTENING_STATUS = 'Listening...'
+/** FaceclawSpeech's message (FaceclawSpeech.m, complete:) for a dictation that ended without a problem. */
+const ENDED_STATUS = 'Ready to send'
 /** Retries of a failed raw-tap start (a new session's display path is usually still coming up). */
 const RAW_RETRY_MS = 3000
 const RAW_RETRY_LIMIT = 5
@@ -22,7 +30,8 @@ const RAW_RETRY_LIMIT = 5
  * Continuous capture (Transcribe, Teleprompter) runs on the PCM capture, which
  * is open-ended and has pauses commit its segments, so it needs a cloud
  * provider or, on-device, SpeechAnalyzer (iOS 26+): FaceclawSpeech's
- * recognizer only handles short dictations. When the session or the app
+ * recognizer only handles short dictations. Those use SpeechAnalyzer too once
+ * its model is on the phone, as it gets more words right. When the session or the app
  * lifecycle cuts one short it is drained, not discarded; restarting it is the
  * controller's call.
  */
@@ -32,7 +41,12 @@ export class IosVoiceControlBridge {
   private readonly transcripts = new Set<(event: VoiceTranscriptEvent) => void>()
   private readonly ends = new Set<() => void>()
   private readonly levels = new Set<(level: number) => void>()
-  private status = 'Voice input ready.'
+  private status = READY_STATUS
+  // The last capture ended with a problem, which the status names.
+  private failed = false
+  // The current capture's audio has begun to arrive; until then the recognizer's own status waits in heldStatus.
+  private hearing = false
+  private heldStatus = LISTENING_STATUS
   private generation = 0
   private session: IosMicrophoneSession | null = null
   private source: 'glasses' | 'phone' | null = null
@@ -43,13 +57,18 @@ export class IosVoiceControlBridge {
   private audioTimer: ReturnType<typeof setTimeout> | null = null
   private packets = 0
   private log: (message: string) => void = () => {}
-  // Non-null while a PCM transcriber (a cloud provider, or SpeechAnalyzer for
-  // on-device continuous capture) owns the transcript; FaceclawSpeech then
+  // Non-null while a PCM transcriber (a cloud provider, or SpeechAnalyzer) owns the transcript; FaceclawSpeech then
   // only supplies PCM. cloudEndStatus is set once the audio has ended and the
   // provider was asked to finalize; it is the status shown when it does.
   private cloud: ReconnectingSttClient | null = null
+  private transcribing: Transcription | null = null
   // What transcribes the current capture, for the log.
   private recognition = 'on-device'
+  // When a PCM transcriber's capture started, until its first text is logged; and when its audio ended.
+  private cloudStartedAt: number | null = null
+  private cloudEndedAt = 0
+  // SpeechAnalyzer failed a dictation: later ones go to FaceclawSpeech's recognizer.
+  private analyzerFailed = false
   private cloudEndStatus: string | null = null
   private cloudTimer: ReturnType<typeof setTimeout> | null = null
   // Open-ended capture: runs until stopContinuousCapture, and push-to-talk
@@ -82,7 +101,7 @@ export class IosVoiceControlBridge {
   private rawLog: (message: string) => void = () => {}
 
   onStatus(listener: (state: VoiceControlState) => void): () => void {
-    this.statuses.add(listener); listener({ status: this.status, listening: this.capturing, detail: '' }); return () => { this.statuses.delete(listener) }
+    this.statuses.add(listener); listener(this.state()); return () => { this.statuses.delete(listener) }
   }
   onTranscript(listener: (event: VoiceTranscriptEvent) => void): () => void {
     this.transcripts.add(listener); return () => { this.transcripts.delete(listener) }
@@ -91,7 +110,25 @@ export class IosVoiceControlBridge {
   onSpeechPause(_listener: () => void): () => void { return () => {} }
   /** The mic level (see pcmLevel) of each PCM chunk; only cloud captures and the raw tap supply PCM. */
   onMicLevel(listener: (level: number) => void): () => void { this.levels.add(listener); return () => { this.levels.delete(listener) } }
-  private setStatus(status: string): void { this.status = status; for (const fn of [...this.statuses]) fn({ status, listening: this.capturing, detail: '' }) }
+  private state(): VoiceControlState {
+    const notListening = this.capturing ? this.hearing ? undefined : 'starting' : this.finalizing ? 'finishing' : this.failed ? 'failed' : undefined
+    return { status: this.status, listening: this.capturing && this.hearing, detail: '', ...(notListening ? { notListening } : {}) }
+  }
+  private setStatus(status: string): void { this.status = status; for (const fn of [...this.statuses]) fn(this.state()) }
+  /** What the recognizer says it is doing. It is ready before the microphone is, so words said until then would be lost. */
+  private setRecognizerStatus(status: string): void {
+    if (this.capturing && !this.hearing) this.heldStatus = status
+    else this.setStatus(status)
+  }
+  /** Audio is arriving: from here on what is said is heard. */
+  private startHearing(): void { this.hearing = true; this.setStatus(this.heldStatus) }
+  /** End the capture with a problem, named by `message`. */
+  private fail(message: string): void { this.stop(); this.failed = true; this.setStatus(message); this.emitEnd() }
+  /** Why a wanted continuous capture can't start yet. */
+  announce(status: string): void {
+    if (this.capturing || this.finalizing || status === this.status) return
+    this.failed = false; this.setStatus(status)
+  }
   private ensureNative(): any {
     if (!this.native) {
       this.native = FaceclawSpeech.new()
@@ -111,21 +148,23 @@ export class IosVoiceControlBridge {
     if (!usesCloudStt(voice)) {
       let status = FaceclawSpeech.authorizationStatus()
       if (status === 0) {
-        if (!foreground) { this.setStatus('Open Faceclaw on the phone once to allow Speech Recognition.'); return false }
+        if (!foreground) { this.setStatus(`Open ${APP_NAME} on the phone once to allow Speech Recognition.`); return false }
         status = await new Promise<number>(resolve => FaceclawSpeech.requestAuthorization(resolve))
       }
-      if (status !== 3) { this.setStatus('Allow Speech Recognition for Faceclaw in iPhone Settings.'); return false }
+      if (status !== 3) { this.setStatus(`Allow Speech Recognition for ${APP_NAME} in iPhone Settings.`); return false }
     }
     if (usePhoneMic) {
       let microphoneStatus = FaceclawSpeech.microphoneAuthorizationStatus()
       if (microphoneStatus === 0) {
-        if (!foreground) { this.setStatus('Open Faceclaw on the phone to allow microphone access.'); return false }
+        if (!foreground) { this.setStatus(`Open ${APP_NAME} on the phone to allow microphone access.`); return false }
         microphoneStatus = await new Promise<number>(resolve => FaceclawSpeech.requestMicrophoneAuthorization(resolve))
       }
-      if (microphoneStatus !== 3) { this.setStatus('Allow Microphone access for Faceclaw in iPhone Settings.'); return false }
+      if (microphoneStatus !== 3) { this.setStatus(`Allow Microphone access for ${APP_NAME} in iPhone Settings.`); return false }
     }
     return true
   }
+  /** At launch: find out whether dictation can use SpeechAnalyzer, without downloading anything. */
+  warmUp(voice: VoiceProviderSelection): void { if (!usesCloudStt(voice)) checkSpeechAnalyzerModel(voice.language, false) }
   get statusText(): string { return this.status }
   async startGlassesCapture(session: IosMicrophoneSession, voice: VoiceProviderSelection, log: (message: string) => void, endpointing = false, continuous = false): Promise<void> {
     if (this.joinsContinuous(continuous)) return
@@ -137,26 +176,35 @@ export class IosVoiceControlBridge {
     this.log = log; this.source = 'glasses'; this.session = session; this.packets = 0; this.capturing = true
     this.completion = new Promise(resolve => { this.resolveCompletion = resolve })
     const startError = this.startNative(voice, endpointing, false)
-    if (startError) { this.stop(); this.setStatus(startError); this.emitEnd(); return }
+    if (startError) { this.fail(startError); return }
+    this.setStatus(STARTING_STATUS)
     try {
       await session.setMicrophone(true, packet => {
         if (generation !== this.generation || !this.capturing) return
-        this.packets++
+        if (!this.packets++) this.startHearing()
         const copy = new Uint8Array(packet)
         this.native.acceptPacket(NSData.dataWithBytesLength(interop.handleof(copy.buffer), copy.byteLength))
       })
       if (generation !== this.generation || !this.capturing) return
       log(`Voice: glasses microphone enabled; using ${this.recognition} recognition`)
-      this.audioTimer = setTimeout(() => {
-        this.audioTimer = null
-        if (generation === this.generation && this.capturing && !this.packets) {
-          this.stop(); this.setStatus('No microphone audio received. Reconnect the glasses and try again.'); this.emitEnd()
-        }
-      }, 5000)
+      this.watchAudio()
     } catch (error) {
       if (generation !== this.generation) return
-      this.stop(); this.setStatus(error instanceof Error ? error.message : String(error)); this.emitEnd()
+      this.fail(error instanceof Error ? error.message : String(error))
     }
+  }
+  /** Notice when the glasses send no audio, or stop sending it, instead of listening to nothing. */
+  private watchAudio(): void {
+    const generation = this.generation, packets = this.packets
+    this.audioTimer = setTimeout(() => {
+      this.audioTimer = null
+      if (generation !== this.generation || !this.capturing) return
+      if (this.packets !== packets) { this.watchAudio(); return }
+      this.log(`Voice: no audio for ${AUDIO_TIMEOUT_MS} ms after ${packets} packets`)
+      const message = 'No microphone audio received. Reconnect the glasses and try again.'
+      // What was heard before it stopped is still worth transcribing.
+      if (packets) { this.failed = true; void this.finalizeCapture(message) } else this.fail(message)
+    }, AUDIO_TIMEOUT_MS)
   }
   async startPhoneCapture(voice: VoiceProviderSelection, log: (message: string) => void, endpointing = false, continuous = false): Promise<void> {
     if (this.joinsContinuous(continuous)) return
@@ -166,45 +214,53 @@ export class IosVoiceControlBridge {
     this.log = log; this.source = 'phone'; this.capturing = true
     this.completion = new Promise(resolve => { this.resolveCompletion = resolve })
     const error = this.startNative(voice, endpointing, true)
-    if (error) { this.stop(); this.setStatus(error); this.emitEnd(); return }
+    if (error) { this.fail(error); return }
+    this.startHearing()
     log(`Voice: phone default microphone enabled; using ${this.recognition} recognition`)
   }
   /** Starts the native capture for the chosen provider; returns an actionable error, or ''. */
   private startNative(voice: VoiceProviderSelection, endpointing: boolean, phone: boolean): string {
     const native = this.ensureNative()
+    this.transcribing = transcriptionFor(voice)
     const generation = this.generation
     const current = () => generation === this.generation
     const options = {
       language: voice.language,
       onTranscript: (event: CloudSttTranscriptEvent) => { if (current()) this.receiveCloudTranscript(event) },
-      onStatus: (status: string) => { if (current()) this.setStatus(status) },
-      onError: (message: string) => { if (current()) { this.stop(); this.setStatus(message); this.emitEnd() } },
+      onStatus: (status: string) => { if (current()) this.setRecognizerStatus(status) },
+      onError: (message: string) => { if (current()) this.fail(message) },
     }
+    this.heldStatus = LISTENING_STATUS
     const continuous = () => this.continuous
     let cloud = createCloudSttClient(voice, options, continuous)
     this.recognition = cloud ? 'cloud' : 'on-device'
-    // Continuous capture outlasts FaceclawSpeech's recognizer; SpeechAnalyzer takes the PCM instead.
-    if (!cloud && this.continuous && speechAnalyzerSupported()) {
-      cloud = createSpeechAnalyzerClient(options, continuous)
+    // SpeechAnalyzer takes the PCM: always for continuous capture, which outlasts FaceclawSpeech's
+    // recognizer, and for a dictation when that needn't wait for the model's download.
+    if (!cloud && (this.continuous ? speechAnalyzerSupported() : speechAnalyzerReady() && !this.analyzerFailed)) {
+      const onError = (message: string) => { if (current() && !this.continuous) this.analyzerFailed = true; options.onError(message) }
+      cloud = createSpeechAnalyzerClient({ ...options, onError }, continuous)
       this.recognition = 'on-device (SpeechAnalyzer)'
-    }
+    } else if (!cloud) checkSpeechAnalyzerModel(voice.language, true)
     if (!cloud) return String((phone ? native.startPhoneWithEndpointing(endpointing) : native.startWithEndpointing(endpointing)) ?? '')
     const error = String(native.startPcmCaptureWithEndpointingPhone(endpointing, phone) ?? '')
     if (error) return error
     this.cloud = cloud
+    this.cloudStartedAt = Date.now()
     cloud.start()
     return ''
   }
   stopPhoneCapture(): void {
     if (this.source !== 'phone') return
-    if (this.continuous) { if (this.capturing) void this.finalizeCapture('Paused while Faceclaw is in the background.'); return }
-    this.stop(); this.setStatus('Phone voice input stopped.'); this.emitEnd()
+    if (this.continuous) { if (this.capturing) void this.finalizeCapture(`Paused while ${APP_NAME} is in the background.`); return }
+    this.fail('Phone voice input stopped.')
   }
   /**
    * Whether continuous capture can run with this provider: a cloud one, or
    * on-device with SpeechAnalyzer (FaceclawSpeech's recognizer can't).
    */
   supportsContinuous(voice: VoiceProviderSelection): boolean { return usesCloudStt(voice) || speechAnalyzerSupported() }
+  /** What the running capture really transcribes with, whoever asked for it; null when none is listening. */
+  get transcription(): Transcription | null { return this.capturing ? this.transcribing : null }
   get continuousActive(): boolean { return this.continuous && (this.capturing || this.finalizing) }
   /** Where a listening continuous capture gets its audio; null when none is listening. */
   get continuousSource(): 'glasses' | 'phone' | null { return this.continuous && this.capturing ? this.source : null }
@@ -257,6 +313,14 @@ export class IosVoiceControlBridge {
     if (this.continuous) return Promise.resolve()
     return this.finalizeCapture()
   }
+  /** A push-to-talk capture in progress, or transcribing its last audio. */
+  get pushToTalkActive(): boolean { return !this.continuous && (this.capturing || this.finalizing) }
+  /** Drop push-to-talk, transcript and all. A continuous capture it shared goes on. */
+  cancelPushToTalk(): void {
+    if (!this.pushToTalkActive) return
+    this.log(`Voice: dictation closed while ${this.capturing ? 'listening' : 'transcribing'}`)
+    this.stop(); this.setStatus(READY_STATUS); this.emitEnd()
+  }
   private finalizeCapture(status: string | null = null): Promise<void> {
     const completion = this.completion
     if (!this.capturing) return completion
@@ -268,7 +332,7 @@ export class IosVoiceControlBridge {
   }
   stop(): void {
     ++this.generation
-    this.capturing = this.finalizing = this.continuous = false
+    this.capturing = this.finalizing = this.continuous = this.hearing = this.failed = false
     this.source = null; this.drainStatus = null
     this.clearAudioTimer(); this.releaseMicrophone(); this.native?.cancel()
     this.clearCloud()
@@ -283,7 +347,7 @@ export class IosVoiceControlBridge {
     continuousMessage = 'Glasses disconnected. Transcription resumes when they reconnect.'): void {
     if (this.source !== 'glasses' || !this.capturing && !this.finalizing) return
     if (this.continuous) { if (this.capturing) void this.finalizeCapture(continuousMessage); return }
-    this.stop(); this.setStatus(message); this.emitEnd()
+    this.fail(message)
   }
   /** Subscribe to the raw tap's decoded glasses PCM (16 kHz mono S16LE). */
   onRawPcm(listener: (pcm: Uint8Array) => void): () => void {
@@ -393,13 +457,14 @@ export class IosVoiceControlBridge {
   private finishCloud(status: string): void {
     this.capturing = false; this.finalizing = true
     this.cloudEndStatus = status
+    this.cloudEndedAt = Date.now()
     this.setStatus('Recognizing…')
     // Armed first: finish() can deliver the final synchronously.
     this.cloudTimer = setTimeout(() => this.completeCloud(), this.cloud?.finalTimeoutMs ?? CLOUD_FINAL_TIMEOUT_MS)
     this.cloud?.finish()
   }
   private completeCloud(): void {
-    const status = this.cloudEndStatus ?? 'Ready to send'
+    const status = this.cloudEndStatus ?? ENDED_STATUS
     this.clearCloud()
     this.capturing = this.finalizing = this.continuous = false
     this.finishCompletion()
@@ -407,6 +472,11 @@ export class IosVoiceControlBridge {
   }
   private receiveCloudTranscript(event: CloudSttTranscriptEvent): void {
     if (!this.capturing && !this.finalizing) return
+    if (this.cloudStartedAt !== null && event.text) {
+      this.log(`Voice: first text ${Date.now() - this.cloudStartedAt} ms after starting`)
+      this.cloudStartedAt = null
+    }
+    if (event.isFinal && this.cloudEndStatus !== null) this.log(`Voice: final transcript (${event.text.length} characters) ${Date.now() - this.cloudEndedAt} ms after the audio ended`)
     for (const fn of [...this.transcripts]) fn(event)
     // Push-to-talk commits once, so the first final after it is the last.
     // In continuous capture, earlier pause segments (paragraphBreakAfter) may still arrive.
@@ -425,7 +495,7 @@ export class IosVoiceControlBridge {
     if (event.kind === 'transcript') {
       this.log(`Voice: ${event.final ? 'final' : 'partial'} transcript (${event.text?.length ?? 0} characters)`)
       for (const fn of [...this.transcripts]) fn({ text: event.text ?? '', isFinal: !!event.final })
-    } else if (event.kind === 'status') this.setStatus(event.message ?? '')
+    } else if (event.kind === 'status') this.setRecognizerStatus(event.message ?? '')
     else if (event.kind === 'audio') {
       this.log(`Voice audio: ${event.seconds?.toFixed(1)}s, packets=${event.packets}, RMS=${event.rms?.toFixed(4)}, missing=${event.missing}, errors=${event.errors}`)
       // A cloud provider's own status (connecting, listening, reconnecting) stays up.
@@ -433,7 +503,8 @@ export class IosVoiceControlBridge {
     } else if (event.kind === 'finishing') {
       void this.stopPushToTalk(); this.emitEnd()
     } else if (event.kind === 'ended') {
-      const status = this.drainStatus ?? event.message ?? 'Ready to send'
+      const status = this.drainStatus ?? event.message ?? ENDED_STATUS
+      if (event.message && event.message !== ENDED_STATUS) this.failed = true
       this.source = null; this.drainStatus = null
       this.clearAudioTimer(); this.releaseMicrophone()
       if (this.cloud) { this.finishCloud(status); return }

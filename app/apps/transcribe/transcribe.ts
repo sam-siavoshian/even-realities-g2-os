@@ -1,18 +1,29 @@
 import { GrayImage } from "../../graphics/image";
+import { lineLeft } from "../../graphics/textwrap";
 import { getDefaultSmallFont } from "../../graphics/ui-fonts";
 import { lineStep } from "../../ui/metrics";
 import { MicLevelMeter, paintListeningHeader, RECORDING_FAILED_NOTICE } from "../../ui/listening-header";
 import { writeTextToDownloads } from "../../native/file-access";
-import { voiceControlBridge, type VoiceEventSource, type VoiceReplay } from "../../native/voice-control";
+import { voiceControlBridge, type VoiceControlState, type VoiceEventSource, type VoiceReplay } from "../../native/voice-control";
+import { listeningStatus } from "../../speech/engine";
 import { Layer, type LayerContext } from "../../ui/layers";
-import { type InputEvent } from "../../ui/gestures";
+import { GESTURE_CLICK, gestureHints, type InputEvent } from "../../ui/gestures";
 import { formatReplayTime } from "./replay-time";
 import { TranscriptModel, TranscriptScroll, transcriptLayout, wrapTranscribeText } from "./transcript-model";
+
+/** Starts and stops the live view's microphone capture. */
+export type TranscribeCapture = {
+  start: () => void;
+  stop: () => void;
+  /** A tap while the language chosen can't be transcribed (setLanguage): go back to one that can. */
+  leaveProblem?: () => void;
+};
 
 /**
  * Live transcription view. Continuous mic capture is owned by the app wrapper
  * (createTranscribeAppWindow); this layer accumulates the transcript, shows
- * it, and saves it to Downloads from the app menu.
+ * it, and saves it to Downloads from the app menu. A tap stops listening, or
+ * starts it when it isn't running, whatever the reason.
  *
  * Given a replay, it transcribes that recording instead of the microphone:
  * the header shows the position in the recording, a tap pauses and resumes,
@@ -22,6 +33,13 @@ export class TranscribeLayer implements Layer {
   private status = "Starting microphone...";
   private listening = false;
   private detail = "";
+  private notListening: VoiceControlState["notListening"];
+  /** The user stopped it here. Another window may still be listening. */
+  private stopped = false;
+  /** What to call what is listened for, how the capture was asked for it, and why it can't be if it can't. */
+  private languageName = "";
+  private language = "";
+  private languageProblem = "";
   private readonly transcript = new TranscriptModel();
   private readonly scroll = new TranscriptScroll();
   private readonly meter = new MicLevelMeter();
@@ -35,12 +53,14 @@ export class TranscribeLayer implements Layer {
   /**
    * `stamp` names the saved transcript, matching the session's audio
    * recording. `replay` is the recording to transcribe in place of the
-   * microphone; `replayName` is what to call it.
+   * microphone; `replayName` is what to call it. `capture` turns the
+   * microphone on and off.
    */
   constructor(
     private readonly stamp: string = transcriptTimestamp(),
     private readonly replay: VoiceReplay | null = null,
     private readonly replayName = "",
+    private readonly capture: TranscribeCapture | null = null,
   ) {
     this.source = replay ? replay.events : voiceControlBridge;
     if (replay) this.status = "Opening the recording...";
@@ -50,6 +70,8 @@ export class TranscribeLayer implements Layer {
   start(requestRender: () => void, isVisible: () => boolean): void {
     this.meter.start(requestRender, isVisible, this.source);
     this.unsubscribeTranscript = this.source.onTranscript((event) => {
+      // Once stopped, only the last words of this window's own capture still count.
+      if (this.stopped && this.notListening !== "finishing") return;
       this.transcript.accept(event);
       requestRender();
     });
@@ -61,7 +83,9 @@ export class TranscribeLayer implements Layer {
       this.status = state.status;
       this.listening = state.listening;
       this.detail = state.detail;
+      this.notListening = state.notListening;
       this.saveNotice = "";
+      if (this.capture && !this.isUnderWay()) this.keepLiveText();
       if (!subscribing) requestRender();
     });
     subscribing = false;
@@ -79,6 +103,56 @@ export class TranscribeLayer implements Layer {
         if (isVisible()) requestRender();
       });
     }
+  }
+
+  /** Turn the microphone on (again), for a tap or the app being opened. */
+  startListening(): void {
+    this.stopped = false;
+    this.capture?.start();
+  }
+
+  /** Name what is listened for (TranscriptionChoice.language) in the header, or say in `problem` why that can't be done. */
+  setLanguage(name: string, language: string, problem: string): void {
+    this.languageName = name;
+    this.language = language;
+    this.languageProblem = problem;
+  }
+
+  /** What is said from here on starts a line of its own. */
+  startParagraph(): void {
+    this.transcript.pause();
+  }
+
+  private stopListening(): void {
+    this.stopped = true;
+    this.capture?.stop();
+    if (this.notListening !== "finishing") this.keepLiveText();
+  }
+
+  /** Listening, about to, or transcribing the last audio. */
+  private isUnderWay(): boolean {
+    return this.listening || this.notListening === "starting" || this.notListening === "finishing" || /(\.\.\.|…)$/.test(this.status);
+  }
+
+  /** The capture ended without settling its last words: the next one mustn't replace them. */
+  private keepLiveText(): void {
+    this.transcript.accept({ text: "", isFinal: true });
+  }
+
+  /** The header's status for the microphone, and what a tap does about it. */
+  private liveStatus(): string {
+    if (this.languageProblem) return this.languageName;
+    const canStart = this.stopped || !this.isUnderWay();
+    const status = canStart ? "Stopped"
+      : this.languageName ? listeningStatus(this.status, this.languageName, this.language, this.source.transcription) : this.status;
+    if (!this.capture || (!canStart && !this.listening)) return status;
+    return `${status} · ${gestureHints([[GESTURE_CLICK, canStart ? "start" : "stop"]])}`;
+  }
+
+  /** Why nothing is being heard, when that isn't the user's doing. */
+  private problem(): string {
+    if (this.languageProblem) return this.languageProblem;
+    return this.replay || this.stopped || this.isUnderWay() ? "" : this.detail || this.status;
   }
 
   /** The header's status for a replay: where it is in the recording, and anything worth saying beside that. */
@@ -100,8 +174,8 @@ export class TranscribeLayer implements Layer {
     const replay = this.replay;
     const status = replay
       ? this.replayStatus(replay)
-      : this.source.recordingFailed ? RECORDING_FAILED_NOTICE : this.status;
-    const playing = !replay || replay.state === "playing";
+      : this.source.recordingFailed ? RECORDING_FAILED_NOTICE : this.liveStatus();
+    const playing = replay ? replay.state === "playing" : !this.stopped;
     const bodyTop = paintListeningHeader(
       image, font, "Transcribe", this.saveNotice || status, this.listening && playing ? this.meter : null, viewport.padding,
       this.source.recording,
@@ -109,13 +183,14 @@ export class TranscribeLayer implements Layer {
     const step = lineStep(font) + 2;
     const layout = transcriptLayout(viewport, bodyTop, font.lineHeight, step);
     const placeholder = replay ? `Replaying ${this.replayName}` : "Listening...";
-    const text = this.transcript.text || (this.listening ? placeholder : this.detail);
+    const text = [this.transcript.text, this.problem()].filter(Boolean).join("\n") ||
+      (this.listening && !this.stopped ? placeholder : this.stopped ? "" : this.detail);
     const wrapped = wrapTranscribeText((line) => font.measureText(line), text, layout.textWidth);
 
     const firstLine = this.scroll.layout(wrapped.length, layout.pageLines);
     for (let index = firstLine; index < Math.min(wrapped.length, firstLine + layout.drawnLines); index++) {
       const y = bodyTop + (index - firstLine) * step;
-      image.drawText(font, layout.textX, y, wrapped[index]!, 230);
+      image.drawText(font, lineLeft(font, wrapped[index]!, layout.textX, layout.textWidth), y, wrapped[index]!, 230);
     }
 
     if (wrapped.length > layout.pageLines) {
@@ -136,6 +211,16 @@ export class TranscribeLayer implements Layer {
     }
     if (event.type === "click" && this.replay) {
       this.replay.setPaused(this.replay.state === "playing");
+      ctx.actions.requestRender();
+      return;
+    }
+    if (event.type === "click" && this.languageProblem && this.capture?.leaveProblem) {
+      this.capture.leaveProblem();
+      return;
+    }
+    if (event.type === "click" && this.capture) {
+      if (this.listening && !this.stopped) this.stopListening();
+      else this.startListening();
       ctx.actions.requestRender();
       return;
     }

@@ -5,6 +5,9 @@ import { SpeechPauseDetector } from "./speech-pause";
 // duplicate words already shown. An extended outage drops the oldest audio.
 const MAX_PENDING_BYTES = 16000 * 2 * 10;
 
+/** How the status starts while a provider can't be reached and is being retried. */
+export const CONNECTION_LOST_STATUS = "Connection lost.";
+
 /** Owns retries and audio buffering independently of the provider protocol. */
 export class ReconnectingSttClient implements CloudSttClient {
   private client: CloudSttClient | null = null;
@@ -134,7 +137,7 @@ export class ReconnectingSttClient implements CloudSttClient {
       return;
     }
     const delay = Math.min(1000 * 2 ** Math.min(this.attempt++, 5), 30000);
-    this.options.onStatus(`Connection lost. Reconnecting in ${delay / 1000}s...`);
+    this.options.onStatus(`${CONNECTION_LOST_STATUS} Reconnecting in ${delay / 1000}s...`);
     this.retry = setTimeout(() => {
       this.retry = null;
       this.start();

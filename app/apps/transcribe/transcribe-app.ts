@@ -1,11 +1,23 @@
 import { imageFromAsciiArt, type GrayImage } from "../../graphics/image";
 import { voiceControlBridge } from "../../native/voice-control";
-import { enumSettingMenuItem, saveRecordingSetting, toggleSettingMenuItem } from "../../ui/dashboard-settings";
-import { type ContinuousCaptureOptions } from "../../ui/layers";
+import { enumSettingMenuItem, onAnySettingChanged, saveRecordingSetting, toggleSettingMenuItem } from "../../ui/dashboard-settings";
+import { type ContinuousCaptureOptions, type TranscriptionChoice } from "../../ui/layers";
 import { withRecordingIcon } from "../../ui/listening-header";
+import { cannotHear, chooseEngine, defaultLanguage, multilingualProvider, phoneEngine, serviceFailed } from "../../speech/engine";
+import { GESTURE_CLICK, gestureHints } from "../../ui/gestures";
+import { languageMenuItem } from "../../speech/language-menu";
 import { TimePickerLayer } from "./time-picker";
 import { TranscribeLayer, transcriptTimestamp } from "./transcribe";
-import { transcribeMicCount, transcribeMicsSetting } from "./transcribe-settings";
+import {
+  ANY_LANGUAGE,
+  setTranscribeLanguage,
+  transcribeLanguageSetting,
+  transcribeMicCount,
+  transcribeMicsSetting,
+  transcribeOtherLanguageSetting,
+  transcribeRequest,
+  type TranscribeLanguage,
+} from "./transcribe-settings";
 import {
   createInProcessWindow,
   YieldAtRootLayer,
@@ -13,6 +25,7 @@ import {
   type InProcessWindow,
 } from "../../ui/shell/in-process-window";
 import { shell } from "../../ui/shell/shell";
+import { voiceActivity } from "../../ui/shell/voice-activity";
 
 export const TRANSCRIBE_WINDOW_ID = "transcribe";
 export const TRANSCRIBE_SURFACE_ID = "window:transcribe";
@@ -53,19 +66,51 @@ export type TranscribeAppOptions = InProcessAppOptions & {
   stopContinuousVoiceCapture: () => void;
 };
 
+export type TranscribeAppWindow = InProcessWindow & {
+  /** Listen (again), as when the app is opened. Nothing changes while it does. */
+  startListening: () => void;
+};
+
 /**
  * The Transcribe app: live speech-to-text in its own window. While open it
- * holds continuous mic capture (so push-to-talk can share the stream) and
- * shows a microphone tray icon in the top bar.
+ * holds continuous mic capture (so push-to-talk can share the stream), unless
+ * stopped with a tap, and shows a microphone tray icon in the top bar.
  */
-export function createTranscribeAppWindow(options: TranscribeAppOptions): InProcessWindow {
+export function createTranscribeAppWindow(options: TranscribeAppOptions): TranscribeAppWindow {
   // One timestamp per session names both the audio recording and a saved transcript.
   const stamp = transcriptTimestamp();
-  const layer = new TranscribeLayer(stamp);
-  // At launch, and again when the Microphones setting changes: a running
-  // capture moves over to the microphones now asked for.
-  const startCapture = () =>
-    options.startContinuousVoiceCapture({ recordAs: `transcribe-${stamp}`, mics: transcribeMicCount() });
+  // Whether capture was asked for, and with it the mic tray icon.
+  let capturing = false;
+  let transcription: TranscriptionChoice | null = null;
+  // Nothing here understands the language chosen; asked again when a setting changes (a key put in).
+  let unheard = false;
+  const syncTrayIcon = () => shell.setTrayIcon(TRAY_ICON_ID, capturing ? micTrayIcon(voiceControlBridge.recording) : null);
+  const setCapturing = (next: boolean, engine = next ? chooseEngine(transcribeRequest()) : null) => {
+    // Without an engine that finds out the language, Automatic is the phone's own.
+    if (next && !engine && transcribeLanguageSetting.get() === ANY_LANGUAGE) engine = chooseEngine(transcribeRequest(defaultLanguage()));
+    transcription = engine;
+    unheard = next && !engine;
+    capturing = Boolean(engine);
+    const language = transcribeLanguageSetting.get();
+    layer.setLanguage(transcribeLanguageSetting.displayValue(), engine?.language ?? "",
+      unheard
+        ? `${cannotHear(language === ANY_LANGUAGE ? [] : [language])}\n\n${gestureHints([[GESTURE_CLICK, transcribeOtherLanguageSetting.displayValue()]])}`
+        : "");
+    if (engine) options.startContinuousVoiceCapture({ recordAs: `transcribe-${stamp}`, mics: transcribeMicCount(), transcription: engine });
+    else options.stopContinuousVoiceCapture();
+    syncTrayIcon();
+  };
+  const switchTo = (language: TranscribeLanguage) => {
+    setTranscribeLanguage(language);
+    layer.startParagraph();
+    layer.startListening();
+    app.requestRender();
+  };
+  const layer = new TranscribeLayer(stamp, null, "", {
+    start: () => setCapturing(true),
+    stop: () => setCapturing(false),
+    leaveProblem: () => switchTo(transcribeOtherLanguageSetting.get()),
+  });
   const app = createInProcessWindow({
     appId: "transcribe",
     windowId: TRANSCRIBE_WINDOW_ID,
@@ -74,8 +119,28 @@ export function createTranscribeAppWindow(options: TranscribeAppOptions): InProc
     icon: "mic",
     closeable: true,
     actions: options.actions,
+    // Read hands-free while it listens.
+    keepsScreenOn: () => voiceActivity.isActive(),
     baseLayer: new YieldAtRootLayer(layer),
     menuItems: () => [
+      {
+        label: `Listen in ${transcribeOtherLanguageSetting.displayValue()}`,
+        onSelect: (ctx) => {
+          ctx.stack.pop();
+          switchTo(transcribeOtherLanguageSetting.get());
+        },
+      },
+      languageMenuItem<typeof ANY_LANGUAGE>({
+        label: "Language",
+        current: () => transcribeLanguageSetting.get(),
+        first: () => {
+          const language = transcribeLanguageSetting.get();
+          return [...(language === ANY_LANGUAGE ? [] : [language]), transcribeOtherLanguageSetting.get(), "en", "fa"];
+        },
+        other: () => multilingualProvider() && { value: ANY_LANGUAGE, label: transcribeLanguageSetting.displayValue(ANY_LANGUAGE) },
+        understood: (language) => chooseEngine({ languages: [language], mixed: false }) !== null,
+        onPick: switchTo,
+      }),
       {
         label: "Save",
         onSelect: (ctx) => {
@@ -85,7 +150,8 @@ export function createTranscribeAppWindow(options: TranscribeAppOptions): InProc
       },
       // The controller starts and stops the recording as the setting changes.
       toggleSettingMenuItem(saveRecordingSetting),
-      enumSettingMenuItem(transcribeMicsSetting, { onChange: startCapture }),
+      // A running capture moves over to the microphones now asked for.
+      enumSettingMenuItem(transcribeMicsSetting, { onChange: () => { if (capturing) setCapturing(true); } }),
     ],
     submitFrame: options.submitFrame,
     setSurfaceVisible: options.setSurfaceVisible,
@@ -93,6 +159,9 @@ export function createTranscribeAppWindow(options: TranscribeAppOptions): InProc
     onClosed: () => {
       layer.onRemoved();
       unsubscribeRecording();
+      unsubscribeStatus();
+      unsubscribeSettings();
+      transcription = null;
       options.stopContinuousVoiceCapture();
       shell.setTrayIcon(TRAY_ICON_ID, null);
       options.onClosed();
@@ -102,12 +171,23 @@ export function createTranscribeAppWindow(options: TranscribeAppOptions): InProc
   // controller action from which the window-specific actions were derived.
   layer.start(app.requestRender, () => shell.isWindowVisible(TRANSCRIBE_WINDOW_ID));
   const unsubscribeRecording = voiceControlBridge.onRecordingChange(() => {
-    shell.setTrayIcon(TRAY_ICON_ID, micTrayIcon(voiceControlBridge.recording));
+    syncTrayIcon();
     app.requestRender();
   });
-  startCapture();
-  shell.setTrayIcon(TRAY_ICON_ID, micTrayIcon(voiceControlBridge.recording));
-  return app;
+  // No network, or a key that is refused: go on with the phone's own engine where it knows the language.
+  const unsubscribeStatus = voiceControlBridge.onStatus((state) => {
+    const failed = transcription;
+    const phone = failed && serviceFailed(failed, state) ? phoneEngine(transcribeRequest()) : null;
+    // Not while the capture is still telling everyone.
+    if (phone) setTimeout(() => { if (transcription === failed) setCapturing(true, phone); }, 0);
+  });
+  const unsubscribeSettings = onAnySettingChanged(() => {
+    if (!unheard || !chooseEngine(transcribeRequest())) return;
+    setCapturing(true);
+    app.requestRender();
+  });
+  layer.startListening();
+  return Object.assign(app, { startListening: () => { layer.startListening(); app.requestRender(); } });
 }
 
 /**

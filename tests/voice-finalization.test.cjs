@@ -16,14 +16,15 @@ function load(file, deps, globals = {}) {
 
 function dialog({ autoSend = false, deferred = true, synchronousFinal, isIOS = false, handsFree = false } = {}) {
   const listeners = new Set(), timers = new Map(), sent = [], refinements = [];
+  let closed = false, onStatus = () => {}, now = 0;
   let complete, timerId = 0, starts = 0, frame, speechEnd, endpointing;
   let completion = new Promise(resolve => { complete = resolve; });
   const { VoiceInputLayer } = load('app/ui/shell/voice-input.ts', {
     '../../native/voice-control': { voiceControlBridge: {
       onTranscript(cb) { listeners.add(cb); return () => listeners.delete(cb); },
-      onStatus() { return () => {}; },
+      onStatus(cb) { onStatus = cb; return () => {}; },
       onSpeechEnd(cb) { speechEnd = cb; return () => { speechEnd = null; }; },
-      stop() {},
+      cancelPushToTalk() {},
     } },
     '../../native/anthropic': { refineDictation(options) { refinements.push(options); return { cancel() {} }; } },
     '../dashboard-settings': { anthropicApiKeySetting: { get: () => 'key' } },
@@ -33,12 +34,12 @@ function dialog({ autoSend = false, deferred = true, synchronousFinal, isIOS = f
       createInputDialogMenu: (items, selectedIndex) => new Menu({ items, selectedIndex, wrap: true, getHeight: () => 1, draw() {} }),
     },
   }, {
-    global: { isIOS },
+    global: { isIOS }, Date: { now: () => now },
     setTimeout(cb) { const id = ++timerId; timers.set(id, cb); return id; },
     clearTimeout(id) { timers.delete(id); },
   });
   const transcript = (text, isFinal = false) => { for (const cb of [...listeners]) cb({ text, isFinal }); };
-  const layer = new VoiceInputLayer({ autoSend, handsFree, onClosed() {}, dismiss: () => layer.onRemoved(),
+  const layer = new VoiceInputLayer({ autoSend, handsFree, onClosed() {}, dismiss: () => { closed = true; layer.onRemoved(); },
     actions: { requestRender() {}, startVoiceCapture(value) { starts++; endpointing = value; }, stopVoiceCapture() {
       if (synchronousFinal) transcript(synchronousFinal, true);
       return deferred ? completion : undefined;
@@ -46,7 +47,9 @@ function dialog({ autoSend = false, deferred = true, synchronousFinal, isIOS = f
     sendTargets: [{ id: 'send', label: 'Send', onSend: text => sent.push(text) }],
   });
   layer.startCapture();
-  return { layer, sent, refinements, transcript, starts: () => starts,
+  return { layer, sent, refinements, closed: () => closed, transcript,
+    status: (status, state = {}) => onStatus({ status, listening: false, detail: '', ...state }), advance: ms => { now += ms; },
+    starts: () => starts,
     endpoint: () => speechEnd?.(), endpointing: () => endpointing,
     input: type => layer.handleInput({ type }, {}),
     frame() { layer.paint({}, () => ({})); return frame; },
@@ -142,11 +145,72 @@ test('closing while native recognition is pending never schedules a fallback or 
   assert.equal(env.timers(), 0);
 });
 
-test('failed or empty native captures return to the menu without sending', async () => {
+test('a capture that heard nothing closes without sending', async () => {
   const env = dialog({ autoSend: true });
-  env.layer.endCapture(); await env.complete(); env.timeout();
+  env.advance(3000); env.layer.endCapture(); await env.complete(); env.timeout();
+  assert.equal(env.frame().text, 'Nothing heard.');
+  assert.equal(env.layer.showsNotice, true, 'a new hold may replace it');
+  env.timeout();
   assert.deepEqual(env.sent, []);
-  assert.equal(env.frame().status, 'Send, continue, or discard?');
+  assert.equal(env.closed(), true);
+});
+
+test('a hold let go at once closes silently: nothing sent, no notice, no error', async () => {
+  for (const autoSend of [true, false]) {
+    const env = dialog({ autoSend, isIOS: true });
+    env.status('Starting microphone...', { notListening: 'starting' });
+    env.advance(600); env.layer.endCapture();
+    assert.doesNotMatch(env.frame().status, /Sending/);
+    env.status('Speech recognition: No speech detected', { notListening: 'failed' });
+    await env.complete(); env.transcript('', true); env.timeout();
+    assert.equal(env.closed(), true, `autoSend ${autoSend}`);
+    assert.equal(env.layer.showsNotice, false); assert.deepEqual(env.sent, []); assert.equal(env.timers(), 0);
+  }
+});
+
+test('a word said in a short hold still counts, also when it is recognized late', async () => {
+  const env = dialog({ autoSend: true, isIOS: true });
+  env.advance(600); env.layer.endCapture(); await env.complete(); env.transcript('yes', true);
+  assert.deepEqual(env.sent, ['yes']);
+  const review = dialog({ isIOS: true });
+  review.advance(600); review.layer.endCapture(); await review.complete(); review.transcript('yes', true); review.timeout();
+  assert.equal(review.closed(), false); assert.equal(review.frame().text, 'yes');
+});
+
+test('a microphone problem is shown instead of "Sending...", and closes by itself', async () => {
+  const env = dialog({ autoSend: true, isIOS: true });
+  env.status('Starting microphone...', { notListening: 'starting' });
+  env.status('No microphone audio received.', { notListening: 'failed' }); env.endpoint();
+  await env.complete(); env.timeout();
+  assert.equal(env.frame().text, 'No microphone audio received.');
+  assert.equal(env.closed(), false);
+  env.timeout();
+  assert.equal(env.closed(), true); assert.deepEqual(env.sent, []); assert.equal(env.timers(), 0);
+});
+
+test('words cut short by a problem wait for the user instead of being sent', async () => {
+  const env = dialog({ autoSend: true, isIOS: true });
+  env.status('Listening...', { listening: true });
+  env.transcript('delete the old');
+  env.status('Glasses disconnected.', { notListening: 'failed' }); env.endpoint();
+  await env.complete(); env.timeout();
+  assert.deepEqual(env.sent, []);
+  assert.equal(env.frame().text, 'delete the old'); assert.equal(env.frame().status, 'Glasses disconnected.');
+  env.input('click');
+  assert.deepEqual(env.sent, ['delete the old']);
+});
+
+test('a click before anything could have been said does not end the capture', () => {
+  const env = dialog({ handsFree: true });
+  env.input('click');
+  assert.equal(env.layer.isCapturing, true, 'the microphone is not even on');
+  env.status('Listening...', { listening: true }); env.advance(1000); env.input('click');
+  assert.equal(env.layer.isCapturing, true);
+  env.transcript('yes'); env.input('click');
+  assert.equal(env.layer.isCapturing, false, 'words make it a "done"');
+  const silent = dialog({ handsFree: true });
+  silent.status('Listening...', { listening: true }); silent.advance(2000); silent.input('click');
+  assert.equal(silent.layer.isCapturing, false, 'as does time');
 });
 
 test('cloud fallback and a synchronous final still send exactly once', () => {

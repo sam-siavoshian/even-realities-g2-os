@@ -226,3 +226,38 @@ test('provider selection needs a URL, not a key, and passes the server settings 
   assert.ok(client.finalTimeoutMs > 5000, 'batch requests get longer than the 5s realtime default');
   assert.equal(sockets.length, 0);
 });
+
+/** Say one phrase and let the server answer each request in turn. */
+async function transcribe(language, answers) {
+  const h = client({ language });
+  h.c.start();
+  await flush();
+  h.c.acceptPcm(speech(1000));
+  h.c.finish();
+  for (const answer of answers) {
+    await flush(); await flush();
+    h.s.posts().at(-1).resolve(answer);
+  }
+  await flush(); await flush();
+  return { requests: h.s.posts().map(({ fields: { language: asked, response_format: format } }) => [asked, format]), text: h.events.filter((event) => event.isFinal).map((event) => event.text).join(' ') };
+}
+const heard = (language, text) => ({ status: 200, text: JSON.stringify({ language, text }) });
+
+test('Farsi with English words in it is asked for as Farsi', async () => {
+  const { requests, text } = await transcribe('fa+en', [heard('persian', 'یک meeting دارم')]);
+  assert.deepEqual(requests, [['fa', 'json']]);
+  assert.equal(text, 'یک meeting دارم');
+});
+
+test('in a conversation the server finds out the language, and anything but the two is asked again as the first', async () => {
+  assert.deepEqual((await transcribe('fa,en', [heard('persian', 'سلام')])).requests, [[undefined, 'verbose_json']]);
+  const mistaken = await transcribe('fa,en', [heard('arabic', 'سلم'), heard('persian', 'سلام')]);
+  assert.deepEqual(mistaken.requests, [[undefined, 'verbose_json'], ['fa', 'json']]);
+  assert.equal(mistaken.text, 'سلام');
+});
+
+test('a server that cannot name the language is asked without', async () => {
+  const { requests, text } = await transcribe('fa,en', [{ status: 400, text: 'unknown response_format' }, heard('', 'hello')]);
+  assert.deepEqual(requests, [[undefined, 'verbose_json'], [undefined, 'json']]);
+  assert.equal(text, 'hello');
+});

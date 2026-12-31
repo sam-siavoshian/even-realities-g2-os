@@ -1,5 +1,6 @@
 import { type CloudSttOptions, type CloudSttTranscriptEvent, encodeBase64 } from "./cloud-stt";
 import { openSocket, type SocketConnection } from "./socket";
+import { parseSpokenRequest } from "../speech/languages";
 
 /**
  * ElevenLabs realtime speech-to-text over WebSocket.
@@ -35,7 +36,10 @@ export class ElevenLabsSttClient {
     if (this.closed || this.ws) return;
     // Without language_code the model detects the language, which can go
     // badly wrong on short or noisy segments (Japanese heard as Russian).
-    const language = this.options.language ? `&language_code=${encodeURIComponent(this.options.language)}` : "";
+    // With it, words of other languages are forced into that one, so it is
+    // left out when more than one is expected.
+    const { languages } = parseSpokenRequest(this.options.language);
+    const language = languages.length === 1 ? `&language_code=${encodeURIComponent(languages[0]!)}` : "";
     const url = `${WS_URL}?model_id=${MODEL_ID}&audio_format=pcm_${SAMPLE_RATE}&commit_strategy=manual${language}`;
     const listener = {
       onOpen: () => {

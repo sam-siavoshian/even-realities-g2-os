@@ -203,10 +203,14 @@ test('provider selection falls back to on-device without a key and connects the 
       FaceclawWebSocket: class { constructor(url, _listener, header, value) { sockets.push({ url, header, value }); } },
     } } },
   }, { './cloud-stt': { CLOUD_STT_SAMPLE_RATE: 16000, encodeBase64: () => '', toJavaBytes: bytes => bytes } });
-  const { createCloudSttClient, usesCloudStt, transcriptionKey } = load('app/native/cloud-stt-provider.ts');
+  const { createCloudSttClient, usesCloudStt, transcriptionFor, transcriptionKey } = load('app/native/cloud-stt-provider.ts');
   // A running capture is shared only on the same provider and language.
-  assert.equal(transcriptionKey({ provider: 'soniox', language: ' JA ' }), 'soniox:ja');
-  assert.notEqual(transcriptionKey({ provider: 'soniox' }), transcriptionKey({ provider: 'soniox', language: 'ja' }));
+  const keyed = { provider: 'soniox', elevenLabsApiKey: '', openAiApiKey: '', sonioxApiKey: 'key' };
+  assert.equal(transcriptionKey({ ...keyed, language: ' JA ' }), 'soniox:ja');
+  assert.notEqual(transcriptionKey(keyed), transcriptionKey({ ...keyed, language: 'ja' }));
+  // Without its key it is transcribed on-device, so a capture on the provider isn't shared any more.
+  assert.deepEqual({ ...transcriptionFor({ ...keyed, sonioxApiKey: '', language: 'ja' }) }, { provider: 'onboard', language: 'ja' });
+  assert.notEqual(transcriptionKey(keyed), transcriptionKey({ ...keyed, sonioxApiKey: '' }));
   const statuses = [];
   const options = { onTranscript() {}, onStatus: status => statuses.push(status), onError() {} };
   const selection = { provider: 'onboard', elevenLabsApiKey: '', openAiApiKey: ' ', sonioxApiKey: 'soniox-key' };
@@ -238,5 +242,23 @@ test('a spoken-language hint reaches each provider on the wire, and is left out 
     const transcription = JSON.parse(openai.sockets[0].sent[0]).session.audio.input.transcription;
     assert.equal(transcription.model, 'gpt-realtime-whisper');
     assert.equal(transcription.language, language || undefined);
+  }
+});
+
+test('speech in two languages: every provider is told as much as it can take', () => {
+  // Farsi with English words in it, and a conversation in either.
+  for (const language of ['fa+en', 'fa,en']) {
+    const soniox = harness('soniox', true, { language });
+    soniox.open();
+    assert.deepEqual(JSON.parse(soniox.sockets[0].sent[0]).language_hints, ['fa', 'en']);
+
+    const openai = harness('openai', true, { language });
+    openai.open();
+    const transcription = JSON.parse(openai.sockets[0].sent[0]).session.audio.input.transcription;
+    assert.deepEqual([transcription.model, transcription.languages, transcription.language], ['gpt-live-transcribe', ['fa', 'en'], undefined]);
+
+    // ElevenLabs forces everything into the one language it is given.
+    const elevenlabs = harness('elevenlabs', true, { language });
+    assert.equal(new URL(elevenlabs.sockets[0].url).searchParams.get('language_code'), null);
   }
 });

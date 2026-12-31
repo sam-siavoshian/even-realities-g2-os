@@ -1,5 +1,6 @@
 import { CLOUD_STT_SAMPLE_RATE, CloudSttClient, CloudSttOptions, encodeBase64 } from "./cloud-stt";
 import { openSocket, type SocketConnection } from "./socket";
+import { parseSpokenRequest } from "../speech/languages";
 
 /**
  * OpenAI realtime speech-to-text over WebSocket (a transcription-only session
@@ -17,6 +18,8 @@ import { openSocket, type SocketConnection } from "./socket";
 
 const WS_URL = "wss://api.openai.com/v1/realtime?intent=transcription";
 const MODEL_ID = "gpt-realtime-whisper";
+/** Takes several expected languages, for speech that switches between them; the other takes one. */
+const MULTILINGUAL_MODEL_ID = "gpt-live-transcribe";
 const TARGET_SAMPLE_RATE = 24000;
 
 export type OpenAiSttOptions = CloudSttOptions;
@@ -40,7 +43,7 @@ export class OpenAiRealtimeSttClient implements CloudSttClient {
       onOpen: () => {
         if (this.closed) return;
         this.open = true;
-        this.trySend(JSON.stringify(sessionConfig(this.options.language ?? "")));
+        this.trySend(JSON.stringify(sessionConfig(parseSpokenRequest(this.options.language).languages)));
         for (const chunk of this.pendingChunks.splice(0)) {
           this.sendChunk(chunk);
         }
@@ -201,7 +204,7 @@ export class OpenAiRealtimeSttClient implements CloudSttClient {
 
 }
 
-function sessionConfig(language: string): object {
+function sessionConfig(languages: readonly string[]): object {
   return {
     type: "session.update",
     session: {
@@ -209,7 +212,9 @@ function sessionConfig(language: string): object {
       audio: {
         input: {
           format: { type: "audio/pcm", rate: TARGET_SAMPLE_RATE },
-          transcription: { model: MODEL_ID, ...(language ? { language } : {}) },
+          transcription: languages.length > 1
+            ? { model: MULTILINGUAL_MODEL_ID, languages }
+            : { model: MODEL_ID, ...(languages.length ? { language: languages[0] } : {}) },
           // Push-to-talk owns the utterance boundary; no server VAD.
           turn_detection: null,
         },
