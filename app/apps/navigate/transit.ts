@@ -17,7 +17,7 @@ import { NavigateError } from "./navigate-error";
 import type { Point } from "./route-types";
 
 const API_ROOT = "https://api.transitous.org/api/v5";
-const CONTACT_USER_AGENT = `${USER_AGENT} (https://github.com/sam-siavoshian/SamOS)`;
+const CONTACT_USER_AGENT = `${USER_AGENT} (https://github.com/sam-siavoshian/even-realities-g2-os)`;
 const TIMEOUT_MS = 20_000;
 const TRIPS_WANTED = 5;
 const TRIPS_SHOWN = 4;

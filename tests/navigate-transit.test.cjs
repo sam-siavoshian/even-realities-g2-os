@@ -91,7 +91,7 @@ test('the service is asked with places only, and its failures are told apart', a
   requests.length = 0; respond = () => ({ itineraries: [itinerary()] });
   assert.equal((await planTransit([-122.4, 37.77], [-122.5, 37.7], T0)).length, 1);
   assert.match(requests[0], /^https:\/\/api\.transitous\.org\/api\/v5\/plan\?fromPlace=37\.77000%2C-122\.40000&toPlace=37\.70000%2C-122\.50000&numItineraries=5&time=2026-01-05T09%3A00%3A00\.000Z$/);
-  assert.match(agent, /^SamOS\/\S+ \(https:\/\/github\.com\/sam-siavoshian\/SamOS\)$/, 'name, version and a way of contact, as its usage policy asks');
+  assert.match(agent, /^SamOS\/\S+ \(https:\/\/github\.com\/sam-siavoshian\/even-realities-g2-os\)$/, 'name, version and a way of contact, as its usage policy asks');
   for (const [answer, code] of [[new Error('no net'), 'offline'], [{ status: 429 }, 'busy'], [{ status: 503 }, 'busy'], [{ status: 400 }, 'failed'], [{ itineraries: [] }, 'no-transit']]) {
     respond = () => answer;
     await assert.rejects(planTransit([0, 0], [1, 1], T0), (error) => error.code === code, code);

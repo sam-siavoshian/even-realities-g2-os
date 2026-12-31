@@ -1,8 +1,8 @@
 <img src="App_Resources/iOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="96" alt="">
 
-# SamOS
+# SamOS: a custom OS for Even Realities G2 smart glasses
 
-The best interface and operating system for the Even Realities G2.
+The best interface and operating system for the Even Realities G2. Open source, with its own apps.
 
 Your glasses get a real home screen, real apps and a real remote. Talk to Claude Code on your own computers, take a call, follow the next turn, check your heart rate, put on a song, give a talk without looking down. All of it answers fast.
 
@@ -175,8 +175,8 @@ Install [Xcode](https://developer.apple.com/xcode/), Node.js 22 or newer, JDK 21
 
 ```bash
 npm install -g nativescript
-git clone https://github.com/sam-siavoshian/SamOS.git
-cd SamOS
+git clone https://github.com/sam-siavoshian/even-realities-g2-os.git
+cd even-realities-g2-os
 npm ci
 cp build_paths.sh.template build_paths.sh
 ```

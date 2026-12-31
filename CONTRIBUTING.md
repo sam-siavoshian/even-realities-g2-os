@@ -7,8 +7,8 @@ Small changes are as welcome as big ones, and a half-finished pull request with 
 ## Start here
 
 ```bash
-git clone https://github.com/sam-siavoshian/SamOS.git
-cd SamOS
+git clone https://github.com/sam-siavoshian/even-realities-g2-os.git
+cd even-realities-g2-os
 npm ci
 npm test
 ```
