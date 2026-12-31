@@ -18,6 +18,7 @@ import { truncateText, wrapText } from "../../graphics/textwrap";
 import * as frameTimings from "../../native/frame-timings";
 import { getActiveDisplay } from "../../native/active-display";
 import { onSettingsStoreChanged } from "../../native/settings-store";
+import { followTimeZone } from "../../native/time-zone";
 import type { MenuItem } from "../../ui/menu";
 import { WindowMenu } from "../../ui/window-menu";
 import { DatePickerLayer } from "../../ui/date-picker";
@@ -167,6 +168,7 @@ let editingSetting: ConfigSettingString | null = null;
 
 // Live keystrokes from the phone editor (and edits from other isolates, e.g.
 // a settings import): repaint the edit screen / the not-configured hint.
+followTimeZone(render);
 onSettingsStoreChanged((key) => {
   if (key.startsWith("integrations.roam.")) render();
 });
