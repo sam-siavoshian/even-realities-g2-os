@@ -32,6 +32,7 @@ import { formatErrorMessage } from "../util/format-error";
 import { FlashDetailsViewModel } from "./flash-details-view-model";
 import { finishOnboardingNavigation } from "./onboarding-navigation";
 import { setOnboardingCompleted, setPreviewOnlyMode } from "./onboarding-state";
+import { APP_NAME } from "../version";
 
 type Phase = "intro" | "preparing" | "flashing" | "flashed" | "error";
 
@@ -74,7 +75,7 @@ export class G1FlashViewModel extends FlashDetailsViewModel {
   private pairingLeft = false;
   private restoredArm = false;
 
-  headline = "Install Faceclaw's Firmware";
+  headline = `Install ${APP_NAME}'s Firmware`;
   status = "";
   busy = false;
   progress = 0;
@@ -289,7 +290,7 @@ export class G1FlashViewModel extends FlashDetailsViewModel {
       if (state === "pairing") this.setStatus(`Pairing with the ${side} arm. If your phone asks, accept it.`);
       else if (state === "checking") this.setStatus(`Checking the ${side} arm...`);
       else if (state === "wiping") {
-        this.setStatus(`Erasing Faceclaw's storage on the ${side} arm, where Even's fonts were. This can take several minutes; keep the ` +
+        this.setStatus(`Erasing ${APP_NAME}'s storage on the ${side} arm, where Even's fonts were. This can take several minutes; keep the ` +
           "glasses in the case. Nothing else has changed yet.");
       } else if (state === "flashing") this.setStatus(`Sending Even's firmware to the ${side} arm. Its firmware hasn't changed yet.`);
       else if (state === "committing") this.setStatus(`Installing on the ${side} arm. Keep the glasses in the case.`);
@@ -309,7 +310,7 @@ export class G1FlashViewModel extends FlashDetailsViewModel {
         "open: an interrupted install finishes by itself. Then retry.");
     }
     if (back.g1Firmware !== "stock") {
-      throw new Error(`The ${side} arm came back on Faceclaw's firmware: it didn't take Even's. Retry to try again.`);
+      throw new Error(`The ${side} arm came back on ${APP_NAME}'s firmware: it didn't take Even's. Retry to try again.`);
     }
     saveG1Arm(side, back);
     this.restoredArm = true;
@@ -358,8 +359,8 @@ export class G1FlashViewModel extends FlashDetailsViewModel {
     this.setBusy(false);
     this.setProgress(100);
     this.setPhase("flashed");
-    this.setText("All Done", `Both arms run Faceclaw's firmware ${G1V0_IMAGE.version}.` + (this.unpairedArm
-      ? " Keep the glasses in the case with the lid open until Faceclaw has connected: they only pair in the case."
+    this.setText("All Done", `Both arms run ${APP_NAME}'s firmware ${G1V0_IMAGE.version}.` + (this.unpairedArm
+      ? ` Keep the glasses in the case with the lid open until ${APP_NAME} has connected: they only pair in the case.`
       : ""));
   }
 
@@ -375,12 +376,12 @@ export class G1FlashViewModel extends FlashDetailsViewModel {
     const steps = [`Both arms run Even's firmware ${EVEN_G1_RESTORE.version}.`];
     if (this.pairingLeft) {
       steps.push("Before pairing them in Even's app, remove both arms in this phone's Bluetooth settings (\"Forget This Device\"): " +
-        "Faceclaw's firmware made that pairing, and Even's firmware makes its own.");
+        `${APP_NAME}'s firmware made that pairing, and Even's firmware makes its own.`);
     } else {
       steps.push("To use them, pair them in Even's app.");
     }
     if (this.wiped) {
-      steps.push("Even's Chinese, Japanese and Korean text and its demo pictures were erased with Faceclaw's storage, and don't come back.");
+      steps.push(`Even's Chinese, Japanese and Korean text and its demo pictures were erased with ${APP_NAME}'s storage, and don't come back.`);
     }
     this.setText("All Done", steps.join("\n\n"));
   }

@@ -1,5 +1,6 @@
 package com.faceclaw.app
 
+import com.faceclaw.app.APP_NAME
 import kotlin.concurrent.Volatile
 import kotlin.jvm.JvmField
 
@@ -335,10 +336,10 @@ class G1ArmFlashFlow(
                 0 -> {
                     val result = waitStoreJob(G1Protocol.STORE_JOB_FORMAT, timings.wipeMs.toLong())
                     if (result == STORE_JOB_INTERRUPTED) {
-                        throw IllegalStateException("The $side arm restarted while erasing Faceclaw's storage. Nothing was installed; retry to finish it.")
+                        throw IllegalStateException("The $side arm restarted while erasing $APP_NAME's storage. Nothing was installed; retry to finish it.")
                     }
                     if (result != 0) {
-                        throw IllegalStateException("The $side arm couldn't erase Faceclaw's storage (error $result). Nothing was installed.")
+                        throw IllegalStateException("The $side arm couldn't erase $APP_NAME's storage (error $result). Nothing was installed.")
                     }
                     log("asset store erased in ${(now() - startedAt) / 1000} s")
                     return true
@@ -346,15 +347,15 @@ class G1ArmFlashFlow(
                 G1Protocol.STATUS_SAFE_MODE -> throw IllegalStateException(safeModeMessage())
                 // A job runs: the next round waits for it.
                 G1Protocol.STATUS_ASSET -> {}
-                else -> throw IllegalStateException("The $side arm refused to erase Faceclaw's storage (error $status). Nothing was installed.")
+                else -> throw IllegalStateException("The $side arm refused to erase $APP_NAME's storage (error $status). Nothing was installed.")
             }
         }
         throw IllegalStateException("The $side arm's storage couldn't be erased. Nothing was installed.")
     }
 
     private fun safeModeMessage(): String =
-        "The $side arm is in safe mode (its firmware restarted repeatedly), where it can't erase Faceclaw's storage, and that has to " +
-            "happen before Even's firmware goes back. Install Faceclaw's firmware again, then uninstall it. Nothing was installed."
+        "The $side arm is in safe mode (its firmware restarted repeatedly), where it can't erase $APP_NAME's storage, and that has to " +
+            "happen before Even's firmware goes back. Install $APP_NAME's firmware again, then uninstall it. Nothing was installed."
 
     /**
      * Whether g1v0 ever wrote to the store. It only reads it at boot, so with no assets and no commit nothing was written,

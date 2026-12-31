@@ -3,6 +3,7 @@ import { EVEN_G1_RESTORE } from "../g1/even-firmware";
 import { glassesTypeSetting, type GlassesType } from "../ui/dashboard-settings";
 
 import { isPreviewOnlyMode } from "./onboarding-state";
+import { APP_NAME } from "../version";
 
 /** Steps are separate pages in the flow; the devices page follows the splash. */
 type OnboardingStep = 1 | 2 | 3;
@@ -31,17 +32,17 @@ const ANY_GLASSES_MAKER: Makers = { product: "Even Realities G1 and G2 and RayNe
 
 const WARRANTY_NOTE = "Installing custom firmware is not covered by warranty.";
 // Preview Only is chosen on Your Devices, which is three pages back from here.
-const PREVIEW_HINT = "Not ready? Go back to Your Devices and choose Preview Only to explore Faceclaw on your phone's screen instead.";
+const PREVIEW_HINT = `Not ready? Go back to Your Devices and choose Preview Only to explore ${APP_NAME} on your phone's screen instead.`;
 
 function firmwareBody(glasses: GlassesType): string {
   // Pairing skips the firmware pages for an iO: the app has no flasher for it.
   if (glasses === "rayneo-io") {
-    return `Faceclaw only runs on a RayNeo iO that has Faceclaw's custom firmware installed. This app can't install it on an iO, so that has to be done separately before you pair your glasses. ${WARRANTY_NOTE}\n\n${PREVIEW_HINT}`;
+    return `${APP_NAME} only runs on a RayNeo iO that has ${APP_NAME}'s custom firmware installed. This app can't install it on an iO, so that has to be done separately before you pair your glasses. ${WARRANTY_NOTE}\n\n${PREVIEW_HINT}`;
   }
   const restore = glasses === "g1"
-    ? `You can return to the official firmware later from Faceclaw, as version ${EVEN_G1_RESTORE.version}.`
+    ? `You can return to the official firmware later from ${APP_NAME}, as version ${EVEN_G1_RESTORE.version}.`
     : "You can uninstall and return to the official firmware later, by reconnecting the official Even Realities app.";
-  return `Faceclaw only runs on ${GLASSES_MAKER[glasses].product} glasses that have Faceclaw's custom firmware installed. Next, Faceclaw will pair with your glasses, check their firmware, and install the custom firmware if it isn't there yet.\n\nFlashing replaces the official firmware. ${restore} ${WARRANTY_NOTE}\n\n${PREVIEW_HINT}`;
+  return `${APP_NAME} only runs on ${GLASSES_MAKER[glasses].product} glasses that have ${APP_NAME}'s custom firmware installed. Next, ${APP_NAME} will pair with your glasses, check their firmware, and install the custom firmware if it isn't there yet.\n\nFlashing replaces the official firmware. ${restore} ${WARRANTY_NOTE}\n\n${PREVIEW_HINT}`;
 }
 
 function stepContent(step: OnboardingStep, glasses: GlassesType, previewOnly: boolean): StepContent {
@@ -49,7 +50,7 @@ function stepContent(step: OnboardingStep, glasses: GlassesType, previewOnly: bo
   switch (step) {
     case 1:
       return {
-        headline: "Faceclaw",
+        headline: APP_NAME,
         tagline: "Perching on the faces of giants",
         body: "",
         primaryLabel: "Next",
@@ -175,7 +176,7 @@ export class OnboardingViewModel extends Observable {
    * upscale into mush.
    */
   get logoHeight(): number {
-    return Math.min(480, Math.round(Screen.mainScreen.heightDIPs * 0.4));
+    return Math.min(240, Math.round(Screen.mainScreen.heightDIPs * 0.2));
   }
 
   get secondaryVisibility(): "visible" | "collapse" {

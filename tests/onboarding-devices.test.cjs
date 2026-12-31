@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm'), ts = require('typescript');
+const version = require('../.test-build/app/version.js');
 
 function load(file, modules, globals) {
   const context = { exports: {}, require: name => {
@@ -38,6 +39,7 @@ function fixture({ glasses = 'g2', ios = false, completed = false, ring = false,
     openSource: async () => { state.watchAppOpened++; return true; },
   };
   const modules = {
+    '../version': version,
     '../native/watch-app-install': { watchAppInstall },
     '@nativescript/core': core, './onboarding-state': onboardingState, '../ui/dashboard-settings': settings,
     './onboarding-navigation': { finishOnboardingNavigation: () => state.navigations.push('finish') },
@@ -113,8 +115,8 @@ test('the disclaimer and firmware steps name only the chosen glasses', () => {
   assert.doesNotMatch(io.disclaimer.body, /Even/);
 
   assert.match(g2.firmware.body, /reconnecting the official Even Realities app/);
-  assert.doesNotMatch(g2.firmware.body, /from Faceclaw|1\.6\.6|G1/);
-  assert.match(g1.firmware.body, /return to the official firmware later from Faceclaw, as version 1\.6\.6\./);
+  assert.doesNotMatch(g2.firmware.body, new RegExp(`from ${version.APP_NAME}|1\\.6\\.6|G1`));
+  assert.match(g1.firmware.body, new RegExp(`return to the official firmware later from ${version.APP_NAME}, as version 1\\.6\\.6\\.`));
   assert.doesNotMatch(g1.firmware.body, /reconnecting|G2/);
   assert.equal(g2.firmware.primaryLabel, 'Flash Firmware');
   assert.equal(g1.firmware.primaryLabel, 'Flash Firmware');
@@ -153,7 +155,7 @@ test('saying you have an Apple Watch offers to install the watch app while the w
   state.watchApp = 'installed';
   for (const listener of state.watchAppListeners) listener();
   assert.equal(devices.watchAppInstallVisibility, 'collapse');
-  assert.equal(devices.watchAppNote, 'Faceclaw is installed on your watch.');
+  assert.equal(devices.watchAppNote, `${version.APP_NAME} is installed on your watch.`);
 
   devices.hasWatch = false;
   assert.equal(devices.watchAppNoteVisibility, 'collapse');

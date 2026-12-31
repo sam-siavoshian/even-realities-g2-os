@@ -1,6 +1,8 @@
 import { NativeScriptConfig } from '@nativescript/core';
 
 export default {
+  // The build scripts look for faceclaw.xcodeproj, whatever this folder is called.
+  projectName: 'faceclaw',
   id: 'com.faceclaw.app',
   appPath: 'app',
   appResourcesPath: 'App_Resources',

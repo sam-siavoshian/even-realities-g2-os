@@ -4,12 +4,13 @@ import { glassesTypeSetting, type GlassesType } from "../ui/dashboard-settings";
 import { watchAppInstall } from "../native/watch-app-install";
 import { ownsRing, ownsWatch, setOwnsRing, setOwnsWatch, setPreviewOnlyMode } from "./onboarding-state";
 import { openWatchAppInstall, watchAppPrompt, type WatchAppPrompt } from "./watch-app-prompt";
+import { APP_NAME } from "../version";
 
 /** A row in the glasses list: a kind of glasses, or no glasses at all. */
 type GlassesChoice = GlassesType | "preview";
 
 const GLASSES_OPTIONS: { choice: GlassesChoice; label: string; description?: string }[] = [
-  { choice: "preview", label: "Preview Only", description: "No glasses: explore Faceclaw on your phone's screen" },
+  { choice: "preview", label: "Preview Only", description: `No glasses: explore ${APP_NAME} on your phone's screen` },
   { choice: "g1", label: "Even G1" },
   { choice: "g2", label: "Even G2" },
   { choice: "rayneo-io", label: "RayNeo iO" },
@@ -130,7 +131,7 @@ export class OnboardingDevicesViewModel extends Observable {
   /** "Installed", or how to install; nothing while the switch is off or no watch is paired. */
   get watchAppNote(): string {
     if (!ownsWatch() || !this.watchApp.visible) return "";
-    return this.watchApp.installed ? "Faceclaw is installed on your watch." : this.watchApp.hint;
+    return this.watchApp.installed ? `${APP_NAME} is installed on your watch.` : this.watchApp.hint;
   }
 
   get watchAppNoteVisibility(): "visible" | "collapse" {

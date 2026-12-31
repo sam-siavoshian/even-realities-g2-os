@@ -1,5 +1,7 @@
 package com.faceclaw.app
 
+import com.faceclaw.app.APP_NAME
+
 /**
  * What an import will store: the values to merge into the phone's settings, plus the
  * platform-local keys left out because the document was exported on another platform.
@@ -58,7 +60,7 @@ object SettingsTransfer {
     private val platformLocalKeys = setOf(
         "notifications.sources", // Android package names vs iOS bundle identifiers
         "music.apps", "music.lastApp", // Android media-browser packages
-        "files.bookmarks", "teleprompter.recents", // paths in this phone's storage
+        "files.bookmarks", "teleprompter.recents", "teleprompter.places", // paths in this phone's storage
         "evenhub.installedApps.v1", // packages unpacked into this phone's storage
         "integrations.evenhub.terminalId", "integrations.evenhub.openUdid", // per-phone EvenHub device IDs
     )
@@ -101,7 +103,7 @@ object SettingsTransfer {
     fun planImport(text: String, platform: String): SettingsImportPlan {
         require(text.encodeToByteArray().size <= MAX_BYTES) { "Config exceeds 2 MiB" }
         val root = runCatching { Json.parse(text) }.getOrElse { throw IllegalArgumentException("Config is not valid JSON: ${it.message}") }
-            .asObject() ?: throw IllegalArgumentException("Expected a Faceclaw config object")
+            .asObject() ?: throw IllegalArgumentException("Expected a $APP_NAME config object")
         val schema = (root["schema"] as? JsonNumber)?.text
         val source = root["platform"]?.let { it as? String ?: throw IllegalArgumentException("\"platform\" must be a string") }
         val portable = section(root, "settings") ?: throw IllegalArgumentException("Missing \"settings\" object")

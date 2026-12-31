@@ -24,6 +24,7 @@ import { resumeAutoReconnect, suppressAutoReconnect } from "../g2/reconnect-poli
 import { FlashDetailsViewModel } from "./flash-details-view-model";
 import { setOnboardingCompleted, setPreviewOnlyMode } from "./onboarding-state";
 import { formatErrorMessage } from "../util/format-error";
+import { APP_NAME } from "../version";
 
 type FlashPhase = "intro" | "prompt" | "building" | "flashing" | "flashed" | "error";
 
@@ -69,9 +70,9 @@ export class OnboardingFlashViewModel extends FlashDetailsViewModel {
     this._status =
       this.mode === "uninstall"
         ? "This connects to your glasses, asks for confirmation on the lens, checks the battery, then downloads " +
-          "and reflashes the official firmware — removing Faceclaw's custom features."
+          `and reflashes the official firmware — removing ${APP_NAME}'s custom features.`
         : "This connects to your glasses, asks for confirmation on the lens, checks the battery, then downloads, " +
-          "verifies, and flashes Faceclaw's custom firmware.";
+          `verifies, and flashes ${APP_NAME}'s custom firmware.`;
     if (options?.autoStart) {
       // Entered from a page that already explained what's about to happen
       // (the onboarding firmware check), so the intro/"Connect & Confirm"
@@ -83,7 +84,7 @@ export class OnboardingFlashViewModel extends FlashDetailsViewModel {
   // Kept short to fit the glasses' ~50-column text grid.
   private get glassesWarning(): string {
     return this.mode === "uninstall"
-      ? "Reinstalling the official firmware removes Faceclaw's custom features. Continue?"
+      ? `Reinstalling the official firmware removes ${APP_NAME}'s custom features. Continue?`
       : "Flashing custom firmware will void your warranty. Continue?";
   }
 
@@ -509,7 +510,7 @@ export class OnboardingFlashViewModel extends FlashDetailsViewModel {
         detail ||
         (this.mode === "uninstall"
           ? "Official firmware reinstalled. Your glasses are rebooting into the stock firmware."
-          : "Firmware installed. Your glasses are rebooting into Faceclaw's custom firmware.");
+          : `Firmware installed. Your glasses are rebooting into ${APP_NAME}'s custom firmware.`);
       return;
     }
     this.toError(detail || "Flashing failed.", () => this.startFlashing());

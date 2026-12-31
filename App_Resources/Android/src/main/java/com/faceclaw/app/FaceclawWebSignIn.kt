@@ -40,9 +40,9 @@ class FaceclawWebSignIn private constructor() {
         private const val CLIENT_TIMEOUT_MS = 3000
         private const val DONE_PAGE =
             "<!doctype html><html><head><meta charset=\"utf-8\">" +
-                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Faceclaw</title></head>" +
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>$APP_NAME</title></head>" +
                 "<body style=\"font-family: sans-serif; text-align: center; padding: 64px 24px\">" +
-                "<h2>Signed in</h2><p>You can close this page and return to Faceclaw.</p></body></html>"
+                "<h2>Signed in</h2><p>You can close this page and return to $APP_NAME.</p></body></html>"
 
         private val INSTANCE = FaceclawWebSignIn()
         private val random = SecureRandom()

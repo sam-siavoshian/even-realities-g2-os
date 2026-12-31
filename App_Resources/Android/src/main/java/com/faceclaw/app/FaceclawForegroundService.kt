@@ -75,7 +75,7 @@ class FaceclawForegroundService : Service() {
             "Glasses connection",
             NotificationManager.IMPORTANCE_LOW
         )
-        channel.description = "Keeps Faceclaw connected to the glasses."
+        channel.description = "Keeps $APP_NAME connected to the glasses."
         // The pinned status notification must not count toward the launcher
         // icon's notification badge.
         channel.setShowBadge(false)
@@ -104,7 +104,7 @@ class FaceclawForegroundService : Service() {
             Notification.Builder(this)
 
         return builder
-            .setContentTitle("Faceclaw")
+            .setContentTitle(APP_NAME)
             .setContentText(text)
             .setSmallIcon(applicationInfo.icon)
             .setContentIntent(contentIntent)

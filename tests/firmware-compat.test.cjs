@@ -4,6 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const compat = require("../.test-build/app/g2/firmware-compat.js");
+const { APP_NAME } = require('../.test-build/app/version.js');
 
 const REQUIRED = compat.REQUIRED_FACECLAW_FIRMWARE_VERSION;
 const info = (extension, left = "2.2.9.22", right = "2.2.9.22") => ({ leftVersion: left, rightVersion: right, extension });
@@ -40,7 +41,7 @@ test("older Faceclaw revisions and legacy EVENCFW builds need a reflash", () => 
 
   const legacy = info("EVENCFW/22 img640 fbguard wearnotify");
   assert.equal(compat.hasCompatibleFirmware(legacy), false);
-  assert.match(compat.firmwareIncompatibilityMessage(legacy), /older version of Faceclaw's custom firmware/);
+  assert.match(compat.firmwareIncompatibilityMessage(legacy), new RegExp(`older version of ${APP_NAME}'s custom firmware`));
   const classified = compat.classifyOnboardingFirmware(legacy);
   assert.equal(classified.kind, "older-faceclaw");
   assert.equal(classified.version, "2.2.9.22");

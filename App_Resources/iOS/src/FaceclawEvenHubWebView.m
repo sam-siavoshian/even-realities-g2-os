@@ -1,4 +1,5 @@
 #import "FaceclawEvenHubWebView.h"
+#import "FaceclawAppName.h"
 #import <UIKit/UIKit.h>
 #import <SafariServices/SafariServices.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -100,7 +101,7 @@ static BOOL FCIsInterruption(NSError *error) {
     [_host addSubview:_webView];
     _webView.translatesAutoresizingMaskIntoConstraints = NO;
     _back = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_back setTitle:@"Back to Faceclaw" forState:UIControlStateNormal];
+    [_back setTitle:@"Back to " FACECLAW_APP_NAME forState:UIControlStateNormal];
     _back.accessibilityIdentifier = @"evenhub-back";
     [_back addTarget:self action:@selector(hideOnPhone) forControlEvents:UIControlEventTouchUpInside];
     // Shown only while the page is outside the app, e.g. an abandoned sign-in.

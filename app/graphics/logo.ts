@@ -20,7 +20,7 @@ let fullLogoSource: GrayImage | null | undefined;
 const scaledFullLogos = new Map<number, GrayImage>();
 
 /**
- * The full Faceclaw logo (the lobster over the smiley face), white on black,
+ * The full logo (the glasses with a sparkle), white on black,
  * scaled to `height` pixels tall for splash screens. The source is the phone
  * UI's black-on-transparent PNG, inverted, and area-averaged down so the
  * edges stay antialiased.

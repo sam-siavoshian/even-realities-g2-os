@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { loader } = require('./helpers/load-typescript.cjs');
+const { APP_NAME } = require('../.test-build/app/version.js');
 
 /** What FaceclawWatchBridge.m and UIKit do, as far as watch-app-install.ios.ts can tell. */
 function iosFixture({ state = 'not-installed', bundled = true, kind = 'self-built', receipt = 'sandboxReceipt', available = true, opens = true,
@@ -226,7 +227,7 @@ test('the glasses offer the install only while a paired watch lacks the app', ()
   const [row] = glassesFixture().rows();
   assert.equal(row.label, 'Install watch app');
   // The same steps as the phone's hint, plus where they happen.
-  assert.equal(row.description, 'Opens the Watch app on your iPhone. Scroll down to Available Apps and tap Install next to Faceclaw.');
+  assert.equal(row.description, `Opens the Watch app on your iPhone. Scroll down to Available Apps and tap Install next to ${APP_NAME}.`);
   assert.match(glassesFixture({ source: 'testflight' }).rows()[0].description, /^Opens TestFlight on your iPhone\. /);
 });
 
@@ -239,7 +240,7 @@ test('choosing the row on the glasses opens the installer, or says to get the ph
   const pocketed = glassesFixture({ handover: 'waiting' });
   await pocketed.rows()[0].onSelect(pocketed.ctx);
   assert.equal(pocketed.pushed.length, 1);
-  assert.match(pocketed.pushed[0].text, /^Unlock your iPhone and open Faceclaw to go on to the Watch app\. Scroll down to Available Apps/);
+  assert.match(pocketed.pushed[0].text, new RegExp(`^Unlock your iPhone and open ${APP_NAME} to go on to the Watch app\\. Scroll down to Available Apps`));
 
   const refused = glassesFixture({ handover: 'failed', source: 'testflight' });
   await refused.rows()[0].onSelect(refused.ctx);

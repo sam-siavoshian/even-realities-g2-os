@@ -18,6 +18,7 @@ import { isNotificationListenerEnabled, requestNotificationListenerAccess } from
 import { mediaControllerBridge } from "../native/media-controller";
 import { finishOnboardingNavigation } from "./onboarding-navigation";
 import { isPreviewOnlyMode, setOnboardingCompleted } from "./onboarding-state";
+import { APP_NAME } from "../version";
 
 type PermissionDefinition = {
   id: string;
@@ -47,7 +48,7 @@ const ANDROID_PERMISSIONS: PermissionDefinition[] = [
   {
     id: "post-notifications",
     title: "Send Notifications",
-    description: "A notification will be pinned, to keep Faceclaw running while your phone screen is off.",
+    description: `A notification will be pinned, to keep ${APP_NAME} running while your phone screen is off.`,
     optional: false,
     isGranted: hasPostNotificationsPermission,
     request: requestPostNotificationsPermission,
@@ -187,9 +188,9 @@ export class PermissionsViewModel extends Observable {
   }
 
   get instructions(): string {
-    if (global.isIOS) return "Faceclaw uses Bluetooth to communicate with your smart glasses. Calendar and Apple Music access are optional. Tap a card to allow access; a checkmark means access is allowed.";
+    if (global.isIOS) return `${APP_NAME} uses Bluetooth to communicate with your smart glasses. Calendar and Apple Music access are optional. Tap a card to allow access; a checkmark means access is allowed.`;
     return this.onboarding
-      ? `Faceclaw uses these ${global.isIOS ? "iOS" : "Android"} permissions. Tap a card to grant one; a checkmark means it is already granted. ` +
+      ? `${APP_NAME} uses these ${global.isIOS ? "iOS" : "Android"} permissions. Tap a card to grant one; a checkmark means it is already granted. ` +
           "Optional permissions can also be granted later, from the Permissions item in the main-screen menu."
       : "Tap a card to grant a permission; a checkmark means it is already granted.";
   }

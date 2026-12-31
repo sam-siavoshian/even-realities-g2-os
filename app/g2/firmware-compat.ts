@@ -1,3 +1,5 @@
+import { APP_NAME } from "../version";
+
 /**
  * Compatibility check for the glasses firmware. Faceclaw requires its own
  * custom firmware at a specific revision.
@@ -65,9 +67,9 @@ export function parseFirmwareExtension(extension: string): FirmwareExtension {
 export function describeFirmwareExtension(extension: FirmwareExtension): string {
   switch (extension.kind) {
     case "faceclaw":
-      return `Faceclaw firmware revision ${extension.version}`;
+      return `${APP_NAME} firmware revision ${extension.version}`;
     case "legacy-faceclaw":
-      return `an older Faceclaw firmware (reported "${extension.text}")`;
+      return `an older ${APP_NAME} firmware (reported "${extension.text}")`;
     case "other":
       return `custom firmware from a different source (reported "${extension.text}")`;
     default:
@@ -115,36 +117,36 @@ export function firmwareIncompatibilityMessage(info: FirmwareInfo): string | nul
   if (reportedVersions.length === 0 && extension.kind === "none") return null;
 
   const versionsText = `L=${info.leftVersion || "unknown"} R=${info.rightVersion || "unknown"}`;
-  const required = `Faceclaw firmware revision ${REQUIRED_FACECLAW_FIRMWARE_VERSION}`;
+  const required = `${APP_NAME} firmware revision ${REQUIRED_FACECLAW_FIRMWARE_VERSION}`;
 
   // A G1's session names what the arms run instead of a revision (GlassesSessionG1.kt).
   if (extension.kind === "none" && reportedVersions.some((version) => /^(g1v0|Even's firmware)/.test(version))) {
-    return `These G1 glasses run ${versionsText}. This version of Faceclaw needs the firmware it comes with: install it to continue.`;
+    return `These G1 glasses run ${versionsText}. This version of ${APP_NAME} needs the firmware it comes with: install it to continue.`;
   }
 
   switch (extension.kind) {
     case "faceclaw":
       if (extension.version >= REQUIRED_FACECLAW_FIRMWARE_VERSION) return null;
       return (
-        `The glasses run Faceclaw firmware revision ${extension.version} (base ${versionsText}), ` +
-        `but this version of Faceclaw requires revision ${REQUIRED_FACECLAW_FIRMWARE_VERSION}. ` +
+        `The glasses run ${APP_NAME} firmware revision ${extension.version} (base ${versionsText}), ` +
+        `but this version of ${APP_NAME} requires revision ${REQUIRED_FACECLAW_FIRMWARE_VERSION}. ` +
         "Install the updated custom firmware to continue."
       );
     case "legacy-faceclaw":
       return (
-        `The glasses run an older version of Faceclaw's custom firmware (reported "${extension.text}", ` +
-        `base ${versionsText}). This version of Faceclaw requires ${required}. ` +
+        `The glasses run an older version of ${APP_NAME}'s custom firmware (reported "${extension.text}", ` +
+        `base ${versionsText}). This version of ${APP_NAME} requires ${required}. ` +
         "Install the updated custom firmware to continue."
       );
     case "other":
       return (
         `The glasses run custom firmware from a different source (reported "${extension.text}", ` +
-        `base ${versionsText}). Faceclaw requires ${required}; installing it will replace the current firmware.`
+        `base ${versionsText}). ${APP_NAME} requires ${required}; installing it will replace the current firmware.`
       );
     default:
       return (
-        `The glasses report stock firmware ${versionsText}. Faceclaw requires ${required}. ` +
-        "Faceclaw will not work until the custom firmware is installed."
+        `The glasses report stock firmware ${versionsText}. ${APP_NAME} requires ${required}. ` +
+        `${APP_NAME} will not work until the custom firmware is installed.`
       );
   }
 }

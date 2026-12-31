@@ -295,10 +295,10 @@ class FaceclawAlarms private constructor() {
             val alarms = appContext.getSystemService(Context.ALARM_SERVICE) as AlarmManager?
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarms != null && !alarms.canScheduleExactAlarms()) {
-                addIssue(issues, "exact-alarm", "Exact alarms are not allowed for Faceclaw, so alarms may ring late.", true)
+                addIssue(issues, "exact-alarm", "Exact alarms are not allowed for $APP_NAME, so alarms may ring late.", true)
             }
             if (notifications != null && !notifications.areNotificationsEnabled()) {
-                addIssue(issues, "notifications", "Notifications are turned off for Faceclaw, so the phone cannot show or sound an alarm.", true)
+                addIssue(issues, "notifications", "Notifications are turned off for $APP_NAME, so the phone cannot show or sound an alarm.", true)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && notifications != null) {
                 val channel = notifications.getNotificationChannel(FaceclawAlarmService.CHANNEL_ID)
                 if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
@@ -326,24 +326,24 @@ class FaceclawAlarms private constructor() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val activityManager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager?
                 if (activityManager != null && activityManager.isBackgroundRestricted) {
-                    addIssue(issues, "background-restricted", "Background usage is restricted for Faceclaw, which blocks alarms while the app is not open.", true)
+                    addIssue(issues, "background-restricted", "Background usage is restricted for $APP_NAME, which blocks alarms while the app is not open.", true)
                 }
             }
             val power = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager?
             if (power != null && !power.isIgnoringBatteryOptimizations(appContext.packageName)) {
-                addIssue(issues, "battery-optimized", "Battery optimization is on for Faceclaw; some phones delay alarms because of it.", true)
+                addIssue(issues, "battery-optimized", "Battery optimization is on for $APP_NAME; some phones delay alarms because of it.", true)
             }
             val audio = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager?
             if (audio != null && audio.getStreamVolume(AudioManager.STREAM_ALARM) == 0) {
-                addIssue(issues, "alarm-volume", "The phone's alarm volume is muted; Faceclaw raises it while ringing, but check it.", true)
+                addIssue(issues, "alarm-volume", "The phone's alarm volume is muted; $APP_NAME raises it while ringing, but check it.", true)
             }
             val maker = if (Build.MANUFACTURER == null) "" else Build.MANUFACTURER.lowercase(Locale.ROOT)
             if (maker.contains("xiaomi") || maker.contains("huawei") || maker.contains("oppo") || maker.contains("vivo")
                 || maker.contains("oneplus") || maker.contains("realme") || maker.contains("meizu") || maker.contains("asus")) {
-                addIssue(issues, "oem-killer", "This phone maker is known to stop background apps; allow Faceclaw to auto-start and run unrestricted (see dontkillmyapp.com).", true)
+                addIssue(issues, "oem-killer", "This phone maker is known to stop background apps; allow $APP_NAME to auto-start and run unrestricted (see dontkillmyapp.com).", true)
             }
             if (scheduleLooksStale(appContext)) {
-                addIssue(issues, "schedule-stale", "The system lost Faceclaw's next alarm (the app may have been force-stopped); it was re-armed.", false)
+                addIssue(issues, "schedule-stale", "The system lost $APP_NAME's next alarm (the app may have been force-stopped); it was re-armed.", false)
                 rescheduleAll(appContext, "self-check")
             }
             return issues.toString()

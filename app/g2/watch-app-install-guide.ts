@@ -6,9 +6,10 @@
  * only open that app and say what to do there.
  */
 import type { WatchAppInstallSource } from "../native/watch-app-install";
+import { APP_NAME } from "../version";
 
 /** Each app the watch app installs from: its name inside a sentence, and what to do once it's open. */
 export const WATCH_APP_INSTALLERS: Record<WatchAppInstallSource, { name: string; steps: string }> = {
-  "watch-app": { name: "the Watch app", steps: "Scroll down to Available Apps and tap Install next to Faceclaw." },
-  testflight: { name: "TestFlight", steps: "On Faceclaw's page, the button that installs the Apple Watch app is under Information." },
+  "watch-app": { name: "the Watch app", steps: `Scroll down to Available Apps and tap Install next to ${APP_NAME}.` },
+  testflight: { name: "TestFlight", steps: `On ${APP_NAME}'s page, the button that installs the Apple Watch app is under Information.` },
 };

@@ -35,6 +35,7 @@ import { loadPairedGlassesIdentity } from "../g2/device-addresses";
 import { glassesTypeSetting } from "../ui/dashboard-settings";
 import { setOnboardingCompleted, setPreviewOnlyMode } from "./onboarding-state";
 import { formatErrorMessage } from "../util/format-error";
+import { APP_NAME } from "../version";
 
 type CheckPhase = "checking" | "fonts" | "custom" | "flashable" | "newer-validated" | "newer" | "error";
 
@@ -277,7 +278,7 @@ export class OnboardingFirmwareCheckViewModel extends Observable {
       this.status = `An arm of your glasses is in safe mode: its firmware restarted repeatedly. Installing it again usually fixes this.\n\n${G1_CASE_INSTRUCTIONS}`;
     } else {
       this.headline = "Firmware Update Available";
-      this.status = `Your glasses run Faceclaw's firmware ${found.version ?? ""}, and this version of Faceclaw comes with ${G1V0_IMAGE.version}.\n\n${G1_CASE_INSTRUCTIONS}`;
+      this.status = `Your glasses run ${APP_NAME}'s firmware ${found.version ?? ""}, and this version of ${APP_NAME} comes with ${G1V0_IMAGE.version}.\n\n${G1_CASE_INSTRUCTIONS}`;
     }
   }
 
@@ -319,7 +320,7 @@ export class OnboardingFirmwareCheckViewModel extends Observable {
         this.headline = "Firmware Update Available";
         this.status =
           `Your glasses run ${describeFirmwareExtension(extension)}${version ? `, based on stock ${version}` : ""}. ` +
-          `This version of Faceclaw needs revision ${REQUIRED_FACECLAW_FIRMWARE_VERSION}. ` +
+          `This version of ${APP_NAME} needs revision ${REQUIRED_FACECLAW_FIRMWARE_VERSION}. ` +
           "Tap Install Firmware to update it.";
         break;
       case "other-custom":
@@ -327,7 +328,7 @@ export class OnboardingFirmwareCheckViewModel extends Observable {
         this.headline = "Other Custom Firmware";
         this.status =
           `Your glasses run ${describeFirmwareExtension(extension)}${version ? `, based on stock ${version}` : ""}. ` +
-          `Faceclaw needs its own custom firmware (revision ${REQUIRED_FACECLAW_FIRMWARE_VERSION}). ` +
+          `${APP_NAME} needs its own custom firmware (revision ${REQUIRED_FACECLAW_FIRMWARE_VERSION}). ` +
           "Tap Install Firmware to replace the current firmware with it.";
         break;
       case "flashable-stock":
@@ -335,14 +336,14 @@ export class OnboardingFirmwareCheckViewModel extends Observable {
         this.headline = "Ready to Install";
         this.status =
           `Your glasses run stock firmware ${version}. This is compatible — tap Install Firmware to flash ` +
-          "Faceclaw's custom firmware.";
+          `${APP_NAME}'s custom firmware.`;
         break;
       case "newer-stock-validated":
         this.setPhase("newer-validated");
         this.headline = "Ready to Install";
         this.status =
           `Your glasses run stock firmware ${version}, which is compatible. This version is newer than the ` +
-          `${BASE_STOCK_VERSION_TEXT} release Faceclaw's custom image is built from. You may not be able to ` +
+          `${BASE_STOCK_VERSION_TEXT} release ${APP_NAME}'s custom image is built from. You may not be able to ` +
           `use the official Even app without upgrading back to ${version} first (the official Even app will ` +
           `perform that upgrade for you if you re-pair it).`;
         break;
@@ -352,7 +353,7 @@ export class OnboardingFirmwareCheckViewModel extends Observable {
         this.headline = "Unrecognized Firmware";
         this.status =
           `Your glasses run stock firmware ${version}, which is newer than the ${BASE_STOCK_VERSION_TEXT} ` +
-          "release Faceclaw's custom image is built from. Flashing may not work correctly and carries extra risk. " +
+          `release ${APP_NAME}'s custom image is built from. Flashing may not work correctly and carries extra risk. ` +
           "You can proceed anyway, or go back.";
         break;
       default:
@@ -413,7 +414,7 @@ export class OnboardingFirmwareCheckViewModel extends Observable {
       version ? `based on stock ${version}` : "",
     ].filter(Boolean);
     this.status =
-      `Your glasses already run Faceclaw's custom firmware${details.length ? ` (${details.join(", ")})` : ""}. ` +
+      `Your glasses already run ${APP_NAME}'s custom firmware${details.length ? ` (${details.join(", ")})` : ""}. ` +
       (extractedFonts
         ? "The phone-side G2 fonts were extracted successfully. No flashing was needed — you're all set."
         : "The phone-side G2 fonts are present. No flashing needed — you're all set.");

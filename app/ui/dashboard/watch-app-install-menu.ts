@@ -3,6 +3,7 @@ import { WATCH_APP_INSTALLERS } from "../../g2/watch-app-install-guide";
 import { watchAppInstall, type WatchAppInstallSource } from "../../native/watch-app-install";
 import { type LayerContext } from "../layers";
 import { type MenuItem } from "../menu";
+import { APP_NAME } from "../../version";
 
 const LABEL = "Install watch app";
 
@@ -37,7 +38,7 @@ function installMenuItem(source: WatchAppInstallSource): MenuItem {
       if (handover === "opened") return;
       const message =
         handover === "waiting"
-          ? `Unlock your iPhone and open Faceclaw to go on to ${name}. ${steps}`
+          ? `Unlock your iPhone and open ${APP_NAME} to go on to ${name}. ${steps}`
           : `Couldn't open ${name} on your iPhone. Open it from the Home Screen. ${steps}`;
       ctx.stack.push(new TextViewerLayer(message, LABEL));
     },

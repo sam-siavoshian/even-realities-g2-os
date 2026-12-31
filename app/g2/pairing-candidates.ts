@@ -31,6 +31,7 @@ import {
   serialsMatch,
   type GlassesColorway,
 } from "./glasses-hardware-identity";
+import { APP_NAME } from "../version";
 
 export type PairCompleteness = "complete" | "left-only" | "right-only";
 
@@ -388,10 +389,10 @@ export function g1Row(pair: GlassesPairCandidate, context: RowContext = {}): Pai
       ? "Only the left arm has been seen — waiting for the right"
       : "Only the right arm has been seen — waiting for the left";
   } else if (pair.g1Firmware === "stock") {
-    armsSummary = "Runs Even's firmware. Faceclaw will install its own, with the glasses in the case";
+    armsSummary = `Runs Even's firmware. ${APP_NAME} will install its own, with the glasses in the case`;
     canSelect = true;
   } else if (pair.g1Firmware === "g1v0-safe") {
-    armsSummary = "In safe mode: the firmware restarted repeatedly. Faceclaw can install it again, with the glasses in the case";
+    armsSummary = `In safe mode: the firmware restarted repeatedly. ${APP_NAME} can install it again, with the glasses in the case`;
     canSelect = true;
   } else {
     armsSummary = "Left + right arms found. To pair, keep them in the case with the lid open";
@@ -505,7 +506,7 @@ export function rayneoRow(candidate: RayNeoCandidate, context: { pairedAddress?:
     imagePath: GENERIC_G2_IMAGE_PATH,
     hasVariantImage: false,
     ...presentationBase(candidate.proximity, isNearest, isPaired, warnings),
-    armsSummary: "Needs the Faceclaw custom firmware. First time: put it in pairing mode (on the charger, hold the button ~5 s until the light blinks blue).",
+    armsSummary: `Needs the ${APP_NAME} custom firmware. First time: put it in pairing mode (on the charger, hold the button ~5 s until the light blinks blue).`,
     canSelect: true,
   };
 }

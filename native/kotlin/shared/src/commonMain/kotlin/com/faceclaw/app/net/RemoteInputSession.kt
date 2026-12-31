@@ -1,5 +1,6 @@
 package com.faceclaw.app
 
+import com.faceclaw.app.APP_NAME
 import kotlin.jvm.JvmField
 import kotlin.jvm.JvmStatic
 
@@ -209,7 +210,7 @@ class RemoteInputSession(
         const val READ_TIMEOUT_MS = 5000L
 
         @JvmField
-        val TIMEOUT_RESPONSE = "{\"ok\":false,\"error\":\"timeout\",\"message\":\"Faceclaw did not respond in time.\"}"
+        val TIMEOUT_RESPONSE = "{\"ok\":false,\"error\":\"timeout\",\"message\":\"$APP_NAME did not respond in time.\"}"
 
         private val numericAddress = Regex("[0-9.]+|[0-9a-fA-F]*:[0-9a-fA-F:.]*(%[a-zA-Z0-9_.-]+)?")
 

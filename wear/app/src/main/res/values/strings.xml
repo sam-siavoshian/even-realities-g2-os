@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Faceclaw</string>
+    <string name="app_name">SamOS</string>
     <string name="speech_prompt_assistant">Ask the assistant</string>
     <string name="speech_prompt_app">Say what to type</string>
     <string name="keyboard_label_assistant">Ask the assistant</string>
