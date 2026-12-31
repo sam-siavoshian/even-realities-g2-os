@@ -1,636 +1,451 @@
-// The calculator app layer for FaceClaw: a spoken (or typed) problem in, an
-// exact answer on the lens.
-//
-// Deliberately thin. Everything mathematical belongs to math/ and everything
-// about the standing problem, follow-ups, and long runs belongs to
-// MathCoordinator. This layer owns only what is genuinely the app's: which
-// mode a fresh capture lands in, what the viewport shows, and how the
-// touchpad and the microphone are shared.
-
-import { GrayImage, type UiFont } from "../../graphics/image";
-import { getDefaultLargeFont, getDefaultMediumFont, getDefaultSmallFont } from "../../graphics/ui-fonts";
-import { wrapText, truncateText } from "../../graphics/textwrap";
-import { lineStep } from "../../ui/metrics";
-import { GESTURE_CLICK, GESTURE_DOUBLE_CLICK, GESTURE_SCROLL, gestureHints, type InputEvent } from "../../ui/gestures";
-import { type Layer, type LayerActions, type LayerContext } from "../../ui/layers";
-import { ConfigSettingBoolean, ConfigSettingEnum } from "../../ui/dashboard-settings";
-import { shell } from "../../ui/shell/shell";
-import { voiceControlBridge, type VoiceTranscriptEvent } from "../../native/voice-control";
-import { voiceActivity } from "../../ui/shell/voice-activity";
-import { type MathBranchOutcome, MathCoordinator } from "./math/coordinator";
-import { type LongRunOffer, type LongRunProgress, offerGlassesPrompt, progressText } from "./math/workload";
-import { plain } from "./math/text-renderer";
-import { drawGraph } from "./calculator-graph";
-import { type CalculatorListening, type CalculatorMode, CALCULATOR_MODES, cycleMode, isDictationCancellation, isWorthAnswering, listeningLabel, modeCommand, modeLabel } from "./calculator-commands";
-
-// ---------------------------------------------------------------------------
-// Settings
-
-/** The mode a fresh capture lands in. Also what scrolling cycles. */
-export const calculatorModeSetting = new ConfigSettingEnum<CalculatorMode>({
-  id: "calculator-mode",
-  label: "Default mode",
-  storageKey: "calculator.defaultMode",
-  defaultValue: "solve",
-  values: [...CALCULATOR_MODES],
-  formatValue: modeLabel,
-  description:
-    "What a freshly stated problem does. On the glasses, scroll applies another mode — or walks Explain steps — and tap toggles the mic.",
-});
-
-export const calculatorListeningSetting = new ConfigSettingEnum<CalculatorListening>({
-  id: "calculator-listening",
-  label: "Listening",
-  storageKey: "calculator.listening",
-  defaultValue: "tap",
-  values: ["tap", "continuous"],
-  formatValue: listeningLabel,
-  description:
-    "Tap to talk captures one problem per tap. Continuous listens the whole time the calculator is in front, answering anything that sounds like maths.",
-});
-
-export const calculatorDegreesSetting = new ConfigSettingBoolean({
-  id: "calculator-degrees",
-  label: "Trigonometry in degrees",
-  storageKey: "calculator.usesDegrees",
-  defaultValue: false,
-  description: "Evaluate sin/cos/tan in degrees instead of radians.",
-});
-
-// The calculator's id for shared continuous capture, and its claim on the mic
-// while a dictation is armed.
-const CONTINUOUS_CLIENT = "calculator";
-const DICTATION_HOLDER = "calculator-dictation";
-
-// ---------------------------------------------------------------------------
-// Layout
-
 /**
- * The column the view is laid out in: the window's width inside the padding
- * suggested for its side edges (viewport.ts). Tabs, text, the plot and the
- * footer all start at its left; centred text is centred in it.
+ * The calculator on the glasses: the sum and its answer, large, over the
+ * earlier sums and a keypad.
+ *
+ * Nothing is lit until the wearer reaches for the keypad, and until then a
+ * tap (or a pinch) speaks. Four-way input moves from key to key, starting at
+ * the 5 in the middle; a watch crown runs through the keys in reading order;
+ * the glasses' arms and the ring, which only go up and down, pick a row
+ * first and then the key in it, as in the launcher. Holding speaks anywhere.
  */
-type Column = { x: number; width: number };
+import { getFont } from "../../graphics/bdffont";
+import { renderSvgIcon } from "../../graphics/icons";
+import { GrayImage, type UiFont } from "../../graphics/image";
+import { ensurePreinstalledFonts, installedFontPath } from "../../graphics/installed-fonts";
+import { clampLines, truncateLeft, truncateText, wrapText } from "../../graphics/textwrap";
+import { TtfFont } from "../../graphics/ttf-font";
+import { getDefaultMediumFont, getDefaultSmallFont, getUiFontSelection } from "../../graphics/ui-fonts";
+import { scaledUi } from "../../graphics/ui-scale";
+import { type InputEvent, isWatchInput } from "../../ui/gestures";
+import { type Layer, type LayerContext } from "../../ui/layers";
+import { scrollToKeepSelectionVisible } from "../../ui/menu";
+import { centeredTextY, lineStep } from "../../ui/metrics";
+import { type LongPressVoice, shell } from "../../ui/shell/shell";
+import { paddedRect, type Viewport } from "../../ui/viewport";
+import { clamp } from "../../util/numeric-util";
+import {
+  BACKSPACE,
+  BRACKETS,
+  type CalculatorAnswer,
+  type CalculatorKey,
+  type CalculatorModel,
+  CLEAR,
+  type EarlierSum,
+  EQUALS,
+} from "./calculator-model";
+import { DIVIDE, isDigit, MINUS, PERCENT, PLUS, TIMES } from "./sum";
 
-/** Below the tabs' text top: their underline, and where the body starts. */
-const TAB_UNDERLINE_OFFSET = 20;
-const BODY_TOP_OFFSET = 31;
-/** Indent, on both sides, of wrapped body text (a failure's reason, a step's detail, an answer). */
-const BODY_INDENT = 8;
-/** The same for the prompt of an empty view, which keeps well clear of the sides. */
-const PROMPT_INDENT = 24;
+const KEYS: readonly (readonly CalculatorKey[])[] = [
+  ["7", "8", "9", DIVIDE, BACKSPACE],
+  ["4", "5", "6", TIMES, PERCENT],
+  ["1", "2", "3", MINUS, BRACKETS],
+  [CLEAR, "0", ".", PLUS, EQUALS],
+];
+const ROWS = KEYS.length;
+const COLUMNS = KEYS[0]!.length;
+/** The 5: no digit is more than two moves away. */
+const START = { row: 1, column: 1 };
 
-// ---------------------------------------------------------------------------
-// Layer
+/** The sum and answer's share of the height, and the keypad's of the width. */
+const DISPLAY_SHARE = 0.36;
+const KEYPAD_SHARE = 0.58;
+/** The line of the sum's share of the display. */
+const SUM_LINE_SHARE = 0.24;
+/** Between the earlier sums and the keypad. */
+const HISTORY_GAP = 16;
+/** Beside an earlier sum in its highlight, and between it and its answer on one line. */
+const HISTORY_INSET = 10;
+/** An earlier sum cut shorter than this isn't worth its place. */
+const MIN_SUM_LENGTH = 6;
+/** Around the lit key, so that neighbours never touch. */
+const KEY_INSET = 2;
+const KEY_RADIUS = 10;
+/** The keypad's text, as a share of a row's height. */
+const KEY_TEXT_SHARE = 0.6;
+
+/** Text sizes, largest first; the first that fits is used. */
+const TEXT_SIZES = [104, 88, 76, 64, 56, 48, 42, 36, 32, 28, 24, 20, 17, 14];
+/** Words are easier to take in than digits, and smaller. */
+const MAX_WORDS_SIZE = 32;
+const MAX_WORD_LINES = 2;
+/** A power of ten's exponent against the digits. */
+const EXPONENT_SCALE = 0.55;
+
+const ANSWER_VALUE = 255;
+const LIVE_ANSWER_VALUE = 205;
+const EMPTY_VALUE = 110;
+const SUM_VALUE = 160;
+const HISTORY_SUM_VALUE = 120;
+const LIT_HISTORY_SUM_VALUE = 180;
+const HISTORY_ANSWER_VALUE = 190;
+const HINT_VALUE = 140;
+const DIGIT_VALUE = 225;
+const SIGN_VALUE = 165;
+const LIT_VALUE = 255;
+/** Brighter than a menu's highlight, as the eyes are on the answer more than on the key. */
+const LIT_FILL = 40;
+const LIT_STROKE = 110;
+
+const HINT = "Hold and say a sum";
+
+/** Lucide's "delete". */
+const BACKSPACE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"/><path d="m12 9 6 6"/><path d="m18 9-6 6"/></svg>';
+/** Without the icon. */
+const BACKSPACE_TEXT = "«";
+
+/** What is lit: nothing, a row to pick a key from, a key, or an earlier sum. */
+type Lit = "nothing" | "row" | "key" | "history";
+
+type Rect = { x: number; y: number; width: number; height: number };
+type Layout = { display: Rect; history: Rect; keypad: Rect };
+
+function layoutFor(viewport: Viewport): Layout {
+  const { x, y, width, height } = paddedRect(viewport);
+  const displayHeight = Math.round(height * DISPLAY_SHARE);
+  const keypadWidth = Math.round(width * KEYPAD_SHARE);
+  const below = { y: y + displayHeight, height: height - displayHeight };
+  return {
+    display: { x, y, width, height: displayHeight },
+    history: { x, width: width - keypadWidth - HISTORY_GAP, ...below },
+    keypad: { x: x + width - keypadWidth, width: keypadWidth, ...below },
+  };
+}
+
+function keyRect({ keypad }: Layout, row: number, column: number): Rect {
+  const width = keypad.width / COLUMNS, height = keypad.height / ROWS;
+  const left = Math.round(keypad.x + column * width), top = Math.round(keypad.y + row * height);
+  return { x: left, y: top, width: Math.round(keypad.x + (column + 1) * width) - left, height: Math.round(keypad.y + (row + 1) * height) - top };
+}
+
+/** What input goes to next; only outlined while the app hasn't got the input. */
+function drawLit(image: GrayImage, { x, y, width, height }: Rect, isFocused: boolean): void {
+  const box = [x + KEY_INSET, y + KEY_INSET, width - 2 * KEY_INSET, height - 2 * KEY_INSET] as const;
+  if (isFocused) image.fillRoundedRect(...box, LIT_FILL, scaledUi(KEY_RADIUS));
+  image.drawRoundedRect(...box, LIT_STROKE, scaledUi(KEY_RADIUS));
+}
+
+/** The UI's own typeface at any size. */
+function fontOfSize(size: number): UiFont {
+  const selection = getUiFontSelection();
+  if (selection.kind === "ttf") {
+    ensurePreinstalledFonts();
+    const font = TtfFont.load(installedFontPath(selection.file), size);
+    if (font) return font;
+  }
+  return size >= 32 ? getFont("terminus32") : size >= 24 ? getFont("terminus24") : getDefaultMediumFont();
+}
+
+function largestFont(height: number, fits: (font: UiFont) => boolean = () => true, maxSize = Infinity): UiFont | null {
+  for (const size of TEXT_SIZES) {
+    if (size > maxSize) continue;
+    const font = fontOfSize(size);
+    if (font.lineHeight <= height && fits(font)) return font;
+  }
+  return null;
+}
 
 export class CalculatorLayer implements Layer {
-  /** Rebound by the window factory once the window exists. */
-  requestRender: () => void = () => {};
+  readonly acceptsDirectional = true;
+  private lit: Lit = "nothing";
+  private row = START.row;
+  private column = START.column;
+  private historyIndex = 0;
+  private historyTop = 0;
+  /** What was lit before the earlier sums were. */
+  private litBeforeHistory: Lit = "nothing";
+  private isTalkAsked = false;
+
+  constructor(private readonly model: CalculatorModel) {}
 
   /**
-   * The last thing said to the calculator, so the view can show what it
-   * heard next to what it made of it — the only way a wearer can tell a
-   * mis-heard problem from a wrong answer.
+   * What holding does, for the shell. While something is lit a pinch has to
+   * press it, so holding then comes here as input instead (see handleInput).
    */
-  private lastInput = "";
-  private lastAnswer = "";
-  private lastFailure: string | null = null;
-  private working = false;
-  /** True while one finalized utterance is armed for capture. */
-  private dictating = false;
-  private foreground = true;
-  private continuousActive = false;
-  private unsubscribeTranscript: (() => void) | null = null;
-  private lastDeepAnswer: MathBranchOutcome | null = null;
-
-  constructor(
-    private readonly coordinator: MathCoordinator,
-    private readonly actions: LayerActions,
-    private readonly textInput?: () => Promise<void>,
-  ) {
-    this.coordinator.setUsesDegrees(calculatorDegreesSetting.get());
-    this.coordinator.onChanged = () => this.handleCoordinatorChanged();
-    if (!this.textInput) this.unsubscribeTranscript = voiceControlBridge.onTranscript((event) => this.onTranscript(event));
+  get voice(): LongPressVoice | null {
+    return this.lit === "nothing" || this.isTalkAsked ? "send" : null;
   }
 
-  private get mode(): CalculatorMode {
-    return calculatorModeSetting.get();
+  /** Come back to: ready to speak, unless a sum was left half entered. */
+  onFocus(): void {
+    if (!this.model.isEntering) this.unlight();
   }
 
-  private get listening(): CalculatorListening {
-    return calculatorListeningSetting.get();
+  showHistory(): void {
+    if (!this.model.earlierSums.length) return;
+    if (this.lit !== "history") this.litBeforeHistory = this.lit;
+    this.lit = "history";
+    this.historyIndex = 0;
   }
-
-  // -------------------------------------------------------------------------
-  // Lifecycle
-
-  onRemoved(): void {
-    this.stopListening();
-    this.unsubscribeTranscript?.();
-    this.unsubscribeTranscript = null;
-    this.coordinator.onChanged = null;
-  }
-
-  /** Foreground/background transitions, forwarded by the window factory. */
-  setForeground(foreground: boolean): void {
-    if (this.foreground === foreground) return;
-    this.foreground = foreground;
-    if (!foreground) {
-      this.stopListening();
-    } else {
-      this.refreshListening();
-    }
-  }
-
-  /** Apply a settings change: degrees and the listening mode both act immediately. */
-  applySettings(): void {
-    this.coordinator.setUsesDegrees(calculatorDegreesSetting.get());
-    this.refreshListening();
-    this.requestRender();
-  }
-
-  private refreshListening(): void {
-    if (this.textInput) return;
-    if (!this.foreground) return;
-    if (this.listening === "continuous") {
-      if (!this.continuousActive) {
-        this.continuousActive = true;
-        void this.actions.startContinuousVoiceCapture(CONTINUOUS_CLIENT);
-      }
-    } else if (this.continuousActive) {
-      this.continuousActive = false;
-      void this.actions.stopContinuousVoiceCapture(CONTINUOUS_CLIENT);
-    }
-  }
-
-  private stopListening(): void {
-    if (this.dictating) {
-      void this.actions.stopVoiceCapture();
-      this.setDictating(false);
-    }
-    if (this.continuousActive) {
-      this.continuousActive = false;
-      void this.actions.stopContinuousVoiceCapture(CONTINUOUS_CLIENT);
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Asking
-
-  /**
-   * Put a problem (or a follow-up command) to the calculator.
-   *
-   * Command first, problem second. "graph it" contains no operator and would
-   * fail as an expression, and a wearer who says it expects the plot of what
-   * is already on the lens rather than an error about the word "it".
-   */
-  submit(text: string): void {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    this.lastInput = trimmed;
-    this.lastFailure = null;
-
-    const selected = modeCommand(trimmed);
-    if (selected) {
-      this.performFollowUp(selected);
-      return;
-    }
-
-    const target = this.mode;
-    this.working = true;
-    this.requestRender();
-    void this.coordinator.answerSpoken(trimmed).then((outcome) => {
-      // A fresh problem lands in the app's mode: solving is the default, but
-      // a wearer whose default is "graph" said the problem in order to see it
-      // plotted, not to read its root.
-      if (outcome.kind === "value" && target !== "solve") {
-        outcome = this.coordinator.run(target, "");
-      }
-      this.working = false;
-      this.applyOutcome(outcome);
-    });
-  }
-
-  /**
-   * Re-run the standing problem through a different presentation branch.
-   * This is the one action used by scroll cycling, spoken "… it" commands,
-   * and the window menu, so changing mode can never mean "change a setting
-   * but leave the old answer up".
-   */
-  performFollowUp(selected: CalculatorMode): void {
-    calculatorModeSetting.set(selected);
-    if (!this.coordinator.hasProblem) {
-      this.lastFailure = "No problem yet";
-      this.requestRender();
-      return;
-    }
-    this.working = false;
-    this.lastFailure = null;
-    this.applyOutcome(this.coordinator.run(selected, ""));
-  }
-
-  clear(): void {
-    this.working = false;
-    this.lastInput = "";
-    this.lastAnswer = "";
-    this.lastFailure = null;
-    this.coordinator.handleRingAction("exit");
-    this.requestRender();
-  }
-
-  private applyOutcome(outcome: MathBranchOutcome | null): void {
-    if (outcome?.kind === "value") {
-      this.lastAnswer = outcome.text;
-      this.lastFailure = null;
-    } else if (outcome?.kind === "failure") {
-      this.lastFailure = outcome.reason;
-    }
-    this.requestRender();
-  }
-
-  private handleCoordinatorChanged(): void {
-    // The answer a deeper pass produced arrives on its own channel; fold it
-    // into the standing answer the moment it lands.
-    const deep = this.coordinator.deepAnswer;
-    if (deep && deep !== this.lastDeepAnswer) {
-      this.lastDeepAnswer = deep;
-      this.applyOutcome(deep);
-      return;
-    }
-    this.requestRender();
-  }
-
-  // -------------------------------------------------------------------------
-  // Dictation
-
-  /**
-   * Arm exactly one finalized utterance. One, not a listening window: the
-   * indicator on the lens is what makes this honest, and a calculator that
-   * quietly held the microphone open would be indistinguishable from one
-   * that did not.
-   */
-  beginDictation(): void {
-    if (this.textInput) { void this.textInput(); return; }
-    if (this.dictating) return;
-    this.setDictating(true);
-    void this.actions.startVoiceCapture(true);
-    this.requestRender();
-  }
-
-  /**
-   * Arm or disarm dictation, holding the mic claim for it as the voice dialog
-   * does: the Microphones app and EvenHub mic apps stand down meanwhile (in
-   * 4-mic mode their stream would otherwise reach the recognizer).
-   */
-  private setDictating(dictating: boolean): void {
-    this.dictating = dictating;
-    voiceActivity.setActive(dictating, DICTATION_HOLDER);
-  }
-
-  cancelDictation(): void {
-    if (!this.dictating) return;
-    void this.actions.stopVoiceCapture();
-    this.setDictating(false);
-    this.requestRender();
-  }
-
-  /**
-   * A finalized utterance reached the app.
-   *
-   * In tap mode this only ever arrives because the wearer armed it, so it is
-   * always taken. In continuous mode it also arrives from ordinary room
-   * speech, and there it has to clear the looks-like-maths gate first —
-   * otherwise every sentence in the room becomes a failed calculation on the
-   * lens.
-   */
-  private onTranscript(event: VoiceTranscriptEvent): void {
-    if (!event.isFinal) return;
-    const text = event.text.trim();
-    if (!text) return;
-    const armed = this.dictating;
-    const continuous = this.continuousActive && this.foreground;
-    if (!armed && !continuous) return;
-    if (armed) {
-      void this.actions.stopVoiceCapture();
-      this.setDictating(false);
-    }
-    // A standing offer or a run in flight owns the next yes/no said in the
-    // room ("keep going", "never mind", "stop").
-    const longRunAnswer = this.coordinator.handleLongRunUtterance(text);
-    if (longRunAnswer) {
-      this.applyOutcome(longRunAnswer);
-      return;
-    }
-    if (armed && isDictationCancellation(text)) {
-      this.requestRender();
-      return;
-    }
-    if (!armed && !isWorthAnswering(text)) return;
-    this.submit(text);
-  }
-
-  // -------------------------------------------------------------------------
-  // Input
 
   receiveTextInput(text: string): void {
-    this.submit(text);
+    this.unlight();
+    void this.model.say(text);
   }
 
-  handleInput(event: InputEvent, _ctx: LayerContext): void {
+  handleInput(event: InputEvent): void {
     switch (event.type) {
+      case "long-press":
+        this.talk();
+        return;
+      case "double-click":
+        this.goBack(event);
+        return;
+      case "click":
+        this.select(event);
+        return;
       case "scroll-up":
-      case "scroll-down": {
-        const forward = event.type === "scroll-down";
-        // While Explain is showing a step sequence the scroll walks it — the
-        // coordinator owns that, and asking it first is what keeps one
-        // gesture from meaning two things at once. Otherwise scroll cycles
-        // the MODE, because the mode is what the wearer changes between
-        // problems and the steps only exist inside one of the three modes.
-        if (this.mode === "explain" && this.coordinator.stepPosition !== null) {
-          this.applyOutcome(this.coordinator.handleRingAction(forward ? "forward" : "back"));
-          return;
-        }
-        const next = cycleMode(this.mode, forward);
-        if (this.coordinator.hasProblem) {
-          this.performFollowUp(next);
-        } else {
-          calculatorModeSetting.set(next);
-          this.requestRender();
-        }
+      case "scroll-down":
+        this.scroll(event.type === "scroll-down" ? 1 : -1, isWatchInput(event));
         return;
-      }
-
-      case "click": {
-        // A standing offer owns the tap: accept and start the long run.
-        if (this.coordinator.hasLongRunInteraction) {
-          this.applyOutcome(this.coordinator.handleRingAction("commit"));
-          return;
-        }
-        if (this.dictating) {
-          this.cancelDictation();
-        } else {
-          this.beginDictation();
-        }
+      case "swipe-up":
+      case "swipe-down":
+        this.moveVertically(event.type === "swipe-down" ? 1 : -1);
         return;
-      }
-
-      case "double-click": {
-        if (this.dictating) {
-          this.cancelDictation();
-          return;
-        }
-        if (this.coordinator.isRunningLong || this.coordinator.pendingLongRun) {
-          // Stop the run, or turn the offer down; the shallow answer stands.
-          this.applyOutcome(this.coordinator.handleRingAction("exit"));
-          return;
-        }
-        // The standard leave-the-app gesture.
-        shell.yieldFocusToSidebar();
+      case "swipe-left":
+      case "swipe-right":
+        this.moveSideways(event.type === "swipe-right" ? 1 : -1);
         return;
-      }
-
       default:
         return;
     }
+  }
+
+  /** A touch on the phone's mirror: presses the key, or takes the earlier answer, that is there. */
+  hitTest(x: number, y: number, ctx: LayerContext): boolean {
+    const layout = layoutFor(ctx.stack.getBaseSize());
+    for (let row = 0; row < ROWS; row++) {
+      for (let column = 0; column < COLUMNS; column++) {
+        const key = keyRect(layout, row, column);
+        if (x < key.x || x >= key.x + key.width || y < key.y || y >= key.y + key.height) continue;
+        this.model.press(KEYS[row]![column]!);
+        return true;
+      }
+    }
+    const { history } = layout;
+    const line = Math.floor((y - history.y) / (history.height / ROWS));
+    const entry = line >= 0 && x < history.x + history.width ? this.model.earlierSums[this.historyTop + line] : undefined;
+    if (entry) this.model.reuse(entry);
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Moving and pressing
+
+  private unlight(): void {
+    this.lit = "nothing";
+    this.row = START.row;
+    this.column = START.column;
+  }
+
+  private talk(): void {
+    this.isTalkAsked = true;
+    shell.startVoiceInput();
+    this.isTalkAsked = false;
+  }
+
+  private select(event: InputEvent): void {
+    switch (this.lit) {
+      case "nothing":
+        this.talk();
+        return;
+      case "row":
+        this.lit = "key";
+        return;
+      case "key":
+        this.model.press(KEYS[this.row]![this.column]!);
+        // The next key may be in any row.
+        if (!isWatchInput(event)) this.lit = "row";
+        return;
+      case "history": {
+        const entry = this.model.earlierSums[this.historyIndex];
+        if (entry) this.model.reuse(entry);
+        this.leaveHistory();
+      }
+    }
+  }
+
+  private goBack(event: InputEvent): void {
+    if (this.lit === "history") this.leaveHistory();
+    else if (this.lit === "key" && !isWatchInput(event)) this.lit = "row";
+    else shell.yieldFocusToSidebar();
+  }
+
+  private leaveHistory(): void {
+    this.lit = this.litBeforeHistory;
+  }
+
+  private moveInHistory(step: number): void {
+    this.historyIndex = clamp(this.historyIndex + step, 0, this.model.earlierSums.length - 1);
+  }
+
+  private scroll(step: number, isCrown: boolean): void {
+    if (this.lit === "history") {
+      this.moveInHistory(step);
+    } else if (isCrown) {
+      const count = ROWS * COLUMNS;
+      const index = (this.row * COLUMNS + this.column + step + count) % count;
+      this.row = Math.floor(index / COLUMNS);
+      this.column = index % COLUMNS;
+      this.lit = "key";
+    } else if (this.lit === "key") {
+      this.column = (this.column + step + COLUMNS) % COLUMNS;
+    } else {
+      this.row = (this.row + step + ROWS) % ROWS;
+      this.lit = "row";
+    }
+  }
+
+  private moveVertically(step: number): void {
+    if (this.lit === "history") {
+      this.moveInHistory(step);
+      return;
+    }
+    this.row = clamp(this.row + step, 0, ROWS - 1);
+    this.lit = "key";
+  }
+
+  /** Left of the keypad are the earlier sums, and left of those the way out. */
+  private moveSideways(step: number): void {
+    if (this.lit === "history") {
+      if (step > 0) this.leaveHistory();
+      else shell.yieldFocusToSidebar();
+      return;
+    }
+    if (this.column + step < 0) {
+      if (this.model.earlierSums.length) this.showHistory();
+      else shell.yieldFocusToSidebar();
+      return;
+    }
+    this.column = Math.min(COLUMNS - 1, this.column + step);
+    this.lit = "key";
   }
 
   // -------------------------------------------------------------------------
   // Paint
 
   paint(ctx: LayerContext): GrayImage {
-    const { width, height, padding } = ctx.stack.getBaseSize();
-    const image = new GrayImage(width, height, 0);
-    const small = getDefaultSmallFont();
-    const column: Column = { x: padding.left, width: Math.max(0, width - padding.left - padding.right) };
-
-    // The tabs sit at the top edge's padding and the footer at the bottom's;
-    // the body is what lies between.
-    this.paintTabs(image, small, column, padding.top);
-
-    const footerY = height - padding.bottom - small.lineHeight;
-    const bodyTop = padding.top + BODY_TOP_OFFSET;
-    let bodyBottom = footerY - 4;
-
-    // A standing offer or a running deep pass takes the rows just above the
-    // footer, whatever view is behind it.
-    const offer = this.coordinator.pendingLongRun;
-    const progress = this.coordinator.longRunProgress;
-    if (offer || progress) {
-      bodyBottom = this.paintLongRunPanel(image, small, column, bodyBottom, offer, progress);
-    }
-
-    if (this.working) {
-      this.drawCentered(image, small, column, Math.round((bodyTop + bodyBottom) / 2) - 8, "Working…", 180);
-    } else if (this.lastFailure !== null) {
-      this.paintFailure(image, small, column, bodyTop, bodyBottom);
-    } else if (this.mode === "explain" && this.coordinator.stepPosition !== null) {
-      this.paintExplain(image, column, bodyTop, bodyBottom);
-    } else if (this.mode === "graph" && this.coordinator.lastGraph) {
-      this.paintGraph(image, small, column, bodyTop, bodyBottom);
-    } else if (this.lastAnswer) {
-      this.paintAnswer(image, column, bodyTop, bodyBottom);
-    } else {
-      this.paintEmpty(image, small, column, bodyTop, bodyBottom);
-    }
-
-    image.drawText(small, column.x, footerY, this.footerHints(), 110);
+    const viewport = ctx.stack.getBaseSize();
+    const image = new GrayImage(viewport.width, viewport.height, 0);
+    const layout = layoutFor(viewport);
+    const isFocused = ctx.stack.isFocused();
+    this.paintDisplay(image, layout.display);
+    this.paintHistory(image, layout.history, isFocused);
+    this.paintKeypad(image, layout, isFocused);
     return image;
   }
 
-  /** The three modes as tabs from `y` down, plus the deg/listening status chips. */
-  private paintTabs(image: GrayImage, font: UiFont, column: Column, y: number): void {
-    let x = column.x;
-    const underlineY = y + TAB_UNDERLINE_OFFSET;
-    for (const mode of CALCULATOR_MODES) {
-      const label = modeLabel(mode);
-      const active = mode === this.mode;
-      image.drawText(font, x, y, label, active ? 245 : 105);
-      image.drawLine(x, underlineY, x + font.measureText(label), underlineY, active ? 200 : 30);
-      x += font.measureText(label) + 18;
-    }
+  private paintDisplay(image: GrayImage, display: Rect): void {
+    const sumHeight = Math.max(Math.round(display.height * SUM_LINE_SHARE), getDefaultMediumFont().lineHeight);
+    const sumFont = largestFont(sumHeight) ?? getDefaultSmallFont();
+    const right = display.x + display.width;
+    const sum = truncateLeft(sumFont, this.model.sumLine, display.width);
+    if (sum) image.drawText(sumFont, right - sumFont.measureText(sum), display.y, sum, SUM_VALUE);
 
-    const chips: string[] = [];
-    if (calculatorDegreesSetting.get()) chips.push("deg");
-    if (this.dictating) chips.push("listening…");
-    else if (this.continuousActive && this.foreground) chips.push("mic on");
-    if (chips.length > 0) {
-      const text = chips.join(" · ");
-      image.drawText(font, column.x + column.width - font.measureText(text), y, text, this.dictating ? 220 : 110);
-    }
+    const answer = this.model.answer;
+    if (!answer) return;
+    const box = { ...display, y: display.y + sumHeight, height: display.height - sumHeight };
+    if (answer.kind === "words") this.paintWords(image, box, answer.text);
+    else this.paintNumber(image, box, answer);
   }
 
-  private paintFailure(
-    image: GrayImage,
-    font: UiFont,
-    column: Column,
-    bodyTop: number,
-    bodyBottom: number,
-  ): void {
-    this.paintHeardLine(image, font, column, bodyTop);
-    const top = this.lastInput ? bodyTop + lineStep(font) + 6 : bodyTop + 8;
-    const lines = wrapText(font, this.lastFailure ?? "", column.width - 2 * BODY_INDENT);
+  private paintNumber(image: GrayImage, box: Rect, { number, unit, isFinal }: Extract<CalculatorAnswer, { kind: "number" }>): void {
+    const text = number.exponent === null ? number.digits + unit : `${number.digits} ${TIMES} 10`;
+    const exponent = number.exponent === null ? "" : String(number.exponent).replace("-", MINUS);
+    const exponentFont = (font: UiFont) => largestFont(font.lineHeight * EXPONENT_SCALE) ?? getDefaultSmallFont();
+    const widthIn = (font: UiFont) => font.measureText(text) + (exponent ? exponentFont(font).measureText(exponent) : 0);
+    const font = largestFont(box.height, (candidate) => widthIn(candidate) <= box.width) ?? getDefaultSmallFont();
+    const value = isFinal ? ANSWER_VALUE : this.model.isEmpty ? EMPTY_VALUE : LIVE_ANSWER_VALUE;
+    const x = box.x + box.width - widthIn(font), y = centeredTextY(font, box.y, box.height);
+    image.drawText(font, x, y, text, value);
+    if (exponent) image.drawText(exponentFont(font), x + font.measureText(text), y, exponent, value);
+  }
+
+  private paintWords(image: GrayImage, box: Rect, text: string): void {
+    const oneLine = largestFont(box.height, (font) => font.measureText(text) <= box.width, MAX_WORDS_SIZE);
+    const font = oneLine ?? getDefaultMediumFont();
+    const lines = oneLine ? [text] : clampLines(font, wrapText(font, text, box.width), MAX_WORD_LINES, box.width);
     const step = lineStep(font);
-    const maxLines = Math.max(1, Math.floor((bodyBottom - top) / step));
-    for (let index = 0; index < Math.min(lines.length, maxLines); index++) {
-      image.drawText(font, column.x + BODY_INDENT, top + index * step, lines[index]!, 200);
-    }
-  }
-
-  private paintExplain(image: GrayImage, column: Column, bodyTop: number, bodyBottom: number): void {
-    const small = getDefaultSmallFont();
-    const medium = getDefaultMediumFont();
-    const position = this.coordinator.stepPosition;
-    const steps = this.coordinator.explanationSteps;
-    const step = position ? steps[position.index] : undefined;
-    if (!position || !step) return;
-
-    let y = bodyTop + 2;
-    image.drawText(small, column.x, y, `Step ${position.index + 1} of ${position.total}`, 130);
-    y += lineStep(small) + 2;
-    image.drawText(medium, column.x, y, truncateText(medium, step.title, column.width), 245);
-    y += lineStep(medium) + 2;
-    image.drawText(medium, column.x, y, truncateText(medium, plain(step.expression), column.width), 220);
-    y += lineStep(medium) + 6;
-
-    const detailLines = wrapText(small, step.detail, column.width - 2 * BODY_INDENT);
-    const stepPitch = lineStep(small);
-    const maxLines = Math.max(0, Math.floor((bodyBottom - y) / stepPitch));
-    for (let index = 0; index < Math.min(detailLines.length, maxLines); index++) {
-      image.drawText(small, column.x + BODY_INDENT, y + index * stepPitch, detailLines[index]!, 150);
-    }
-  }
-
-  private paintGraph(
-    image: GrayImage,
-    font: UiFont,
-    column: Column,
-    bodyTop: number,
-    bodyBottom: number,
-  ): void {
-    const graph = this.coordinator.lastGraph;
-    if (!graph) return;
-    const headline = this.lastAnswer.split("\n")[0] ?? "";
-    image.drawText(font, column.x, bodyTop, truncateText(font, headline, column.width), 200);
-    // The plot's frame spans the column, so it meets the side padding itself.
-    const plotTop = bodyTop + lineStep(font) + 4;
-    drawGraph(image, graph, {
-      x: column.x,
-      y: plotTop,
-      width: column.width,
-      height: Math.max(2, bodyBottom - plotTop),
+    const top = box.y + Math.round((box.height - lines.length * step) / 2);
+    lines.forEach((line, index) => {
+      image.drawText(font, box.x + box.width - font.measureText(line), top + index * step, line, ANSWER_VALUE);
     });
   }
 
-  private paintAnswer(image: GrayImage, column: Column, bodyTop: number, bodyBottom: number): void {
-    const small = getDefaultSmallFont();
-    this.paintHeardLine(image, small, column, bodyTop);
-    const top = this.lastInput ? bodyTop + lineStep(small) + 4 : bodyTop;
-
-    // A short single-line answer earns the large font; anything longer drops
-    // to the medium font and wraps.
-    const lines = this.lastAnswer.split("\n");
-    const large = getDefaultLargeFont();
-    const maxWidth = column.width - 2 * BODY_INDENT;
-    if (lines.length === 1 && large.measureText(lines[0]!) <= maxWidth) {
-      const y = Math.round((top + bodyBottom - large.lineHeight) / 2);
-      this.drawCentered(image, large, column, y, lines[0]!, 245);
+  private paintHistory(image: GrayImage, box: Rect, isFocused: boolean): void {
+    const font = getDefaultSmallFont();
+    const entries = this.model.earlierSums;
+    if (!entries.length) {
+      if (!this.model.isEmpty || this.lit !== "nothing") return;
+      const lines = wrapText(font, HINT, box.width);
+      const top = box.y + Math.round((box.height - lines.length * lineStep(font)) / 2);
+      lines.forEach((line, index) => image.drawText(font, box.x, top + index * lineStep(font), line, HINT_VALUE));
       return;
     }
-    const medium = getDefaultMediumFont();
-    const wrapped = lines.flatMap((line) => wrapText(medium, line, maxWidth));
-    const step = lineStep(medium);
-    const maxLines = Math.max(1, Math.floor((bodyBottom - top) / step));
-    const shown = wrapped.slice(0, maxLines);
-    let y = Math.max(top, Math.round((top + bodyBottom - shown.length * step) / 2));
-    for (const line of shown) {
-      this.drawCentered(image, medium, column, y, line, 235);
-      y += step;
-    }
+    const isLit = this.lit === "history";
+    this.historyIndex = isLit ? clamp(this.historyIndex, 0, entries.length - 1) : 0;
+    this.historyTop = isLit ? scrollToKeepSelectionVisible(this.historyTop, this.historyIndex, ROWS, entries.length) : 0;
+    // One beside each row of keys.
+    entries.slice(this.historyTop, this.historyTop + ROWS).forEach((entry, line) => {
+      const top = Math.round(box.y + (line * box.height) / ROWS);
+      const row = { x: box.x, y: top, width: box.width, height: Math.round(box.y + ((line + 1) * box.height) / ROWS) - top };
+      const isSelected = isLit && this.historyTop + line === this.historyIndex;
+      if (isSelected) drawLit(image, row, isFocused);
+      this.paintEarlierSum(image, entry, row, isSelected);
+    });
   }
 
-  private paintEmpty(
-    image: GrayImage,
-    font: UiFont,
-    column: Column,
-    bodyTop: number,
-    bodyBottom: number,
-  ): void {
-    const prompt =
-      this.textInput ? "Tap to type a problem on your phone"
-      : this.listening === "continuous"
-        ? `Say a problem, then "${modeLabel(this.mode).toLowerCase()} it"`
-        : "Tap to say a problem — or use Voice input to type one";
-    const lines = wrapText(font, prompt, column.width - 2 * PROMPT_INDENT);
-    const step = lineStep(font);
-    let y = Math.round((bodyTop + bodyBottom - lines.length * step) / 2);
-    for (const line of lines) {
-      this.drawCentered(image, font, column, y, line, 150);
-      y += step;
+  /** The sum over its answer where a row has room for both, else beside it. */
+  private paintEarlierSum(image: GrayImage, entry: EarlierSum, row: Rect, isSelected: boolean): void {
+    const small = getDefaultSmallFont(), medium = getDefaultMediumFont();
+    const answerValue = isSelected ? LIT_VALUE : HISTORY_ANSWER_VALUE;
+    const sumValue = isSelected ? LIT_HISTORY_SUM_VALUE : HISTORY_SUM_VALUE;
+    const x = row.x + HISTORY_INSET, width = row.width - 2 * HISTORY_INSET, right = x + width;
+    const isTwoLines = row.height >= lineStep(small) + medium.lineHeight + 2 * KEY_INSET;
+    if (isTwoLines) {
+      const top = row.y + Math.round((row.height - lineStep(small) - medium.lineHeight) / 2);
+      // Half a number would be a wrong one.
+      const fits = (font: UiFont) => font.measureText(entry.answer) <= width;
+      const answerFont = fits(medium) ? medium : largestFont(medium.lineHeight, fits) ?? small;
+      const sum = truncateText(small, entry.sum, width);
+      image.drawText(small, right - small.measureText(sum), top, sum, sumValue);
+      image.drawText(answerFont, right - answerFont.measureText(entry.answer), top + lineStep(small), entry.answer, answerValue);
+      return;
     }
+    const y = centeredTextY(small, row.y, row.height);
+    const answer = truncateText(small, entry.answer, width);
+    const room = width - small.measureText(answer) - HISTORY_INSET;
+    const sum = truncateText(small, entry.sum, room);
+    image.drawText(small, right - small.measureText(answer), y, answer, answerValue);
+    const isTelling = sum === entry.sum || sum.length >= MIN_SUM_LENGTH;
+    if (isTelling && small.measureText(sum) <= room) image.drawText(small, x, y, sum, sumValue);
   }
 
-  private paintHeardLine(image: GrayImage, font: UiFont, column: Column, y: number): void {
-    if (!this.lastInput) return;
-    const label = this.textInput ? "Entered" : "Heard";
-    image.drawText(font, column.x, y, label, 110);
-    const x = column.x + font.measureText(label) + 10;
-    image.drawText(font, x, y, truncateText(font, this.lastInput, column.x + column.width - x), 160);
+  private paintKeypad(image: GrayImage, layout: Layout, isFocused: boolean): void {
+    if (this.lit === "row") {
+      const first = keyRect(layout, this.row, 0);
+      drawLit(image, { ...first, width: layout.keypad.width }, isFocused);
+    }
+    const textSize = Math.round((layout.keypad.height / ROWS) * KEY_TEXT_SHARE);
+    KEYS.forEach((keys, row) => keys.forEach((key, column) => {
+      const cell = keyRect(layout, row, column);
+      const isLit = this.lit === "key" && row === this.row && column === this.column;
+      if (isLit) drawLit(image, cell, isFocused);
+      this.paintKey(image, key, cell, isLit, textSize);
+    }));
   }
 
-  /**
-   * The standing offer, or the live progress of an accepted run, in the two
-   * rows above the footer, under a rule across the column. Returns the new
-   * body bottom.
-   */
-  private paintLongRunPanel(
-    image: GrayImage,
-    font: UiFont,
-    column: Column,
-    bodyBottom: number,
-    offer: LongRunOffer | null,
-    progress: LongRunProgress | null,
-  ): number {
-    const step = lineStep(font);
-    const lines = progress
-      ? [`${progressText(progress)} · ${Math.round(progress.elapsedSeconds)}s`]
-      : offer
-        ? offerGlassesPrompt(offer).split("\n")
-        : [];
-    const panelTop = bodyBottom - lines.length * step - 6;
-    if (column.width > 0) image.drawLine(column.x, panelTop, column.x + column.width - 1, panelTop, 40);
-    for (let index = 0; index < lines.length; index++) {
-      image.drawText(font, column.x, panelTop + 4 + index * step, truncateText(font, lines[index]!, column.width), 190);
+  private paintKey(image: GrayImage, key: CalculatorKey, cell: Rect, isLit: boolean, size: number): void {
+    if (key === BACKSPACE) {
+      const icon = renderSvgIcon("calculator-backspace", BACKSPACE_SVG, size);
+      if (icon) {
+        const value = isLit ? LIT_VALUE : SIGN_VALUE;
+        image.drawImage(icon.dimmed(value / LIT_VALUE), cell.x + Math.round((cell.width - size) / 2), cell.y + Math.round((cell.height - size) / 2));
+        return;
+      }
     }
-    return panelTop - 2;
-  }
-
-  private footerHints(): string {
-    if (this.coordinator.longRunProgress) {
-      return gestureHints([[GESTURE_DOUBLE_CLICK, "stop"]]);
-    }
-    if (this.coordinator.pendingLongRun) {
-      return gestureHints([
-        [GESTURE_CLICK, "keep going"],
-        [GESTURE_DOUBLE_CLICK, "leave it"],
-      ]);
-    }
-    if (this.dictating) {
-      return gestureHints([
-        [GESTURE_CLICK, "cancel mic"],
-        [GESTURE_DOUBLE_CLICK, "cancel"],
-      ]);
-    }
-    const scrollTarget =
-      this.mode === "explain" && this.coordinator.stepPosition !== null ? "steps" : "mode";
-    return gestureHints([
-      [GESTURE_SCROLL, scrollTarget],
-      [GESTURE_CLICK, this.textInput ? "type" : "mic"],
-      [GESTURE_DOUBLE_CLICK, "back"],
-    ]);
-  }
-
-  private drawCentered(image: GrayImage, font: UiFont, column: Column, y: number, text: string, value: number): void {
-    const x = column.x + Math.max(0, Math.round((column.width - font.measureText(text)) / 2));
-    image.drawText(font, x, y, text, value);
+    const font = largestFont(cell.height, undefined, size) ?? getDefaultSmallFont();
+    const text = key === BACKSPACE ? BACKSPACE_TEXT : key;
+    const x = cell.x + Math.round((cell.width - font.measureText(text)) / 2);
+    image.drawText(font, x, centeredTextY(font, cell.y, cell.height), text, isLit ? LIT_VALUE : isDigit(key) || key === "." ? DIGIT_VALUE : SIGN_VALUE);
   }
 }

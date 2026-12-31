@@ -1,10 +1,9 @@
 /**
- * One-shot completion against the assistant's configured model, used by the
- * Calculator's optional rewrite fallback (see MathCoordinator.answerSpoken:
- * the deterministic parser runs first; the model only ever translates words
- * into notation). Resolves to null when no provider is configured or the
- * call fails — the calculator then reports "could not read that" instead of
- * surfacing a transport error.
+ * One-shot completion against the assistant's configured model, for the few
+ * questions the calculator can't read on the phone (see questions.ts; the
+ * model only ever translates words into notation). Resolves to null when no
+ * provider is configured or the call fails, and the calculator then says it
+ * didn't understand instead of surfacing a transport error.
  */
 import { streamAnthropicMessage } from "../../native/anthropic";
 import { streamLocalModel } from "../../native/local-llm";

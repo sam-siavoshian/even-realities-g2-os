@@ -5,11 +5,7 @@ import {
   createCalculatorAppWindow,
 } from "./calculator-app";
 
-/**
- * A spoken (or typed) problem in, an exact answer on the lens — with
- * step-by-step explanations, graphs, and the advanced spoken-question
- * topics (primality, integrals, digit searches in π, geometry).
- */
+/** Sums said, typed or keyed in, answered at once and exactly. */
 const calculatorApp: AppDefinition = {
   appId: "calculator",
   title: "Calculator",

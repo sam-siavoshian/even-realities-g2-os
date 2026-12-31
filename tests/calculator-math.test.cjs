@@ -20,7 +20,6 @@ const { fractionalDigits } = require("../.test-build/app/apps/calculator/math/co
 const { findDigits, countDigits } = require("../.test-build/app/apps/calculator/math/digit-search.js");
 const { parseAdvanced, answerAdvanced } = require("../.test-build/app/apps/calculator/math/advanced.js");
 const { longRunOffer } = require("../.test-build/app/apps/calculator/math/workload.js");
-const { MathCoordinator } = require("../.test-build/app/apps/calculator/math/coordinator.js");
 
 const near = (a, b, eps = 1e-9) => Math.abs(a - b) <= eps;
 
@@ -537,57 +536,4 @@ test("a deep digit search reports its depth and offers a longer run", () => {
   assert.notEqual(offer, null);
   assert.equal(offer.depth, 1_000_000);
   assert.ok(offer.estimatedSeconds > 0);
-});
-
-// ---------------------------------------------------------------------------
-// Coordinator
-
-test("coordinator follows up on the standing problem", () => {
-  const coordinator = new MathCoordinator();
-  const solved = coordinator.run("solve", "x^2 - 4 = 0");
-  assert.equal(solved.kind, "value");
-
-  const graphed = coordinator.run("graph", "");
-  assert.equal(graphed.kind, "value");
-  assert.notEqual(coordinator.lastGraph, null);
-
-  const explained = coordinator.run("explain", "");
-  assert.equal(explained.kind, "value");
-  assert.deepEqual(coordinator.stepPosition, { index: 0, total: coordinator.explanationSteps.length });
-
-  const restated = coordinator.run("solve", "");
-  assert.equal(restated.kind, "value");
-  assert.equal(coordinator.lastGraph, null);
-});
-
-test("coordinator surfaces a long-run offer for deep searches", async () => {
-  const coordinator = new MathCoordinator();
-  const outcome = await coordinator.answerSpoken("where does 314159 appear in pi");
-  assert.equal(outcome.kind, "value");
-  assert.notEqual(coordinator.pendingLongRun, null);
-  // Declining leaves the shallow answer standing.
-  coordinator.declineLongRun();
-  assert.equal(coordinator.pendingLongRun, null);
-});
-
-test("long-run accept phrases are recognised only while an offer stands", async () => {
-  const coordinator = new MathCoordinator();
-  assert.equal(coordinator.handleLongRunUtterance("keep going"), null);
-  await coordinator.answerSpoken("where does 314159 appear in pi");
-  assert.notEqual(coordinator.pendingLongRun, null);
-  const declined = coordinator.handleLongRunUtterance("never mind");
-  assert.equal(declined.kind, "failure");
-  assert.equal(coordinator.pendingLongRun, null);
-});
-
-test("the coordinator's gesture contract walks steps and clears", () => {
-  const coordinator = new MathCoordinator();
-  coordinator.run("solve", "2x + 7 = 19");
-  coordinator.run("explain", "");
-  const forward = coordinator.handleRingAction("forward");
-  assert.equal(forward.kind, "value");
-  assert.equal(coordinator.stepPosition.index, 1);
-  const cleared = coordinator.handleRingAction("exit");
-  assert.equal(cleared.kind, "value");
-  assert.equal(coordinator.hasProblem, false);
 });
