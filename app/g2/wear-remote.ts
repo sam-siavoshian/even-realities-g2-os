@@ -64,7 +64,9 @@ export type WearRemoteInputKind =
   | "swipe-left"
   | "swipe-right"
   | "swipe-up"
-  | "swipe-down";
+  | "swipe-down"
+  /** A swipe-right that must not select (see Shell.tiltInput). */
+  | "tilt-right";
 
 const INPUT_KINDS: readonly WearRemoteInputKind[] = [
   "click",
@@ -80,6 +82,7 @@ const INPUT_KINDS: readonly WearRemoteInputKind[] = [
   "swipe-right",
   "swipe-up",
   "swipe-down",
+  "tilt-right",
 ];
 
 /** A hand tilted sideways: out of or into things, or across what lies side by side (see Shell.tiltInput). */
@@ -454,7 +457,7 @@ export class WearRemote {
     this.touchedAtMs = Date.now();
   }
 
-  /** Every input the glasses or ring make, for noteTouch; the watch's own are told apart in handleInput. */
+  /** Every input the glasses or ring make, for noteTouch; the watch's own are told apart in handleInput, and a keyboard's pass for the watch's. */
   noteInput(event: InputEvent): void {
     const isTouch = event.type !== "display-wake" && event.type !== "wakeword" && event.type !== "system-menu-opened";
     if (isTouch && !isWatchInput(event)) this.noteTouch();

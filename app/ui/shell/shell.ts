@@ -1466,9 +1466,11 @@ class Shell {
   /**
    * What a hand tilted one way in the air means to whatever takes input now:
    * up and down move, left goes back. Right never presses anything that has
-   * an effect, as a tilt is easily made by accident; null when it would.
+   * an effect, as a tilt is easily made by accident: null where it would, a
+   * whole "swipe-right" where a click only opens something, and otherwise a
+   * "tilt-right", which layers can tell from a swipe (see `tilted` in gestures.ts).
    */
-  tiltInput(way: "left" | "right" | "up" | "down"): "swipe-left" | "swipe-right" | "swipe-up" | "swipe-down" | "scroll-up" | "scroll-down" | null {
+  tiltInput(way: "left" | "right" | "up" | "down"): "swipe-left" | "swipe-right" | "tilt-right" | "swipe-up" | "swipe-down" | "scroll-up" | "scroll-down" | null {
     const isOverlay = !this.stack.isAtBase();
     if (!isOverlay && this.focus === "sidebar") {
       // Whichever way the switcher lies, up and down go through it.
@@ -1476,10 +1478,9 @@ class Shell {
     }
     if (way !== "right") return `swipe-${way}`;
     const window = this.foregroundWindow();
-    const isSafe = isOverlay
-      ? this.stack.acceptsDirectional()
-      : (window?.takesDirections?.() ?? window?.acceptsDirectional) || window?.clickOnlyOpens?.();
-    return isSafe ? "swipe-right" : null;
+    if (!isOverlay && window?.clickOnlyOpens?.()) return "swipe-right";
+    const isDirectional = isOverlay ? this.stack.acceptsDirectional() : window?.takesDirections?.() ?? window?.acceptsDirectional;
+    return isDirectional ? "tilt-right" : null;
   }
 
   /** Whether a click now would do nothing that going back doesn't undo; in the switcher it enters the window. */
@@ -2379,6 +2380,8 @@ function rawInputEventToPayload(event: RawInputEvent): InputEventPayload {
       return { type: "swipe-left", source: "watch" };
     } else if (event.eventType === WatchGestureType.SWIPE_RIGHT) {
       return { type: "swipe-right", source: "watch" };
+    } else if (event.eventType === WatchGestureType.TILT_RIGHT) {
+      return { type: "swipe-right", source: "watch", tilted: true };
     } else if (event.eventType === WatchGestureType.SWIPE_UP) {
       return { type: "swipe-up", source: "watch" };
     } else if (event.eventType === WatchGestureType.SWIPE_DOWN) {

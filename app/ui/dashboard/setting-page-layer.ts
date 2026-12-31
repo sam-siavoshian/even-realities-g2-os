@@ -26,6 +26,7 @@ export class SettingPageLayer implements Layer {
   }
 
   async handleInput(event: InputEvent, ctx: LayerContext): Promise<void> {
+    if (event.type === "swipe-right" && event.tilted) return;
     const type = pageGesture(event.type);
     if (type === "double-click") {
       ctx.stack.pop();
