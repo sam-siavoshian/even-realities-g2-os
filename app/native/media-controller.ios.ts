@@ -13,6 +13,7 @@ import {
 } from "./media-types";
 import { spotifyService } from "./spotify.ios";
 import type { SpotifyPlayer } from "./spotify-player";
+import { APP_NAME } from "../version";
 
 export type { MediaControllerState, MediaPlaybackState, MediaQueueItem } from "./media-types";
 
@@ -75,7 +76,7 @@ function stateSignature(state: MediaControllerState): string {
  * notification was missed.
  */
 export class AppleMusicControllerBridge implements MediaControllerBridge {
-  readonly accessPrompt = "Faceclaw needs access to Apple Music to show and control what's playing. Tap, then allow access on your phone.";
+  readonly accessPrompt = `${APP_NAME} needs access to Apple Music to show and control what's playing. Tap, then allow access on your phone.`;
   readonly accessLabel = "Apple Music access needed";
   readonly accessAction = "allow access";
   readonly skipRebuildsQueue = false;
@@ -267,7 +268,7 @@ export function chooseMediaSource(
  */
 export class IosMediaControllerBridge implements MediaControllerBridge {
   readonly accessPrompt =
-    "Faceclaw needs access to Apple Music to show and control what's playing. Tap, then allow access on your phone. For Spotify, sign in from the app menu instead.";
+    `${APP_NAME} needs access to Apple Music to show and control what's playing. Tap, then allow access on your phone. For Spotify, sign in from the app menu instead.`;
   readonly accessLabel: string;
   readonly accessAction: string;
   private source: IosMediaSource = "apple-music";

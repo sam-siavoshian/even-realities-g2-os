@@ -7,6 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { execFileSync } = require('node:child_process');
 const ts = require('typescript');
+const { rtlModules } = require('./helpers/rtl-modules.cjs');
 const { kotlinCompiler } = require('./helpers/kotlin-compiler.cjs');
 
 const source = (file) => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
@@ -143,9 +144,9 @@ test('native controller gets defaults before start and records all session owner
 test('Music settings keeps toggles and selection when a new app arrives and supports back', async () => {
   const { prefs } = store();
   let refreshes = 0, closes = 0;
-  const textwrap = load('app/graphics/textwrap.ts');
+  const textwrap = load('app/graphics/textwrap.ts', (name) => rtlModules[name]);
   const graphics = require('../.test-build/app/graphics/image.js');
-  const { BdfFont } = load('app/graphics/bdffont.ts', () => ({}));
+  const { BdfFont } = load('app/graphics/bdffont.ts', (name) => rtlModules[name] ?? {});
   const font = BdfFont.parse(source('app/fonts/terminus/ter-u20n.bdf'));
   class RecordingImage extends graphics.GrayImage {
     texts = [];

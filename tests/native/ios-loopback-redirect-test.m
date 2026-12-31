@@ -47,7 +47,7 @@ int main(int argc, const char **argv) {
 
         // The redirect itself: a page for the browser, the full URL (query intact) for the app.
         NSString *redirect = [base stringByAppendingString:@"/spotify-callback?code=AQB%2Fx-y_z&state=s1"];
-        if (get(redirect, &body) != 200 || [body rangeOfString:@"return to Faceclaw"].location == NSNotFound) {
+        if (get(redirect, &body) != 200 || [body rangeOfString:@"return to SamOS"].location == NSNotFound) {
             NSLog(@"FAIL redirect page: %@", body); return 1;
         }
         pumpBriefly();

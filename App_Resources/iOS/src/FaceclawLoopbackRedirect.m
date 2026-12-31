@@ -1,4 +1,5 @@
 #import "FaceclawLoopbackRedirect.h"
+#import "FaceclawAppName.h"
 #import <arpa/inet.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -11,9 +12,9 @@ static const NSUInteger kMaxRequestBytes = 16384;
 
 static NSString *const kDonePage =
     @"<!doctype html><html><head><meta charset=\"utf-8\">"
-    @"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Faceclaw</title></head>"
+    @"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>" FACECLAW_APP_NAME @"</title></head>"
     @"<body style=\"font-family: -apple-system, sans-serif; text-align: center; padding: 64px 24px\">"
-    @"<h2>Signed in</h2><p>You can return to Faceclaw.</p></body></html>";
+    @"<h2>Signed in</h2><p>You can return to " FACECLAW_APP_NAME @".</p></body></html>";
 
 @interface FaceclawLoopbackRedirect ()
 @property(nonatomic, strong) dispatch_queue_t queue;

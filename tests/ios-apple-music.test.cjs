@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const version = require('../.test-build/app/version.js');
 
 function load(file, modules = {}, globals = {}) {
   const sandbox = { exports: {}, console, JSON, Promise, require: id => {
@@ -46,6 +47,7 @@ function controller(music = fakeMusic()) {
   const dialogs = { confirms: [], alerts: [], confirmResult: true, opened: [] };
   const protocolCalls = [];
   const api = load('app/native/media-controller.ios.ts', {
+    '../version': version,
     '@nativescript/core': {
       Dialogs: {
         confirm: async options => { dialogs.confirms.push(options); return dialogs.confirmResult; },
