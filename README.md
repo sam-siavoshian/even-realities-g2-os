@@ -38,7 +38,8 @@ Where the time went: one Bluetooth stream per picture, input that no longer wait
 
 - **One button starts Claude Code** on any of your computers. Hold to talk, let go, and your words are sent.
 - **Your own machines over SSH**, at home or through [Tailscale](https://tailscale.com). No server of ours in between, and nothing to install on them but tmux 3.2 or newer.
-- **Answer its questions from the glasses.** Scroll to a choice and tap.
+- **Answer its questions from the glasses.** Scroll to a choice and tap. A tap only counts once the question has been in front of you for a second, so a stray double tap approves nothing.
+- **Claude sessions in the cloud** (new): see them, ask what they are doing and write to them. It goes through the Claude Code that is already signed in on your computer, so there is no extra login.
 - **Every session in one list**, grouped by computer. Name computers, give them icons, start shells, end sessions.
 - Claude Code asks before it acts, as always. You can turn that off in the settings, behind a page that says what it risks.
 
@@ -55,11 +56,20 @@ Where the time went: one Bluetooth stream per picture, input that no longer wait
 ### Getting around
 
 - Turn-by-turn directions with Apple Maps, walking, cycling or driving. No account and no key.
-- Big arrows and distances that you can read at a glance, and a map when you want one.
+- Big signs and distances that you can read at a glance, with the exit marked on a roundabout, and a map when you want one.
+- **Dark when there is nothing to do** (new): on a long stretch the display goes off, and comes back in time for the next turn.
+- Works with the phone locked in your pocket, once you allow location "Always" (new).
 - **Public transport:** which bus, how long until it comes, how many stops, and when to get off.
 - Say or type where to go. Home, work and saved places are one tap away.
 
-![Directions on foot, by bike and by car](docs/pictures/navigate.png)
+![A roundabout, an exit, two turns close together, and arriving](docs/pictures/navigate.png)
+
+<details>
+<summary>The signs</summary>
+
+![Straight, turns, U-turns, keep left and right, merges and exits, each in three sizes](docs/pictures/navigate-signs.png)
+
+</details>
 
 <details>
 <summary>A bus trip, from the first step to the last stop</summary>
@@ -72,7 +82,7 @@ Where the time went: one Bluetooth stream per picture, input that no longer wait
 
 - Captions for the people around you, in 63 languages.
 - Translate goes both ways, so you can answer in their language.
-- **Farsi, Arabic, Urdu and Hebrew are drawn properly** everywhere on the glasses, joined and from right to left, also mixed with English.
+- **Farsi, Arabic, Urdu and Hebrew are drawn properly**, joined and from right to left, also mixed with English. The one exception is the Teleprompter, which still places words from left to right.
 - An iPhone does the languages it knows by itself. For the others, add a key for OpenAI, ElevenLabs or Soniox, or run your own Whisper server.
 
 ![Translating into English, and between Farsi and English](docs/pictures/translate.png)
@@ -113,6 +123,25 @@ A real keypad with the answer as you type and a history beside it. You can also 
 
 </details>
 
+### Look up (new)
+
+Lift your head and the display shows what you want to know, without opening anything.
+
+- **A big clock**, the date, the weather, and the battery of your phone, watch, glasses and ring.
+- **Two cards that you pick:** music, calendar, notifications, health, your terminal sessions and more.
+- **Five shortcuts.** Scroll to one and tap, and that app opens.
+- **Easy to change.** Settings > Look up > Edit the screen shows the real screen. Pick a part of it and choose what goes there.
+- **Your own angle.** Set how far you have to look up on a dial that follows your head while you do it.
+
+![The look-up screen, and picking a shortcut on it](docs/pictures/look-up.png)
+
+<details>
+<summary>Changing the screen and the angle</summary>
+
+![Choosing a card and a shortcut, and the dial for the angle](docs/pictures/look-up-edit.png)
+
+</details>
+
 ### A home screen that is yours
 
 - Move, rename and remove apps, put them in folders, and undo it if you change your mind.
@@ -120,7 +149,7 @@ A real keypad with the answer as you type and a history beside it. You can also 
 - **Calls** get their own card with Answer and Decline. New messages can be a banner that leaves your app usable.
 - Notifications in one card per chat. Clear them once and they stay cleared.
 - **Silent mode:** hold both sides of the glasses and they stay dark until you do it again.
-- Glanceboard: look up for the time, your calendar, music, health and more.
+- Every clock follows the time zone your phone is in (new), so it is right when you land.
 - The display goes off by itself after ten seconds, and stays on while an app needs it.
 
 ### And the rest
@@ -128,6 +157,8 @@ A real keypad with the answer as you type and a history beside it. You can also 
 Voice assistant with your own Anthropic or OpenAI key, or your own agent. Calendar, weather, timers, files, compass, music, Nightscout, T3 Code, Roam. Bluetooth keyboards. Most apps from Even's store. Five games, because why not.
 
 **No statistics.** SamOS sends us nothing about you. Your keys and your data stay on your phone and go only to the services you set up. See [PRIVACY](PRIVACY).
+
+**What "new" means here.** The parts marked (new) pass their tests on a computer, but nobody has tried them on real glasses yet. If something is off, please open an issue.
 
 *The pictures are drawn by the app's own code with made-up names, not photographed. Some screens may look slightly different on your glasses.*
 

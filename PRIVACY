@@ -109,6 +109,19 @@ information it has access to. The user is responsible for any instructions
 they give it.
 
 
+## Claude Code
+
+The Terminal app starts Claude Code on a computer of yours, over the SSH
+connection you saved, with the account that computer is signed in to. "Cloud
+sessions" starts one there that lists, reads and writes to that account's cloud
+sessions. For this it is connected to Claude's Remote Control, so it also shows
+up in your other Claude apps, and it stores a file with its instructions in
+the Claude folder of that computer. What you say to it and what those sessions
+contain are processed by Anthropic, and are subject to its privacy policy.
+
+  Anthropic: https://www.anthropic.com/legal/privacy
+
+
 ## Location
 
 SamOS has a builtin Navigate app, which provides turn-by-turn directions.

@@ -7,11 +7,14 @@ SamOS starts from Faceclaw 0.9.1 and the changes made to it up to commit
 
 * A new name and icon, and new defaults: larger text, a display that goes off after ten seconds, quick menus
 * Much shorter delays between a gesture and its picture
-* Terminal: a button for Claude Code, hold to talk, answering its questions, named computers, ending sessions
+* Terminal: a button for Claude Code, hold to talk, answering its questions, named computers, ending sessions, managing Claude's cloud sessions
+* A tap answers a question of Claude Code only after it was on the glasses for a second, and in T3 Code an approval opens on its text
+* Look-up screen: big clock, batteries, two cards and five shortcuts, with an editor, and a page to set the look-up angle
 * Spotify as an app of its own, which can start playing on any of your devices
-* Navigate with Apple Maps, and public transport
+* Navigate with Apple Maps, and public transport; new signs, a display that goes dark on long stretches, and directions with the phone locked
+* Times follow the phone's time zone
 * Transcribe and Translate in 63 languages, both ways
-* Farsi, Arabic, Urdu and Hebrew drawn properly everywhere
+* Farsi, Arabic, Urdu and Hebrew drawn properly, except in the Teleprompter
 * Teleprompter: the whole display, steady scrolling, closer following, scripts from your computers and from agents
 * Health from Apple Health, and a calculator with a keypad
 * Launcher: move, rename and remove apps, folders, undo
