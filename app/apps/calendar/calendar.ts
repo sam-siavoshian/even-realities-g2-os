@@ -8,6 +8,7 @@ import { GESTURE_CLICK, type InputEvent } from "../../ui/gestures";
 import { hasCalendarPermission } from "../../native/calendar-permissions";
 import { type Layer, type LayerContext } from "../../ui/layers";
 import { lineStep } from "../../ui/metrics";
+import { TextViewerLayer } from "../files/text-viewer";
 import type { Viewport } from "../../ui/viewport";
 import { formatHourMinute, MONTH_ABBREVIATIONS, WEEKDAY_ABBREVIATIONS } from "../../util/date-util";
 import { carriedOverLabel, listingDayMs, spanLabel, spansDays, type DayEvent } from "./event-days";
@@ -106,7 +107,7 @@ export class CalendarLayer implements Layer {
     return image;
   }
 
-  handleInput(event: InputEvent): void {
+  handleInput(event: InputEvent, ctx: LayerContext): void {
     if (!hasCalendarPermission()) {
       // Any tap on the prompt re-triggers the phone-side permission request.
       if (event.type === "click") this.requestPermission();
@@ -118,6 +119,11 @@ export class CalendarLayer implements Layer {
       this.selectedIndex = Math.max(0, this.selectedIndex - 1);
     } else if (event.type === "scroll-down") {
       this.selectedIndex = Math.min(rows.length - 1, this.selectedIndex + 1);
+    } else if (event.type === "click") {
+      // The row cuts a long title or address to one line; this shows them whole.
+      const row = rows[clamp(this.selectedIndex, 0, rows.length - 1)]!;
+      ctx.stack.push(new TextViewerLayer([dayHeaderLabel(listingDayMs(row.event, Date.now())), ...row.lines].join("\n"),
+        row.event.title || "(untitled)"));
     }
   }
 

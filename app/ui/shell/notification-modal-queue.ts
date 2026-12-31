@@ -85,6 +85,11 @@ export class NotificationModalQueue<M> {
     return this.current?.notificationKey === notificationKey ? this.current.modal : null;
   }
 
+  /** The notification the open modal shows, if one is open. */
+  openKey(): string | null {
+    return this.current?.notificationKey ?? null;
+  }
+
   /** Notifications waiting behind the open modal (for diagnostics and tests). */
   queuedKeys(): string[] {
     return this.queued.map((entry) => entry.notificationKey);

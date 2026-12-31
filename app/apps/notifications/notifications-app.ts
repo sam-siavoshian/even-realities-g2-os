@@ -1,6 +1,6 @@
 import { NotificationsListLayer } from "../../ui/notifications";
 import { NOTIFICATIONS_SETTINGS_SECTION } from "../../ui/dashboard/settings-menus";
-import { onAndroidNotificationsChanged } from "../../native/notification-icons";
+import { onAndroidNotificationsChanged, openNotificationList } from "../../native/notification-icons";
 import {
   createInProcessWindow,
   YieldAtRootLayer,
@@ -23,6 +23,7 @@ export function createNotificationsAppWindow(
 ): InProcessWindow {
   // Newly posted notifications repaint the list while the window is open.
   let offNotificationsChanged: (() => void) | null = null;
+  const closeList = openNotificationList();
   const created = createInProcessWindow({
     appId: "notifications",
     windowId: NOTIFICATIONS_WINDOW_ID,
@@ -44,6 +45,7 @@ export function createNotificationsAppWindow(
     removeSurface: options.removeSurface,
     onClosed: () => {
       offNotificationsChanged?.();
+      closeList();
       options.onClosed();
     },
   });

@@ -1,4 +1,5 @@
 import { Utils } from "@nativescript/core";
+import { APP_NAME } from "../version";
 
 declare const com: any;
 
@@ -68,7 +69,7 @@ export function notificationEmptyMessage(): string {
     case "connecting":
       return "Connecting to Android notifications...";
     case "stuck":
-      return "Android stopped sending notifications to Faceclaw. Turn Faceclaw's notification access off and on again in phone settings.";
+      return `Android stopped sending notifications to ${APP_NAME}. Turn ${APP_NAME}'s notification access off and on again in phone settings.`;
     case "connected":
       return "No current Android notifications.";
   }

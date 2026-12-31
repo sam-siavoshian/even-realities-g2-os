@@ -6,6 +6,13 @@ const MAX_ACTIVE = 128
 const MAX_RESPONSE = 2048
 const MAX_COMMAND = 80 // Firmware relay limit, including its 8-byte header.
 const HEADER = 11
+/** The iPhone's own Clear, which removes a notification there; other negative actions (declining a call) do more. */
+const CLEAR_ACTION = 1
+const CLEAR_ACTION_TITLE = 'Clear'
+/** ANCS CategoryID of a call that is ringing (see app/ui/notification-groups.ts). */
+const CATEGORY_INCOMING_CALL = 1
+/** How soon to look again whether notifications that can wait may be asked about (see AncsHost.busy). */
+const BUSY_RETRY_MS = 250
 const read32 = (b: Uint8Array, i: number) => (b[i] | b[i+1]<<8 | b[i+2]<<16 | b[i+3]<<24) >>> 0
 const le32 = (n: number) => [n & 255, n>>>8 & 255, n>>>16 & 255, n>>>24]
 // NativeScript does not supply TextDecoder in every isolate.
@@ -40,11 +47,32 @@ function notificationDate(value: string): number | undefined {
   return date.getFullYear() === year && date.getMonth() === month-1 && date.getDate() === day &&
     date.getHours() === hour && date.getMinutes() === minute && date.getSeconds() === second ? date.getTime() : undefined
 }
-type Source = { flags: number; category: number; revision: number; postTime: number; popup: boolean }
-type Request = { uid: number; revision: number; action?: number; metadata?: boolean; appId?: string }
+type Source = { flags: number; category: number; revision: number; postTime: number; popup: boolean
+  /** Not new, so it stays out of sight until its date says whether it was cleared earlier. */
+  undated: boolean
+  /** Whether the iPhone offers its own Clear for it. */
+  clearable?: boolean }
+type Request = { uid: number; revision: number; action?: number; metadata?: boolean; appId?: string
+  /** An action that goes out although its notification has been cleared here. */
+  cleared?: boolean
+  /** For an action: hears once whether the iPhone took it. */
+  settled?: (sent: boolean) => void }
+/** What the client asks of the app around it; every part is optional. */
+export type AncsHost = {
+  /** App names learned in earlier sessions, by bundle ID: those apps aren't asked about again. */
+  appNames?: () => Iterable<[string, string]>
+  /** Whether the link is wanted for something else: notifications that don't pop up then wait. */
+  busy?: () => boolean
+  /** Whether notifications that don't pop up are shown anywhere. While not, they aren't asked about (see resume). */
+  listed?: () => boolean
+  /** When the wearer last cleared the notifications (ms): older ones stay away, whatever session they come back in. 0 for never. */
+  clearedAt?: () => number
+  /** Whether the wearer cleared this one by itself, in this session or an earlier one. */
+  wasCleared?: (notification: AndroidNotification) => boolean
+}
 export type AncsState = 'disconnected' | 'starting' | 'ready' | 'unavailable'
 
-/** Owns one phone/lens BLE session. Nothing is persisted. Firmware enforces
+/** Owns one phone/lens BLE session, and persists nothing itself. Firmware enforces
  * peer ownership; token/sequence checks here additionally reject stale chunks. */
 export class AncsClient {
   state: AncsState = 'disconnected'
@@ -66,11 +94,13 @@ export class AncsClient {
   private pending: Request | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
   private retry: ReturnType<typeof setTimeout> | null = null
+  private waiting: ReturnType<typeof setTimeout> | null = null
   private revision = 0
   private disposed = true
   constructor(private readonly send: (packet: Uint8Array) => Promise<void>,
     private readonly changed: (key?: string, popup?: boolean) => void,
-    private readonly log: (message: string) => void = () => {}) {}
+    private readonly log: (message: string) => void = () => {},
+    private readonly host: AncsHost = {}) {}
 
   private status(state: AncsState, message: string): void {
     this.state = state; this.statusMessage = message; this.log(message); this.changed()
@@ -84,6 +114,8 @@ export class AncsClient {
   private begin(): void {
     if (this.disposed) return
     this.clear(); this.resetReceived = false
+    // A name that is only the fallback was never answered, so it is asked for again.
+    for (const [id, name] of this.host.appNames?.() ?? []) if (name !== fallbackAppName(id)) this.appNames.set(id, name)
     this.status('starting', 'Connecting to iPhone notifications…')
     this.deadline()
     const token = this.token
@@ -99,8 +131,18 @@ export class AncsClient {
   stopCommand(): Uint8Array { return new Uint8Array([65,78,1,1,...le32(this.lastStartToken)]) }
   private clear(): void {
     if (this.timer !== null) clearTimeout(this.timer)
+    if (this.waiting !== null) clearTimeout(this.waiting)
+    this.waiting = null
+    const dropped = this.pending ? [this.pending, ...this.queue] : this.queue
     this.timer = null; this.sources.clear(); this.notifications.clear(); this.appNames.clear(); this.queue = []
     this.pending = null; this.response = []; this.fragments = []; this.packetKind = -1; this.sequence = 0
+    for (const request of dropped) request.settled?.(false)
+  }
+  /** Forget what is waiting to be asked about a notification that went away. */
+  private dropQueued(uid: number): void {
+    const dropped = this.queue.filter(r => r.uid === uid)
+    this.queue = this.queue.filter(r => r.uid !== uid)
+    for (const request of dropped) request.settled?.(false)
   }
   private recover(message = 'Notification relay interrupted. Retrying…'): void {
     if (this.disposed || this.retry !== null) return
@@ -120,15 +162,16 @@ export class AncsClient {
     return new Uint8Array([65,78,1,op,...le32(this.token),...payload])
   }
   read(limit = 50): AndroidNotification[] {
-    return [...this.notifications.values()].sort((a,b) => b.postTime-a.postTime).slice(0, Math.max(0,limit))
+    return [...this.notifications].filter(([uid]) => !this.sources.get(uid)?.undated).map(([,n]) => n).sort((a,b) => b.postTime-a.postTime).slice(0, Math.max(0,limit))
       .map(n => ({...n, lines: [...n.lines], actions: n.actions.map(a => ({...a}))}))
   }
-  action(key: string, action: number): boolean {
+  /** Returns whether the action was taken on; if so, `settled` hears once whether the iPhone took it. */
+  action(key: string, action: number, settled?: (sent: boolean) => void): boolean {
     const notification = [...this.notifications.entries()].find(([,n]) => n.key === key)
-    if (this.state !== 'ready' || this.queue.length >= MAX_ACTIVE || !notification || ![0,1].includes(action) ||
+    if (this.state !== 'ready' || this.queue.filter(r => r.action !== undefined).length >= MAX_ACTIVE || !notification || ![0,1].includes(action) ||
         !notification[1].actions.some(a => a.index === action && a.enabled)) return false
     const [uid] = notification, source = this.sources.get(uid)!
-    this.queue.push({uid, revision: source.revision, action}); this.pump(); return true
+    this.queue.push({uid, revision: source.revision, action, settled}); this.pump(); return true
   }
   /** Local hide: ANCS negative action can decline a call, so Dismiss must never
    * silently translate into a destructive negative action. */
@@ -136,6 +179,25 @@ export class AncsClient {
     const entry = [...this.notifications.entries()].find(([,n]) => n.key === key)
     if (!entry) return false
     this.notifications.delete(entry[0]); this.sources.delete(entry[0]); this.changed(); return true
+  }
+  /** Clear these from the glasses, and from the iPhone too where it offers that. Returns the ones there were. */
+  clearSome(keys: readonly string[]): AndroidNotification[] {
+    const wanted = new Set(keys), cleared: AndroidNotification[] = []
+    for (const [uid, notification] of [...this.notifications]) {
+      if (!wanted.has(notification.key)) continue
+      // Actions already asked for still go out; nothing more needs to be read.
+      this.queue = this.queue.filter(r => r.uid !== uid || r.action !== undefined).map(r => r.uid === uid ? {...r, cleared: true} : r)
+      if (this.sources.get(uid)?.clearable) this.queue.push({uid, revision: 0, action: CLEAR_ACTION, cleared: true})
+      this.sources.delete(uid); this.notifications.delete(uid); cleared.push(notification)
+    }
+    if (cleared.length) { this.changed(); this.pump() }
+    return cleared
+  }
+  /** Clear every notification from the glasses. The iPhone keeps its own. */
+  clearAll(): boolean {
+    if (!this.sources.size) return false
+    this.queue = this.queue.filter(r => r.action !== undefined).map(r => ({...r, cleared: true}))
+    this.sources.clear(); this.notifications.clear(); this.changed(); this.pump(); return true
   }
   receive(packet: Uint8Array): boolean {
     if (packet[0] !== 65 || packet[1] !== 78) return false
@@ -175,25 +237,39 @@ export class AncsClient {
     const uid = read32(data,4)
     if (data[0] === 2) {
       this.sources.delete(uid); this.notifications.delete(uid)
-      this.queue = this.queue.filter(r => r.uid !== uid); this.changed(); return
+      this.dropQueued(uid); this.changed(); return
     }
     const old = this.sources.get(uid)
-    const source = {flags: data[1], category: data[2], revision: ++this.revision,
-      postTime: old?.postTime ?? Date.now(), popup: !old && data[0] === 0 && !(data[1] & 4)}
+    const popup = !old && data[0] === 0 && !(data[1] & 4)
+    const source: Source = {flags: data[1], category: data[2], revision: ++this.revision,
+      postTime: old?.postTime ?? Date.now(), popup, undated: old ? old.undated : !popup && (this.clearedAt() > 0 || !!this.host.wasCleared)}
     this.sources.set(uid, source)
     while (this.sources.size > MAX_ACTIVE) {
       const oldest = this.sources.keys().next().value!
       this.sources.delete(oldest); this.notifications.delete(oldest)
-      this.queue = this.queue.filter(r => r.uid !== oldest)
+      this.dropQueued(oldest)
     }
     this.queue = this.queue.filter(r => r.uid !== uid || r.action !== undefined)
     this.queue.push({uid, revision: source.revision}); this.pump()
   }
+  private clearedAt(): number { return this.host.clearedAt?.() ?? 0 }
+  /** The answer of AncsHost.listed may have changed: ask about what was left waiting. */
+  resume(): void { this.pump() }
   private pump(): void {
     if (this.state !== 'ready' || this.pending) return
     while (this.queue.length) {
-      const request = this.queue.shift()!
-      if (this.sources.get(request.uid)?.revision !== request.revision) continue
+      let next = this.queue.findIndex(r => r.action !== undefined || this.sources.get(r.uid)?.popup)
+      if (next < 0 && this.host.listed?.() === false) {
+        // Already read, so an open popup may be showing it: keep it current.
+        next = this.queue.findIndex(r => this.notifications.has(r.uid))
+        if (next < 0) return
+      }
+      if (next < 0 && this.host.busy?.()) {
+        this.waiting ??= setTimeout(() => { this.waiting = null; this.pump() }, BUSY_RETRY_MS)
+        return
+      }
+      const [request] = this.queue.splice(Math.max(0, next), 1)
+      if (!request.cleared && this.sources.get(request.uid)?.revision !== request.revision) { request.settled?.(false); continue }
       this.pending = request; this.response = []; this.acknowledged = this.responseDone = false; this.deadline()
       // Notification attributes use two requests, each fitting a 20-byte ATT
       // payload. App IDs cannot be fragmented by this firmware's CP relay.
@@ -251,15 +327,21 @@ export class AncsClient {
       if (appId !== undefined) {
         this.publish(uid,source)
       } else if (this.pending.metadata) {
-        const notification = this.notifications.get(uid)
-        if (notification) {
+        const notification = this.notifications.get(uid), date = notificationDate(attrs.get(5)!)
+        if (source.undated && (date !== undefined && date <= this.clearedAt()
+            || notification && this.host.wasCleared?.({...notification, when: date ?? 0}))) {
+          this.sources.delete(uid); this.notifications.delete(uid)
+        } else if (notification) {
+          source.undated = false
           notification.subText = attrs.get(2)!
-          notification.when = notificationDate(attrs.get(5)!) ?? source.postTime
+          notification.when = date ?? source.postTime
           const size = attrs.get(4)!
           if (/^\d+$/.test(size) && Number.isSafeInteger(Number(size))) notification.messageSize = Number(size)
+          source.clearable = !!(source.flags & 16) && attrs.get(7) === CLEAR_ACTION_TITLE
+          // The iPhone's Clear is part of the glasses' own (see clearAll).
           notification.actions = [
             ...(source.flags & 8 && attrs.get(6) ? [{index:0,title:attrs.get(6)!,enabled:true}] : []),
-            ...(source.flags & 16 && attrs.get(7) ? [{index:1,title:attrs.get(7)!,enabled:true}] : []),
+            ...(source.flags & 16 && attrs.get(7) && !source.clearable ? [{index:1,title:attrs.get(7)!,enabled:true}] : []),
           ]
           const id = notification.packageName
           // Bundle IDs are ASCII. Reject embedded NULs/invalid IDs and use the
@@ -271,8 +353,11 @@ export class AncsClient {
       } else {
         const packageName = attrs.get(0)!, title = attrs.get(1)!, text = attrs.get(3)!
         this.notifications.set(uid,{key,packageName,appName:this.appNames.get(packageName) || fallbackAppName(packageName),title,text,bigText:text,
-          subText:'',infoText:'',summaryText:'',category:String(source.category),lines:[],postTime:source.postTime,when:source.postTime,actions:[],dismissLabel:'Hide on glasses'})
-        this.queue.unshift({uid,revision,metadata:true}); this.changed(key,false)
+          subText:'',infoText:'',summaryText:'',category:String(source.category),lines:[],postTime:source.postTime,when:source.postTime,actions:[],dismissLabel:'Clear'})
+        this.queue.unshift({uid,revision,metadata:true})
+        // A ringing call shows as soon as it says who it is; what it can be answered with follows.
+        if (source.popup && source.category === CATEGORY_INCOMING_CALL) this.publish(uid,source)
+        else if (!source.undated) this.changed(key,false)
       }
     }
     this.responseDone = true
@@ -284,6 +369,7 @@ export class AncsClient {
   }
   private complete(): void {
     if (this.timer !== null) clearTimeout(this.timer)
-    this.timer = null; this.pending = null; this.response = []; this.pump()
+    const settled = this.pending?.settled
+    this.timer = null; this.pending = null; this.response = []; this.pump(); settled?.(true)
   }
 }

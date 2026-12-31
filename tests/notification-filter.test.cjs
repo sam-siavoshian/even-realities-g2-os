@@ -1,6 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { bordered } = require('./helpers/viewport.cjs');
+const { shellEnv } = require('./helpers/shell-env.cjs');
+const { phoneNotifications } = require('./helpers/phone-notifications.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -83,67 +85,34 @@ test('invalid saved source data falls back to enabled', () => {
   }
 });
 
-function ui(fontSize = 12) {
+function ui(fontSize = 16) {
   const prefs = store();
-  let active = [{ ...mail, key: 'key', title: 'Message', text: 'Hello', bigText: '', lines: [], actions: [], postTime: 0 }];
-  let dismissals = 0;
+  const phone = phoneNotifications();
+  phone.add({ ...mail, key: 'key', title: 'Message', text: 'Hello', category: '' });
+  const read = phone.native.readActiveNotifications;
+  phone.native.readActiveNotifications = (limit) => { const active = read(limit); prefs.rememberNotificationSources(active); return active; };
+  const native = { 'native/notification-icons': phone.native, 'native/notification-sources': prefs };
+  const env = shellEnv({ native, font: `app/fonts/terminus/ter-u${fontSize}n.bdf` });
+  const { GrayImage } = env.load('graphics/image');
+  const { SingleNotificationLayer } = env.load('ui/notifications');
+  const { NotificationFilterLayer } = env.load('ui/notification-filter');
   let closes = 0;
-  const textwrap = load('app/graphics/textwrap.ts');
-  const graphics = require('../.test-build/app/graphics/image.js');
-  const { BdfFont } = load('app/graphics/bdffont.ts', () => ({}));
-  const font = BdfFont.parse(source(`app/fonts/terminus/ter-u${fontSize}n.bdf`));
-  class RecordingImage extends graphics.GrayImage {
-    texts = [];
-    drawMenuSelection(source, x, y, ...args) {
-      this.texts.push(...source.texts.map(t => ({ ...t, x: t.x + x, y: t.y + y })));
-      super.drawMenuSelection(source, x, y, ...args);
-    }
-    drawText(font, x, y, text, value) {
-      this.texts.push({ x, y, text });
-      super.drawText(font, x, y, text, value);
-    }
-  }
-  const native = {
-    ALL_NOTIFICATIONS: 0x7fffffff,
-    readActiveNotifications: () => { prefs.rememberNotificationSources(active); return active; },
-    dismissNotification: () => { dismissals++; active = []; return true; },
-    readNotificationIconByKey: () => ({ icon: null, stale: false }),
-  };
-  const dependencies = {
-    '../graphics/image': { ...graphics, GrayImage: RecordingImage },
-    '../graphics/textwrap': textwrap,
-    '../graphics/ui-fonts': { getDefaultSmallFont: () => font },
-    '../util/numeric-util': { clamp: (n, lo, hi) => Math.max(lo, Math.min(hi, n)) },
-    '~/util/numeric-util': { clamp: (n, lo, hi) => Math.max(lo, Math.min(hi, n)) },
-    '~/util/date-util': { formatRelativeTime: () => '' },
-    '../native/notification-icons': native,
-    '../native/notification-sources': prefs,
-    '../native/notification-types': require('../.test-build/app/native/notification-types.js'),
-    '../native/notification-access': { isNotificationListenerEnabled: () => true },
-    '../util/render-freshness': { renderPassAllowsStaleData: () => false },
-    './menu-highlight-motion': require('../.test-build/app/ui/menu-highlight-motion.js'), '../graphics/menu-scroll-list': require('../.test-build/app/graphics/menu-scroll-list.js'), './menu-scroll-motion': require('../.test-build/app/ui/menu-scroll-motion.js'), '../graphics/draw-expression': require('../.test-build/app/graphics/draw-expression.js'),
-    './metrics': load('app/ui/metrics.ts'),
-    './menu-animation-pref': require('../.test-build/app/ui/menu-animation-pref.js'), './animation-speed': require('../.test-build/app/ui/animation-speed.js'), '../native/settings-store': { getStringSetting: (_key, fallback) => fallback }, '../graphics/screen-size': { screenWidth: () => 640, screenHeight: () => 480 },
-    './gestures': {},
-  };
-  const requireModule = (name) => {
-    assert.ok(name in dependencies, `Unexpected dependency ${name}`);
-    return dependencies[name];
-  };
-  dependencies['./menu-core'] = load('app/ui/menu-core.ts', requireModule);
-  dependencies['./menu'] = load('app/ui/menu.ts', requireModule);
-  const { SingleNotificationLayer } = load('app/ui/notifications.ts', requireModule);
-  const { NotificationFilterLayer } = load('app/ui/notification-filter.ts', requireModule);
-  const ctx = { stack: { getBaseSize: () => bordered(540, 224), isFocused: () => true, pop: () => closes++ } };
+  const ctx = { stack: { getBaseSize: () => bordered(540, 224), isFocused: () => true, pop: () => closes++ }, actions: { requestRender() {} } };
   const popup = new SingleNotificationLayer('key', { origin: 'new-notification-modal', onClose: () => closes++ });
   const trayCloses = [];
   const tray = new SingleNotificationLayer('key', { origin: 'notification-tray', onClose: (_ctx, gone) => trayCloses.push(gone) });
   const filter = new NotificationFilterLayer();
   let paintedBelow = 0;
-  const paint = (layer) => layer.paint(ctx, () => { paintedBelow++; return new RecordingImage(540, 224); });
+  /** Paints a layer; the image also says which texts were drawn where. */
+  const paint = (layer) => {
+    const texts = [], { drawText } = GrayImage.prototype;
+    GrayImage.prototype.drawText = function (font, x, y, text, value) { texts.push({ x, y, text }); return drawText.call(this, font, x, y, text, value); };
+    try {
+      return Object.assign(layer.paint(ctx, () => { paintedBelow++; return new GrayImage(540, 224); }), { texts });
+    } finally { GrayImage.prototype.drawText = drawText; }
+  };
   const input = (layer, type) => layer.handleInput({ type }, ctx);
-  return { prefs, popup, tray, filter, paint, input, active: (value) => { active = value; },
-    dismissals: () => dismissals, closes: () => closes, trayCloses, paintedBelow: () => paintedBelow };
+  return { prefs, popup, tray, filter, paint, input, phone, closes: () => closes, trayCloses, paintedBelow: () => paintedBelow };
 }
 
 test('a notification the switcher selected reports back and dismissal to it, and repeats its last frame once gone', async () => {
@@ -157,7 +126,7 @@ test('a notification the switcher selected reports back and dismissal to it, and
   await app.input(app.tray, 'scroll-down');
   const last = app.paint(app.tray);
   await app.input(app.tray, 'click');
-  assert.equal(app.dismissals(), 1);
+  assert.deepEqual(app.phone.cleared, ['key']);
   assert.deepEqual(app.trayCloses, [false, false, true]);
   // The switcher swaps in a neighbour after the paint; until then the paint
   // holds what was showing rather than the list below.
@@ -169,41 +138,13 @@ test('a notification the switcher selected reports back and dismissal to it, and
   assert.deepEqual(again.drawList, last.drawList);
 });
 
-test('popup dismisses before confirmation; confirming disables the source even after the notification disappears', async () => {
-  const app = ui();
-  await app.input(app.popup, 'scroll-down');
-  await app.input(app.popup, 'scroll-down');
-  await app.input(app.popup, 'click');
-  assert.equal(app.dismissals(), 1);
-  assert.equal(app.closes(), 0);
-  assert.equal(app.prefs.shouldShowNotificationOnGlasses(mail.packageName), true);
-  assert.ok(app.paint(app.popup).texts.some(({ text }) => text.includes('Mail')));
-  assert.equal(app.closes(), 0);
-  await app.input(app.popup, 'scroll-down');
-  await app.input(app.popup, 'click');
-  assert.equal(app.prefs.shouldShowNotificationOnGlasses(mail.packageName), false);
-  assert.equal(app.closes(), 1);
-});
-
-test('cancel and back dismiss the popup without changing source preferences', async () => {
-  for (const cancel of ['click', 'double-click']) {
-    const app = ui();
-    await app.input(app.popup, 'scroll-down');
-    await app.input(app.popup, 'scroll-down');
-    await app.input(app.popup, 'click');
-    await app.input(app.popup, cancel);
-    assert.equal(app.dismissals(), 1);
-    assert.equal(app.closes(), 1);
-    assert.equal(app.prefs.shouldShowNotificationOnGlasses(mail.packageName), true);
-  }
-});
-
 test('filter toggles persist after notifications disappear and discovers new sources while open', async () => {
   const app = ui();
   app.paint(app.filter);
   await app.input(app.filter, 'click');
   assert.equal(app.prefs.shouldShowNotificationOnGlasses(mail.packageName), false);
-  app.active([{ packageName: 'com.alpha', appName: 'Alpha' }]);
+  app.phone.remove('key');
+  app.phone.add({ packageName: 'com.alpha', appName: 'Alpha' });
   const image = app.paint(app.filter);
   assert.ok(image.texts.some(({ text }) => text === 'Alpha'));
   assert.ok(image.texts.some(({ text }) => text === 'Mail'));
@@ -213,14 +154,20 @@ test('filter toggles persist after notifications disappear and discovers new sou
   assert.equal(app.prefs.shouldShowNotificationOnGlasses('com.alpha'), true);
 });
 
-test('popup action wraps fully and stays visible with small and large fonts', async () => {
+test('the popup offers only Back and Clear, inside the window with small and large fonts, and Clear closes it', async () => {
   for (const size of [12, 20]) {
     const app = ui(size);
-    await app.input(app.popup, 'scroll-down');
-    await app.input(app.popup, 'scroll-down');
     const image = app.paint(app.popup);
-    assert.ok(image.texts.map(({ text }) => text).join(' ').includes("Don't show on glasses again"));
+    const labels = image.texts.map(({ text }) => text);
+    assert.ok(labels.includes('Back') && labels.includes('Clear'));
+    assert.ok(!labels.some((text) => text.includes("Don't show")));
     assert.ok(image.texts.every(({ y }) => y >= 0 && y < image.height));
+    await app.input(app.popup, 'scroll-down');
+    await app.input(app.popup, 'scroll-down');
+    await app.input(app.popup, 'click');
+    assert.deepEqual(app.phone.cleared, ['key']);
+    assert.equal(app.closes(), 1);
+    assert.equal(app.prefs.shouldShowNotificationOnGlasses(mail.packageName), true);
   }
 });
 
@@ -234,15 +181,17 @@ test('controller filters before waking or opening a popup, and still refreshes t
   const prefs = store(settings);
   const { newNotificationDisplaySetting, shouldPopUpNewNotification } = dashboardSettings(settings, prefs);
   let active = [{ ...mail, key: 'key' }];
-  let wakes = 0, popups = 0, renders = 0;
+  let wakes = 0, popups = 0, renders = 0, showsNotifications = true;
   const removed = [];
   const { Harness } = evaluate(`export class Harness { ${members.join('\n')} }`, null, {
     ALL_NOTIFICATIONS: 0x7fffffff,
+    isQuietNotification: (notification) => notification.category === 'missed_call',
     readActiveNotifications: () => active,
     shouldPopUpNewNotification,
     notificationPopupDelayMs,
     shell: {
       isScreenOn: () => false,
+      showsNotifications: () => showsNotifications,
       wake: () => { wakes++; return true; },
       openNotificationModal: () => popups++,
       notificationRemoved: (key) => removed.push(key),
@@ -268,6 +217,13 @@ test('controller filters before waking or opening a popup, and still refreshes t
   assert.equal(popups, 0);
   assert.equal(renders, 2);
 
+  // Nothing on screen shows notifications: nothing to repaint.
+  showsNotifications = false;
+  instance.handleAndroidNotificationPosted('key');
+  elapse();
+  assert.equal(renders, 2);
+  showsNotifications = true;
+
   prefs.setNotificationSourceEnabled(mail, true);
   instance.handleAndroidNotificationPosted('key');
   assert.equal(popups, 0, 'the popup waits out its delay');
@@ -284,6 +240,13 @@ test('controller filters before waking or opening a popup, and still refreshes t
   assert.equal(wakes, 1);
   assert.equal(popups, 1);
   assert.deepEqual(removed, ['working']);
+
+  // A missed call only goes into the list.
+  active = [{ ...mail, key: 'missed', category: 'missed_call' }];
+  instance.handleAndroidNotificationPosted('missed');
+  elapse();
+  assert.equal(wakes, 1);
+  assert.equal(popups, 1);
 
   // The filter is checked again once the delay is over.
   active = [{ ...mail, key: 'key' }];

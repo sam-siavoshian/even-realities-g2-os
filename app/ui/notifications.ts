@@ -1,12 +1,14 @@
 import { clamp } from "~/util/numeric-util";
 import { formatRelativeTime } from "~/util/date-util";
-import { getDefaultSmallFont } from "../graphics/ui-fonts";
-import { truncateText, wrapText } from "../graphics/textwrap";
+import { getDefaultLargeFont, getDefaultMediumFont, getDefaultSmallFont } from "../graphics/ui-fonts";
+import { clampLines, lineLeft, truncateText, wrapText } from "../graphics/textwrap";
+import { scaledUi } from "../graphics/ui-scale";
 import { GrayImage, type UiFont } from "../graphics/image";
-import { LIST_ROW_TEXT_INSET, centeredTextY, lineStep, listRowHeight } from "./metrics";
+import { centeredTextY, lineStep } from "./metrics";
 import {
   ALL_NOTIFICATIONS,
-  dismissNotification,
+  clearAllNotifications,
+  clearNotifications,
   invokeNotificationAction,
   readActiveNotifications,
   readNotificationCustomView,
@@ -17,29 +19,47 @@ import {
   type AndroidNotificationAction,
   type NotificationImageResult,
 } from "../native/notification-icons";
-import { setNotificationSourceEnabled } from "../native/notification-sources";
+import { shell } from "./shell/shell";
 import { NOTIFICATION_ICON_SIZE } from "../native/notification-types";
 import { notificationEmptyMessage } from "../native/notification-access";
 import { noteStaleDataUsed, renderPassAllowsStaleData } from "../util/render-freshness";
+import { buttonRowHeight, drawButtonRow } from "./button-row";
 import { type InputEvent } from "./gestures";
 import { type Layer, type LayerContext, type PaintBelow } from "./layers";
 import { Menu, type MenuBox } from "./menu-core";
-import type { Viewport } from "./viewport";
+import { groupIdOf, groupNotifications, isFromChat, notificationBody, notificationTitle, type NotificationGroup } from "./notification-groups";
+import { paddedRect, type Viewport } from "./viewport";
 
-// The list's title, as in the other list apps (terminal, calendar): this far
-// in from the cards' left edge (in line with their icons) and below the
-// window's top padding; the first card starts LIST_TOP_GAP under its top.
-const TITLE_INSET_X = 10;
-const TITLE_OFFSET_Y = 2;
-const LIST_TOP_GAP = 28;
-/** The empty-list message: indented from the title, and this far under its top. */
-const EMPTY_MESSAGE_INDENT = 6;
-const EMPTY_MESSAGE_GAP = 62;
+const LIST_TITLE = "Notifications";
+const CLEAR_ALL = "Clear all";
+/** Between the list's parts: its title row and cards, and from one card to the next. */
+const LIST_GAP = 8;
+/** The empty-list message stands this far under the title. */
+const EMPTY_MESSAGE_GAP = 40;
 const ICON_SIZE = NOTIFICATION_ICON_SIZE;
 const ICON_TEXT_GAP = 8;
-const CARD_TEXT_X = 10 + ICON_SIZE + ICON_TEXT_GAP;
-const CARD_GAP = 6;
-const MAX_NOTIFICATIONS = 50;
+const CARD_PADDING_X = 12;
+const CARD_PADDING_Y = 9;
+const CARD_ICON_GAP = 12;
+const CARD_RADIUS = 10;
+/** Lines of the newest message a card shows; its page has the rest. */
+const CARD_BODY_LINES = 2;
+
+// A notification's page.
+const PAGE_ICON_GAP = 12;
+/** Between its title, its text and its buttons. */
+const PAGE_GAP = 8;
+const PAGE_TITLE_LINES = 2;
+/** A long title goes down a size, and then gets this many lines. */
+const PAGE_LONG_TITLE_LINES = 4;
+/** Between two messages of a group. */
+const MESSAGE_GAP = 10;
+const PAGE_BUTTON_MAX_WIDTH = 170;
+
+const TITLE_GRAY = 255;
+const BODY_GRAY = 225;
+const UNSELECTED_BODY_GRAY = 175;
+const NOTE_GRAY = 150;
 // Right-hand action menu of the detail view.
 const DETAIL_MENU_WIDTH = 148;
 /** Gap between the content column and the action menu's row boxes. */
@@ -51,20 +71,10 @@ const DETAIL_MENU_TEXT_Y = 4;
 /** Gaps below the title's line box and below the icon/app-name header row. */
 const DETAIL_HEADER_GAP = 3;
 const DETAIL_BODY_GAP = 4;
-/** Untitled text lines that attached images (custom layout, picture) leave room for above them, when there are that many; they take the rest. */
-const DETAIL_PICTURE_TEXT_LINES = 2;
-/** Gap between the text and an attached picture. */
-const DETAIL_PICTURE_GAP = 6;
 /** An attached picture with less height than this to fit in (a large UI font) is left out. */
 const DETAIL_PICTURE_MIN_HEIGHT = 32;
-/** Likewise a custom layout; Dexcom's reading is about 40 high. */
-const DETAIL_CUSTOM_VIEW_MIN_HEIGHT = 16;
-/** A large icon (sender's avatar, site's logo): at the right of a list card, left of the detail view's title. */
+/** A large icon (sender's avatar, site's logo): in place of the app's icon. */
 const LARGE_ICON_SIZE = 32;
-const LARGE_ICON_GAP = 8;
-// Disable-source confirmation: actions on top, the explanation below them.
-const CONFIRM_TEXT_X = 10;
-const CONFIRM_PROMPT_GAP = 16;
 
 /** Icon for a paint pass: allow-stale, reporting staleness to the render loop. */
 function iconForNotification(key: string): GrayImage | null {
@@ -98,19 +108,19 @@ function largeIconForNotification(notification: AndroidNotification): GrayImage 
   return imageForPaint((allowStale) => readNotificationLargeIcon(notification, LARGE_ICON_SIZE, allowStale)).image;
 }
 
-type CardLayout = {
-  notification: AndroidNotification;
-  height: number;
-  lines: string[];
-};
-
-type DetailMenuItem =
+type PageButton =
   | { kind: "back"; label: string }
   | { kind: "action"; label: string; action: AndroidNotificationAction }
-  | { kind: "dismiss"; label: string }
-  | { kind: "disable-source"; label: string };
+  | { kind: "clear"; label: string };
 
-type ConfirmationItem = { label: string; run: (ctx: LayerContext) => void };
+/** A piece of a page's text that isn't split: a line, a picture, or a gap (dropped at the top of a page). */
+type Block = { height: number; draw?: (image: GrayImage, x: number, y: number) => void };
+
+/** A quick action the wearer picked, and what became of it. */
+type ActionReport = { title: string; state: "sending" | "sent" | "failed"; settledAtMs: number };
+
+/** How long after its result a quick action still counts as why the notification went away. */
+const ACTION_REPORT_FRESH_MS = 3000;
 
 export type SingleNotificationLayerOrigin = "notifications-list" | "new-notification-modal" | "notification-tray";
 
@@ -127,119 +137,113 @@ type SingleNotificationLayerOptions = {
 };
 
 /**
- * Scrollable list of active Android notifications. Sized to its hosting
- * stack (the Notifications app viewport). Selecting one pushes the detail
- * view.
+ * What is waiting on the phone, newest first, with each chat's messages (or
+ * else each app's notifications) on one card. A tap opens a card. "Clear all"
+ * is above the first card and comes after the last.
  */
 export class NotificationsListLayer implements Layer {
-  private selectedKey = "";
+  /** A group's ID, or CLEAR_ALL; "" until there is something to select. */
+  private selectedId = "";
+  /** Where the selection was, for when its group goes away: the one that took its place is next. */
+  private lastSelectedIndex = 0;
 
   paint(ctx: LayerContext): GrayImage {
-    const font = getDefaultSmallFont();
-    const { width, height, padding } = ctx.stack.getBaseSize();
-    const image = new GrayImage(width, height, 0);
-    // Cards span the window between the padding suggested for its sides.
-    const cardX = padding.left;
-    const cardWidth = width - padding.left - padding.right;
-    const cardTextWidth = cardWidth - CARD_TEXT_X - 14;
-    const titleX = cardX + TITLE_INSET_X;
-    const titleY = padding.top + TITLE_OFFSET_Y;
-    const notifications = readActiveNotifications(MAX_NOTIFICATIONS);
-    const selectedIndex = this.resolveSelectedIndex(notifications);
-    const layouts = notifications.map((notification, index) =>
-      buildNotificationCardLayout(font, notification, index === selectedIndex, cardTextWidth),
-    );
+    const viewport = ctx.stack.getBaseSize();
+    const { height } = viewport;
+    const area = paddedRect(viewport);
+    const image = new GrayImage(viewport.width, height, 0);
+    const small = getDefaultSmallFont(), medium = getDefaultMediumFont(), large = getDefaultLargeFont();
+    const groups = groupNotifications(readActiveNotifications(ALL_NOTIFICATIONS));
+    const titleX = area.x + scaledUi(CARD_PADDING_X);
+    const headHeight = Math.max(large.lineHeight, buttonRowHeight(small));
 
-    if (!notifications.length) {
-      image.drawText(font, titleX, titleY, "Notifications", 220);
-      const message = notificationEmptyMessage();
-      const messageX = titleX + EMPTY_MESSAGE_INDENT;
-      const messageLines = wrapText(font, message, width - padding.right - messageX);
-      for (let index = 0; index < messageLines.length; index++) {
-        image.drawText(font, messageX, titleY + EMPTY_MESSAGE_GAP + index * lineStep(font), messageLines[index]!, 190);
-      }
+    if (!groups.length) {
+      image.drawText(large, titleX, centeredTextY(large, area.y, headHeight), LIST_TITLE, TITLE_GRAY);
+      wrapText(medium, notificationEmptyMessage(), area.x + area.width - titleX).forEach((line, index) =>
+        image.drawText(medium, titleX, area.y + headHeight + EMPTY_MESSAGE_GAP + index * medium.lineHeight, line, UNSELECTED_BODY_GRAY));
       return image;
     }
 
+    const selectedIndex = this.resolveSelectedIndex(groups);
     const focused = ctx.stack.isFocused();
-    // The whole window scrolls, title and all, so cards scrolled past either
-    // end are cut off at the window's own edges; the padding suggested for
-    // the top and bottom edges lies inside the scrolled content, above the
-    // title and below the last card.
-    const listTop = titleY + LIST_TOP_GAP;
-    const scrollY = scrollForSelected(layouts, selectedIndex, height - listTop, padding.bottom);
-    // Card text is drawn as deferred glyphs (always composited above raster
-    // fills), so a fixed title would show through cards scrolled over it;
-    // moving it with the content keeps it above the first card instead.
-    if (titleY - scrollY + font.lineHeight > 0) {
-      image.drawText(font, titleX, titleY - scrollY, "Notifications", 220);
-    }
-    let cursorY = listTop - scrollY;
-    for (let index = 0; index < layouts.length; index++) {
-      const layout = layouts[index]!;
-      if (cursorY + layout.height > 0 && cursorY < height) {
-        // Icons are only resolved for cards actually drawn, so a long list
-        // does not fetch icons for everything below the fold.
-        const icon = iconForNotification(layout.notification.key);
-        const largeIcon = largeIconForNotification(layout.notification);
-        drawNotificationCard(image, font, layout, cardX, cursorY, cardWidth, index === selectedIndex, focused, icon, largeIcon);
-      }
-      cursorY += layout.height + CARD_GAP;
-      if (cursorY > height + 80) break;
-    }
+    const gap = scaledUi(LIST_GAP);
+    const cardHeight = groupCardHeight();
+    // The whole window scrolls, title and all, the selected card in the middle where it can be.
+    const listTop = area.y + headHeight + gap;
+    const contentHeight = listTop + groups.length * (cardHeight + gap) - gap + viewport.padding.bottom;
+    const selectedTop = selectedIndex < 0 ? 0 : listTop + selectedIndex * (cardHeight + gap);
+    const scrollY = clamp(Math.round(selectedTop - (height - cardHeight) / 2), 0, Math.max(0, contentHeight - height));
 
+    if (area.y + headHeight > scrollY) {
+      const y = area.y - scrollY;
+      image.drawText(large, titleX, centeredTextY(large, y, headHeight), LIST_TITLE, TITLE_GRAY);
+      const clearWidth = Math.ceil(small.measureText(CLEAR_ALL)) + 2 * scaledUi(CARD_PADDING_X) + scaledUi(LIST_GAP);
+      drawButtonRow(image, small, [{ label: CLEAR_ALL }], selectedIndex < 0 ? 0 : -1,
+        { x: area.x + area.width - clearWidth, y: y + ((headHeight - buttonRowHeight(small)) >> 1), width: clearWidth }, focused);
+    }
+    groups.forEach((group, index) => {
+      const y = listTop + index * (cardHeight + gap) - scrollY;
+      // Icons are only read for cards actually drawn.
+      if (y + cardHeight > 0 && y < height) {
+        drawGroupCard(image, group, { x: area.x, y, width: area.width, height: cardHeight }, index === selectedIndex, focused);
+      }
+    });
     return image;
   }
 
   handleInput(event: InputEvent, ctx: LayerContext): void {
-    const notifications = readActiveNotifications(MAX_NOTIFICATIONS);
-    const selectedIndex = this.resolveSelectedIndex(notifications);
     if (event.type === "double-click") {
       // At the app's root this is intercepted by the yield wrapper; reached
       // only if hosted somewhere deeper, where popping is right.
       ctx.stack.pop();
       return;
     }
-    if (!notifications.length) return;
-
+    const groups = groupNotifications(readActiveNotifications(ALL_NOTIFICATIONS));
+    if (!groups.length) return;
+    const selectedIndex = this.resolveSelectedIndex(groups);
     if (event.type === "scroll-up") {
-      this.selectedKey = notifications[Math.max(0, selectedIndex - 1)]!.key;
-      return;
-    }
-    if (event.type === "scroll-down") {
-      this.selectedKey = notifications[Math.min(notifications.length - 1, selectedIndex + 1)]!.key;
-      return;
-    }
-    if (event.type === "click") {
-      ctx.stack.push(new SingleNotificationLayer(notifications[selectedIndex]!.key, {
-        origin: "notifications-list",
-      }));
+      this.selectedId = selectedIndex > 0 ? groups[selectedIndex - 1]!.id : CLEAR_ALL;
+    } else if (event.type === "scroll-down") {
+      this.selectedId = groups[selectedIndex + 1]?.id ?? CLEAR_ALL;
+    } else if (event.type === "click") {
+      if (selectedIndex < 0) {
+        clearAllNotifications();
+        this.selectedId = "";
+      } else {
+        ctx.stack.push(new SingleNotificationLayer(groups[selectedIndex]!.notifications[0]!.key, { origin: "notifications-list" }));
+      }
     }
   }
 
-  private resolveSelectedIndex(notifications: AndroidNotification[]): number {
-    if (!notifications.length) {
-      this.selectedKey = "";
-      return -1;
-    }
-    let index = notifications.findIndex((notification) => notification.key === this.selectedKey);
-    if (index < 0) {
-      index = 0;
-      this.selectedKey = notifications[0]!.key;
-    }
+  /** -1 for "Clear all". */
+  private resolveSelectedIndex(groups: readonly NotificationGroup[]): number {
+    if (this.selectedId === CLEAR_ALL) return -1;
+    let index = groups.findIndex((group) => group.id === this.selectedId);
+    if (index < 0) index = this.selectedId ? Math.min(this.lastSelectedIndex, groups.length - 1) : 0;
+    this.selectedId = groups[index]!.id;
+    this.lastSelectedIndex = index;
     return index;
   }
 }
 
 /**
- * One notification's full content plus its action menu. Sized to its hosting
- * stack: the Notifications app viewport, or the interior of the shell's
- * new-notification modal.
+ * One notification in full, with the others of its chat or app under it,
+ * newest first, and buttons for what can be done. What doesn't fit goes on
+ * further pages: down goes through them and then along the buttons. Sized to
+ * its hosting stack: the Notifications app's window, or the interior of the
+ * shell's new-notification modal.
  */
 export class SingleNotificationLayer implements Layer {
-  /** The action column; its items are rebuilt from the live notification on every paint and input. */
-  private readonly detailMenu = createNotificationActionMenu<DetailMenuItem>((item) => item.kind === "disable-source");
-  private confirmation: { source: AndroidNotification; menu: Menu<ConfirmationItem> } | null = null;
+  /** What the page shows, once a paint or an input has found the notification. */
+  private groupId: string | null = null;
+  private pageIndex = 0;
+  /** 0 until the first paint has laid the text out; until then there is nowhere to go. */
+  private pageCount = 0;
+  private selectedButton = 0;
+  /** Shown in place of the app's name until the next input. */
+  private actionReport: ActionReport | null = null;
+  /** The page is off the screen: an action's result has to be told elsewhere. */
+  private gone = false;
   // The last paint, which a tray-hosted layer repeats once its notification
   // is gone, until the tray swaps in a neighbour's (see closeUnavailableNotification).
   private lastImage: GrayImage | null = null;
@@ -249,123 +253,119 @@ export class SingleNotificationLayer implements Layer {
     private readonly options: SingleNotificationLayerOptions,
   ) {}
 
-  /** Whether the layer stays up once its notification is gone: the disable-source confirmation dismisses it first. */
-  outlivesNotification(): boolean {
-    return this.confirmation !== null;
-  }
-
   paint(ctx: LayerContext, paintBelow: PaintBelow): GrayImage {
-    if (this.confirmation) return this.paintConfirmation(ctx);
-    const font = getDefaultSmallFont();
+    const notifications = this.readNotifications();
+    const newest = notifications[0];
+    if (!newest) return this.closeUnavailableNotification(ctx, paintBelow);
+
     const viewport = ctx.stack.getBaseSize();
     const image = new GrayImage(viewport.width, viewport.height, 0);
-    const notification = readActiveNotifications(ALL_NOTIFICATIONS).find((item) => item.key === this.notificationKey);
-
-    if (!notification) {
-      return this.closeUnavailableNotification(ctx, paintBelow);
+    const area = paddedRect(viewport);
+    const small = getDefaultSmallFont(), medium = getDefaultMediumFont();
+    const gap = scaledUi(PAGE_GAP);
+    const buttonsY = area.y + area.height - buttonRowHeight(medium);
+    const report = this.actionReport;
+    const textTop = drawPageHead(image, notifications, area,
+      report ? `${report.title}: ${report.state === "sending" ? "sending..." : report.state}` : null) + gap;
+    const textHeight = buttonsY - gap - textTop;
+    const pages = paginate(pageBlocks(notifications, area.width, textHeight), textHeight);
+    this.pageCount = pages.length;
+    this.pageIndex = Math.min(this.pageIndex, pages.length - 1);
+    let y = textTop;
+    for (const block of pages[this.pageIndex]!) {
+      block.draw?.(image, area.x, y);
+      y += block.height;
     }
 
-    this.detailMenu.setItems(buildDetailMenu(notification, this.options.origin));
-    const layout = notificationDetailLayout(viewport);
-    drawDetailContent(image, font, notification, iconForNotification(notification.key), layout);
-    this.detailMenu.paint(image, layout.menuBox, ctx.stack.isFocused());
+    const buttons = pageButtons(newest);
+    this.selectedButton = Math.min(this.selectedButton, buttons.length - 1);
+    const count = pages.length > 1 ? `${this.pageIndex + 1}/${pages.length}` : "";
+    const countWidth = count ? Math.ceil(small.measureText(count)) + gap : 0;
+    drawButtonRow(image, medium, buttons, this.selectedButton,
+      { x: area.x, y: buttonsY, width: area.width - countWidth, maxButtonWidth: scaledUi(PAGE_BUTTON_MAX_WIDTH) }, ctx.stack.isFocused());
+    if (count) {
+      image.drawText(small, area.x + area.width - Math.ceil(small.measureText(count)), centeredTextY(small, buttonsY, buttonRowHeight(medium)), count, NOTE_GRAY);
+    }
     this.lastImage = image;
     return image;
   }
 
-  async handleInput(event: InputEvent, ctx: LayerContext): Promise<void> {
-    if (this.confirmation) {
-      const { menu } = this.confirmation;
-      if (event.type === "double-click") this.close(ctx);
-      else if (event.type === "click") menu.selectedItem?.run(ctx);
-      else await menu.handleInput(event);
-      return;
-    }
-    const notification = readActiveNotifications(ALL_NOTIFICATIONS).find((item) => item.key === this.notificationKey);
-    if (!notification) {
+  handleInput(event: InputEvent, ctx: LayerContext): void {
+    const notifications = this.readNotifications();
+    const newest = notifications[0];
+    if (!newest) {
       this.closeUnavailableNotification(ctx);
       return;
     }
-    this.detailMenu.setItems(buildDetailMenu(notification, this.options.origin));
+    if (this.actionReport?.state !== "sending") this.actionReport = null;
+    const buttons = pageButtons(newest);
+    this.selectedButton = Math.min(this.selectedButton, buttons.length - 1);
 
     if (event.type === "double-click") {
       this.close(ctx);
-      return;
-    }
-    if (event.type === "scroll-up" || event.type === "scroll-down") {
-      await this.detailMenu.handleInput(event);
-      return;
-    }
-    if (event.type !== "click") return;
-
-    // "(unavailable)" actions stay clickable: Android decides whether they do anything.
-    const item = this.detailMenu.selectedItem;
-    if (!item) return;
-    if (item.kind === "back") {
-      this.close(ctx);
-    } else if (item.kind === "action") {
-      invokeNotificationAction(this.notificationKey, item.action.index);
-      if (!readActiveNotifications(ALL_NOTIFICATIONS).some((active) => active.key === this.notificationKey)) {
+    } else if (event.type === "scroll-down") {
+      if (this.pageIndex < this.pageCount - 1) this.pageIndex++;
+      else if (this.pageCount) this.selectedButton = Math.min(this.selectedButton + 1, buttons.length - 1);
+    } else if (event.type === "scroll-up") {
+      if (this.selectedButton > 0) this.selectedButton--;
+      else this.pageIndex = Math.max(0, this.pageIndex - 1);
+    } else if (event.type === "click") {
+      // "(unavailable)" actions stay clickable: Android decides whether they do anything.
+      const button = buttons[this.selectedButton]!;
+      if (button.kind === "back") {
+        this.close(ctx);
+      } else if (button.kind === "action") {
+        this.runAction(newest.key, button.action, ctx);
+        if (!this.readNotifications().length) this.closeUnavailableNotification(ctx);
+      } else {
+        clearNotifications(notifications.map((notification) => notification.key));
         this.closeUnavailableNotification(ctx);
       }
-    } else if (item.kind === "dismiss") {
-      dismissNotification(this.notificationKey);
-      this.closeUnavailableNotification(ctx);
-    } else if (item.kind === "disable-source") {
-      // Keep the modal alive for confirmation even after Android removes the notification.
-      this.confirmation = {
-        source: notification,
-        menu: new Menu<ConfirmationItem>({
-          items: [
-            { label: "Cancel", run: (runCtx) => this.close(runCtx) },
-            { label: "Turn off popups", run: (runCtx) => {
-              setNotificationSourceEnabled(notification, false);
-              this.close(runCtx);
-            } },
-          ],
-          wrap: true,
-          rowGap: 1,
-          getHeight: () => listRowHeight(getDefaultSmallFont()),
-          draw: ({ image, item: option, x, y, selected }) => {
-            image.drawText(getDefaultSmallFont(), x + CONFIRM_TEXT_X, y + LIST_ROW_TEXT_INSET, option.label, selected ? 255 : 200);
-          },
-        }),
-      };
-      dismissNotification(this.notificationKey);
     }
   }
 
-  private paintConfirmation(ctx: LayerContext): GrayImage {
-    const { source, menu } = this.confirmation!;
-    const font = getDefaultSmallFont();
-    const { width, height, padding } = ctx.stack.getBaseSize();
-    const image = new GrayImage(width, height, 0);
-    const contentWidth = width - padding.left - padding.right;
-    // Put actions first so they remain reachable even with a large UI font.
-    const menuBox: MenuBox = {
-      x: padding.left,
-      y: padding.top,
-      width: contentWidth,
-      height: Math.min(menu.items.length * listRowHeight(font), height - padding.top),
-    };
-    menu.paint(image, menuBox, ctx.stack.isFocused());
-    const top = menuBox.y + menuBox.height + CONFIRM_PROMPT_GAP;
-    const prompt = `Turn off notification popups from ${source.appName || source.packageName}? You can turn them back on in the Notifications app's Notification filter.`;
-    // In line with the actions' labels.
-    const promptX = menuBox.x + CONFIRM_TEXT_X;
-    const promptWidth = contentWidth - 2 * CONFIRM_TEXT_X;
-    const lines = wrapText(font, prompt, promptWidth);
-    const maxLines = Math.max(1, Math.floor((height - padding.bottom - top) / lineStep(font)));
-    for (let index = 0; index < Math.min(lines.length, maxLines); index++) {
-      const text = index === maxLines - 1 && lines.length > maxLines
-        ? truncateText(font, lines[index] + "...", promptWidth) : lines[index]!;
-      image.drawText(font, promptX, top + index * lineStep(font), text, 210);
-    }
-    return image;
+  /** What the page shows, newest first. The switcher's tray goes through notifications one by one; elsewhere they come as their group. */
+  private readNotifications(): AndroidNotification[] {
+    const all = readActiveNotifications(ALL_NOTIFICATIONS);
+    const own = all.find((notification) => notification.key === this.notificationKey);
+    if (this.options.origin === "notification-tray") return own ? [own] : [];
+    if (own) this.groupId = groupIdOf(own);
+    return all.filter((notification) => groupIdOf(notification) === this.groupId);
+  }
+
+  /** Send a quick action, one at a time, and show how it goes. */
+  private runAction(key: string, action: AndroidNotificationAction, ctx: LayerContext): void {
+    if (this.actionReport) return;
+    const report: ActionReport = { title: action.title, state: "sending", settledAtMs: 0 };
+    this.actionReport = report;
+    invokeNotificationAction(key, action.index, (sent) => {
+      report.state = sent ? "sent" : "failed";
+      report.settledAtMs = Date.now();
+      if (this.gone) this.announceAction();
+      else ctx.actions.requestRender();
+    });
+  }
+
+  /** Tell the result of an action whose page is no longer there to show it. */
+  private announceAction(): void {
+    const report = this.actionReport;
+    if (!report || report.state === "sending") return;
+    this.actionReport = null;
+    // Pages also close from inside their paint, and the alert goes over what follows them.
+    setTimeout(() => shell.showAlert(report.state === "sent" ? "Sent." : "Could not be sent.", report.title), 0);
+  }
+
+  /** The host took the page down, whichever way. */
+  onRemoved(): void {
+    this.gone = true;
   }
 
   /** Leave the detail view, whatever hosts it. */
   private close(ctx: LayerContext, gone = false): void {
+    if (gone) {
+      this.gone = true;
+      if (Date.now() - (this.actionReport?.settledAtMs ?? 0) < ACTION_REPORT_FRESH_MS) this.announceAction();
+    }
     if (this.options.onClose) {
       this.options.onClose(ctx, gone);
     } else {
@@ -386,195 +386,135 @@ export class SingleNotificationLayer implements Layer {
   }
 }
 
+/** Every card is as high as the fullest one, so that nothing moves as the selection does. */
+function groupCardHeight(): number {
+  return 2 * scaledUi(CARD_PADDING_Y) + Math.max(getDefaultLargeFont().lineHeight, ICON_SIZE)
+    + CARD_BODY_LINES * getDefaultMediumFont().lineHeight;
+}
 
-function buildNotificationCardLayout(
-  font: UiFont,
-  notification: AndroidNotification,
-  selected: boolean,
-  fullTextWidth: number,
-): CardLayout {
-  // The large icon sits at the card's right, beside all its text.
-  const cardTextWidth = notification.hasLargeIcon ? fullTextWidth - LARGE_ICON_SIZE - LARGE_ICON_GAP : fullTextWidth;
-  const lines: string[] = [];
-  const time = formatRelativeTime(notification.postTime);
-  const title = notificationTitle(notification);
-  const timeSuffix = time ? `  ${time}` : "";
-  lines.push(truncateText(font, `${title}${timeSuffix}`, cardTextWidth));
+function drawGroupCard(image: GrayImage, group: NotificationGroup, card: { x: number; y: number; width: number; height: number },
+    selected: boolean, focused: boolean): void {
+  const small = getDefaultSmallFont(), medium = getDefaultMediumFont(), large = getDefaultLargeFont();
+  const newest = group.notifications[0]!, count = group.notifications.length;
+  // As the shared menu highlight: a faint border, bright when selected, and
+  // filled only while the app also has focus.
+  image.fillRoundedRect(card.x, card.y, card.width, card.height, selected && focused ? 15 : 1, CARD_RADIUS);
+  image.drawRoundedRect(card.x, card.y, card.width, card.height, selected ? 150 : 38, CARD_RADIUS);
 
-  const appName = notification.appName || notification.packageName;
-  const body = primaryNotificationBody(notification);
+  const paddingX = scaledUi(CARD_PADDING_X), top = card.y + scaledUi(CARD_PADDING_Y);
+  const headHeight = Math.max(large.lineHeight, ICON_SIZE);
+  const x = card.x + paddingX, right = card.x + card.width - paddingX;
+  const textX = x + drawSourceIcon(image, newest, x, top, headHeight) + scaledUi(CARD_ICON_GAP);
+  const titleY = top + ((headHeight - large.lineHeight) >> 1);
+  const note = [count > 1 ? `${count} new` : "", formatRelativeTime(newest.postTime)].filter(Boolean).join("  ");
+  const noteX = right - Math.ceil(small.measureText(note));
+  // On the title's baseline.
+  image.drawText(small, noteX, titleY + large.ascent - small.ascent, note, NOTE_GRAY);
+  const title = notificationTitle(newest);
+  image.drawText(large, textX, titleY, truncateText(large, title, noteX - scaledUi(CARD_ICON_GAP) - textX), selected ? TITLE_GRAY : BODY_GRAY);
+  const body = notificationBody(newest) || newest.summaryText;
+  const lines = body && body !== title ? clampLines(medium, wrapText(medium, body, right - textX), CARD_BODY_LINES, right - textX) : [];
+  lines.forEach((line, index) => image.drawText(medium, lineLeft(medium, line, textX, right - textX), top + headHeight + index * medium.lineHeight, line, selected ? BODY_GRAY : UNSELECTED_BODY_GRAY));
+}
 
-  if (selected) {
-    if (appName && appName !== title) {
-      lines.push(truncateText(font, appName, cardTextWidth));
-    }
-    if (body) {
-      lines.push(...wrapText(font, body, cardTextWidth).slice(0, 4));
-    }
-  } else if (body) {
-    lines.push(truncateText(font, wrapText(font, body, cardTextWidth)[0]!, cardTextWidth));
+/** The sender's picture if there is one, else the app's icon, centered in a row. Returns its width. */
+function drawSourceIcon(image: GrayImage, notification: AndroidNotification, x: number, top: number, height: number): number {
+  const large = largeIconForNotification(notification);
+  const icon = large ?? iconForNotification(notification.key);
+  if (icon) image.bitBlt(icon, x, top + ((height - icon.height) >> 1), { transparentZero: !large });
+  return Math.max(ICON_SIZE, icon?.width ?? 0);
+}
+
+/** Who or what it is from, large, and the app and how long ago (or `note`) under that. Returns the y under it. */
+function drawPageHead(image: GrayImage, notifications: readonly AndroidNotification[], area: { x: number; y: number; width: number },
+    note: string | null): number {
+  const newest = notifications[0]!;
+  const small = getDefaultSmallFont(), medium = getDefaultMediumFont(), large = getDefaultLargeFont();
+  const appName = newest.appName || newest.packageName;
+  // Several of one app each have a title of their own, in the text.
+  const title = notifications.length > 1 && !isFromChat(newest) ? appName : notificationTitle(newest);
+  const textX = area.x + drawSourceIcon(image, newest, area.x, area.y, Math.max(large.lineHeight, ICON_SIZE)) + scaledUi(PAGE_ICON_GAP);
+  const width = area.x + area.width - textX;
+  let font = large, lines = wrapText(large, title, width);
+  if (lines.length > PAGE_TITLE_LINES) {
+    font = medium;
+    lines = clampLines(medium, wrapText(medium, title, width), PAGE_LONG_TITLE_LINES, width);
   }
-  if (notification.actions.length) {
-    lines.push(`${notification.actions.length} quick action${notification.actions.length === 1 ? "" : "s"}`);
+  let y = area.y;
+  for (const line of lines) {
+    image.drawText(font, textX, y, line, TITLE_GRAY);
+    y += font.lineHeight;
   }
-  return {
-    notification,
-    lines,
-    height: Math.max(ICON_SIZE + 18, notification.hasLargeIcon ? LARGE_ICON_SIZE + 16 : 0, 12 + lines.length * lineStep(font)),
+  const source = [appName === title ? "" : appName, formatRelativeTime(newest.postTime)].filter(Boolean).join("  ");
+  image.drawText(small, textX, y, truncateText(small, note ?? source, width), note ? BODY_GRAY : NOTE_GRAY);
+  return Math.max(y + small.lineHeight, area.y + ICON_SIZE);
+}
+
+/** What the notifications say, one after the other. Pictures are at most `pageHeight` high. */
+function pageBlocks(notifications: readonly AndroidNotification[], width: number, pageHeight: number): Block[] {
+  const small = getDefaultSmallFont(), medium = getDefaultMediumFont();
+  const isSeveral = notifications.length > 1;
+  const blocks: Block[] = [];
+  const addText = (font: UiFont, text: string, value: number) => {
+    if (!text) return;
+    for (const line of wrapText(font, text, width)) {
+      blocks.push({ height: font.lineHeight, draw: line ? (image, x, y) => image.drawText(font, lineLeft(font, line, x, width), y, line, value) : undefined });
+    }
   };
-}
-
-function drawNotificationCard(
-  image: GrayImage,
-  font: UiFont,
-  layout: CardLayout,
-  x: number,
-  y: number,
-  width: number,
-  selected: boolean,
-  focused: boolean,
-  icon: GrayImage | null,
-  largeIcon: GrayImage | null,
-): void {
-  // Match the shared menu highlight: faint border + black fill when
-  // unselected; bright border when selected; the non-black fill only appears
-  // when the app also has focus (selected-but-unfocused stays black-filled).
-  const fill = selected && focused ? 15 : 1;
-  const stroke = selected ? 110 : 38;
-  image.fillRoundedRect(x, y, width, layout.height, fill, 8);
-  image.drawRoundedRect(x, y, width, layout.height, stroke, 8);
-  if (icon) {
-    image.bitBlt(icon, x + 10, y + 8, { transparentZero: true });
-  }
-  if (largeIcon) {
-    image.bitBlt(largeIcon, x + width - 10 - LARGE_ICON_SIZE + ((LARGE_ICON_SIZE - largeIcon.width) >> 1), y + 8);
-  }
-  for (let index = 0; index < layout.lines.length; index++) {
-    const value = index === 0 ? 140 : selected ? 235 : 185;
-    image.drawText(font, x + CARD_TEXT_X, y + 7 + index * lineStep(font), layout.lines[index]!, value);
-  }
-}
-
-/**
- * How far the list is scrolled to centre the selected card in the rows from
- * the first card's resting top to the window's bottom (`viewportHeight` of
- * them), without scrolling past the last card and the `bottomPadding` kept
- * under it.
- */
-function scrollForSelected(layouts: CardLayout[], selectedIndex: number, viewportHeight: number, bottomPadding: number): number {
-  if (selectedIndex < 0) return 0;
-  let selectedTop = 0;
-  for (let index = 0; index < selectedIndex; index++) {
-    selectedTop += layouts[index]!.height + CARD_GAP;
-  }
-  const selectedBottom = selectedTop + layouts[selectedIndex]!.height;
-  const contentHeight = layouts.reduce((sum, layout) => sum + layout.height + CARD_GAP, -CARD_GAP) + bottomPadding;
-  const maxScroll = Math.max(0, contentHeight - viewportHeight);
-  const centered = selectedTop - Math.max(0, (viewportHeight - (selectedBottom - selectedTop)) / 2);
-  return clamp(centered | 0, 0, maxScroll);
-}
-
-function drawDetailContent(
-  image: GrayImage,
-  font: UiFont,
-  notification: AndroidNotification,
-  icon: GrayImage | null,
-  layout: NotificationDetailLayout,
-): void {
-  const { contentX, contentWidth, bottom } = layout;
-  const step = lineStep(font);
-  let top = drawNotificationHeader(image, font, icon,
-    `${notification.appName || notification.packageName}  ${formatRelativeTime(notification.postTime)}`, layout);
-
-  // The title, beside the large icon (a sender's avatar, a site's logo) when
-  // there is one. A picture or custom layout can be the whole notification
-  // (Dexcom's has no text), so either stands in for the "(untitled)" placeholder.
-  const hasImages = Boolean(notification.hasPicture || notification.hasCustomView);
-  const title = notification.title || (hasImages ? "" : "(untitled)");
-  const avatarSize = notification.hasLargeIcon ? LARGE_ICON_SIZE : 0;
-  const titleX = avatarSize ? contentX + avatarSize + LARGE_ICON_GAP : contentX;
-  const titleWidth = contentX + contentWidth - titleX;
-  const titleLines = title ? wrapText(font, title, titleWidth) : [];
-  let titleHeight = 0;
-  if (avatarSize) {
-    const avatar = largeIconForNotification(notification);
-    if (avatar) image.bitBlt(avatar, contentX + ((avatarSize - avatar.width) >> 1), top + ((avatarSize - avatar.height) >> 1));
-    titleHeight = avatarSize;
-  }
-  if (titleLines.length) {
-    // A title shorter than the avatar is centered on it.
-    const titleTop = top + Math.max(0, (avatarSize - titleLines.length * step) >> 1);
-    const shown = drawClippedLines(image, font, titleLines, titleX, titleTop, titleWidth, ((bottom - top) / step) | 0, 230);
-    titleHeight = Math.max(titleHeight, shown * step);
-  }
-
-  const lines: string[] = [];
-  const body = detailNotificationBody(notification);
-  if (body) {
-    lines.push(...wrapText(font, body, contentWidth));
-  }
-  const meta = [notification.subText, notification.infoText, notification.summaryText].filter(Boolean).join("  ");
-  if (meta) {
-    if (lines.length) lines.push("");
-    lines.push(...wrapText(font, meta, contentWidth));
-  }
-  // Text follows the title after a blank line (just a gap beside an avatar); images after a gap.
-  if (titleHeight) {
-    top += titleHeight + (lines.length && !avatarSize ? step : DETAIL_PICTURE_GAP);
-  }
-
-  // The custom layout, then the picture, take what is left below the title,
-  // or below the first few lines of text when there is no title.
-  const reservedTextHeight = titleHeight ? 0 : Math.min(lines.length, DETAIL_PICTURE_TEXT_LINES) * step;
-  const roomForImages = bottom - top - (reservedTextHeight ? reservedTextHeight + DETAIL_PICTURE_GAP : 0);
-  let customView: GrayImage | null = null;
-  if (notification.hasCustomView && roomForImages >= DETAIL_CUSTOM_VIEW_MIN_HEIGHT) {
-    const result = imageForPaint((allowStale) => readNotificationCustomView(notification, contentWidth, roomForImages, allowStale));
-    customView = result.image;
-    if (!customView && !result.stale && notification.customText?.length) {
+  const addPicture = (picture: GrayImage | null) => {
+    if (picture) blocks.push({ height: picture.height, draw: (image, x, y) => image.bitBlt(picture, x, y) }, { height: scaledUi(MESSAGE_GAP) });
+  };
+  // Under the page's own time only times that differ are said again.
+  let time = formatRelativeTime(notifications[0]!.postTime);
+  notifications.forEach((notification, index) => {
+    if (index) blocks.push({ height: scaledUi(MESSAGE_GAP) });
+    const heading = isFromChat(notification) ? "" : notification.title;
+    const ownTime = formatRelativeTime(notification.postTime);
+    if (ownTime !== time) addText(small, ownTime, NOTE_GRAY);
+    time = ownTime;
+    if (isSeveral) addText(medium, heading, TITLE_GRAY);
+    const body = notificationBody(notification);
+    if (body !== notificationTitle(notification) || (isSeveral && !heading)) addText(medium, body, BODY_GRAY);
+    addText(small, [notification.subText, notification.infoText, notification.summaryText].filter(Boolean).join("  "), NOTE_GRAY);
+    if (notification.hasCustomView) {
+      const { image, stale } = imageForPaint((allowStale) => readNotificationCustomView(notification, width, pageHeight, allowStale));
+      addPicture(image);
       // It couldn't be drawn: its text is better than nothing.
-      lines.unshift(...wrapText(font, notification.customText.join(" "), contentWidth), ...(lines.length ? [""] : []));
+      if (!image && !stale) addText(medium, notification.customText?.join(" ") ?? "", BODY_GRAY);
     }
-  }
-  const picture = pictureForNotification(notification, contentWidth,
-    roomForImages - (customView ? customView.height + DETAIL_PICTURE_GAP : 0));
-
-  // The text gets whatever the images leave, above them, with its last shown
-  // line marked when some is cut off.
-  const imagesHeight = (customView ? customView.height : 0) + (picture ? picture.height : 0)
-    + (customView && picture ? DETAIL_PICTURE_GAP : 0);
-  const roomForText = bottom - top - (imagesHeight ? imagesHeight + DETAIL_PICTURE_GAP : 0);
-  const shownLines = drawClippedLines(image, font, lines, contentX, top, contentWidth, (roomForText / step) | 0, 190);
-  let imageTop = top + shownLines * step + (shownLines ? DETAIL_PICTURE_GAP : 0);
-  if (customView) {
-    image.bitBlt(customView, contentX, imageTop);
-    imageTop += customView.height + DETAIL_PICTURE_GAP;
-  }
-  if (picture) {
-    image.bitBlt(picture, contentX, imageTop);
-  }
+    addPicture(pictureForNotification(notification, width, pageHeight));
+  });
+  return blocks;
 }
 
-/**
- * Draw up to maxLines of lines from (x, y), marking the last one drawn with
- * "..." when some are left out. Returns how many were drawn.
- */
-function drawClippedLines(
-  image: GrayImage,
-  font: UiFont,
-  lines: string[],
-  x: number,
-  y: number,
-  width: number,
-  maxLines: number,
-  value: number,
-): number {
-  const shown = Math.min(lines.length, Math.max(0, maxLines));
-  for (let index = 0; index < shown; index++) {
-    const line = index === shown - 1 && lines.length > shown ? truncateText(font, lines[index] + "...", width) : lines[index]!;
-    image.drawText(font, x, y + index * lineStep(font), line, value);
+/** Whole blocks to a page, and at least one page. */
+function paginate(blocks: readonly Block[], height: number): Block[][] {
+  const pages: Block[][] = [[]];
+  let used = 0;
+  for (const block of blocks) {
+    if (used + block.height > height && used > 0) {
+      // A gap ends a page as well as anything; it isn't carried over.
+      if (!block.draw) continue;
+      pages.push([]);
+      used = 0;
+    }
+    if (!block.draw && used === 0) continue;
+    pages[pages.length - 1]!.push(block);
+    used += block.height;
   }
-  return shown;
+  return pages;
+}
+
+function pageButtons(notification: AndroidNotification): PageButton[] {
+  return [
+    { kind: "back", label: "Back" },
+    ...notification.actions.map((action): PageButton => ({
+      kind: "action",
+      label: action.enabled ? action.title : `${action.title} (unavailable)`,
+      action,
+    })),
+    { kind: "clear", label: notification.dismissLabel || "Clear" },
+  ];
 }
 
 /**
@@ -605,13 +545,13 @@ export function notificationDetailLayout(viewport: Viewport): NotificationDetail
 }
 
 /**
- * The top of a notification detail view: the "Notification" title, then the
+ * The top of a notification detail view: its title, then the
  * source's icon and label. Returns the y where the body starts.
  */
 export function drawNotificationHeader(image: GrayImage, font: UiFont, icon: GrayImage | null, sourceLabel: string,
-    layout: NotificationDetailLayout): number {
-  const { contentX, top } = layout;
-  image.drawText(font, contentX, top, "Notification", 220);
+    layout: NotificationDetailLayout, pageTitle = "Notification"): number {
+  const { contentX, contentWidth, top } = layout;
+  image.drawText(font, contentX, top, truncateText(font, pageTitle, contentWidth), 220);
   // The header row (icon + app name) and the body stack below the title's
   // line box, so a large UI font pushes them down instead of overlapping.
   const headerTop = top + font.lineHeight + DETAIL_HEADER_GAP;
@@ -625,59 +565,17 @@ export function drawNotificationHeader(image: GrayImage, font: UiFont, icon: Gra
   return headerTop + headerHeight + DETAIL_BODY_GAP;
 }
 
-/**
- * A notification detail view's right-hand action column. Rows truncate their
- * label to one line, except those `wraps` picks, which wrap it.
- */
-export function createNotificationActionMenu<T extends { label: string }>(wraps: (item: T) => boolean = () => false): Menu<T> {
-  const rowLines = (font: UiFont, item: T, rowWidth: number): string[] => {
-    const textWidth = rowWidth - 2 * DETAIL_MENU_TEXT_X;
-    return wraps(item) ? wrapText(font, item.label, textWidth) : [truncateText(font, item.label, textWidth)];
-  };
+/** A notification detail view's right-hand action column. */
+export function createNotificationActionMenu<T extends { label: string }>(): Menu<T> {
   return new Menu<T>({
     wrap: false,
     rowGap: DETAIL_MENU_ROW_GAP,
     highlight: { radius: 6 },
-    getHeight: (item, width) => {
-      const font = getDefaultSmallFont();
-      return rowLines(font, item, width).length * lineStep(font) + 8;
-    },
+    getHeight: () => lineStep(getDefaultSmallFont()) + 2 * DETAIL_MENU_TEXT_Y,
     draw: ({ image, item, x, y, width, selected }) => {
       const font = getDefaultSmallFont();
-      const lines = rowLines(font, item, width);
-      for (let line = 0; line < lines.length; line++) {
-        image.drawText(font, x + DETAIL_MENU_TEXT_X, y + DETAIL_MENU_TEXT_Y + line * lineStep(font), lines[line]!, selected ? 255 : 185);
-      }
+      const label = truncateText(font, item.label, width - 2 * DETAIL_MENU_TEXT_X);
+      image.drawText(font, x + DETAIL_MENU_TEXT_X, y + DETAIL_MENU_TEXT_Y, label, selected ? 255 : 185);
     },
   });
-}
-
-function buildDetailMenu(notification: AndroidNotification, origin: SingleNotificationLayerOrigin): DetailMenuItem[] {
-  return [
-    { kind: "back", label: "Back" },
-    ...notification.actions.map((action): DetailMenuItem => ({
-      kind: "action",
-      label: action.enabled ? action.title : `${action.title} (unavailable)`,
-      action,
-    })),
-    { kind: "dismiss", label: notification.dismissLabel || "Dismiss" },
-    ...(origin === "new-notification-modal" && notification.packageName
-      ? [{ kind: "disable-source" as const, label: "Don't show on glasses again" }] : []),
-  ];
-}
-
-function primaryNotificationBody(notification: AndroidNotification): string {
-  const title = notificationTitle(notification);
-  const body = notification.bigText || notification.text || notification.lines.join(" / ") || notification.summaryText || "";
-  return body === title ? "" : body;
-}
-
-function detailNotificationBody(notification: AndroidNotification): string {
-  const lines = notification.lines.length ? notification.lines.join("\n") : "";
-  return [notification.bigText || notification.text, lines].filter(Boolean).join("\n");
-}
-
-function notificationTitle(notification: AndroidNotification): string {
-  return notification.title || notification.text || notification.customText?.join(" ") || notification.summaryText
-    || notification.appName || notification.packageName || "(untitled)";
 }

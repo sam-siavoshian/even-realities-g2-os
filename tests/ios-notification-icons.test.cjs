@@ -6,10 +6,11 @@ const path = require('node:path');
 const { loader } = require('./helpers/load-typescript.cjs');
 const generator = require('../scripts/generate-pebble-icons.cjs');
 
-function setup(notifications) {
-  const load = loader({}, {
+function setup(notifications, settings = new Map()) {
+  const load = loader({ setTimeout, clearTimeout }, {
     '../g2/ancs-client': { AncsClient: class {}, ANCS_CONNECT_MESSAGE: '' },
     './notification-sources': { rememberNotificationSources() {} },
+    './settings-store': { getStringSetting: (key, fallback) => settings.get(key) ?? fallback, setStringSetting: (key, value) => settings.set(key, value) },
   });
   const icons = load('app/native/notification-icons.ios.ts');
   icons.bindIosNotifications({ read: () => notifications });
@@ -105,4 +106,71 @@ test('the icon generator inverts Pebble art: black ink lights up, white fills hi
   fs.writeFileSync(dataFile, `export const PEBBLE_ICON_SIZE = 25;\nexport const PEBBLE_ICON_DATA = { probe: "${generator.encode(pixels)}" } as const;\n`);
   const decoded = loader({}, { './pebble-icons-data': loader({}, {})(dataFile) })('app/graphics/pebble-icons.ts').pebbleIcon('probe');
   assert.deepEqual([...decoded.pixels], [...pixels]);
+});
+
+test('quiet updates reach the listeners together; a popup, a removal and a status change do so at once', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { icons } = setup([]);
+  const heard = [], popped = [];
+  icons.onAndroidNotificationsChanged(key => heard.push(key));
+  icons.onIosNotificationPopup(key => popped.push(key));
+  for (const key of ['a', 'b', 'c']) icons.iosNotificationsChanged(key, false);
+  assert.deepEqual(heard, []);
+  t.mock.timers.tick(250);
+  assert.equal(heard.length, 1);
+  icons.iosNotificationsChanged('d', false);
+  icons.iosNotificationsChanged('e', true);
+  assert.deepEqual([heard.length, heard[1], popped], [2, 'e', ['e']]);
+  t.mock.timers.tick(1000);
+  assert.equal(heard.length, 2, 'the popup already showed the quiet one');
+  icons.iosNotificationsChanged();
+  assert.equal(heard.length, 3);
+});
+
+test('Clear all remembers when it was used, across restarts of the app, and only when it cleared something', () => {
+  const settings = new Map(), before = Date.now();
+  const { icons } = setup([], settings);
+  assert.equal(icons.notificationsClearedAt(), 0);
+  const asked = [];
+  let some = false;
+  icons.bindIosNotifications({ read: () => [], clearAll: () => { asked.push('all'); return some; } });
+  assert.equal(icons.clearAllNotifications(), false);
+  assert.equal(icons.notificationsClearedAt(), 0);
+  some = true;
+  assert.equal(icons.clearAllNotifications(), true);
+  assert.deepEqual(asked, ['all', 'all']);
+  const clearedAt = icons.notificationsClearedAt();
+  assert.ok(clearedAt >= before && clearedAt <= Date.now());
+  assert.equal(setup([], settings).icons.notificationsClearedAt(), clearedAt);
+});
+
+test('one cleared by itself is known again after a restart, without its words being kept; the same words later are new', () => {
+  const settings = new Map(), { icons } = setup([], settings);
+  const gone = { key: 'a', packageName: 'chat', title: 'Miriam', text: 'a secret', when: Date.now() - 1000 };
+  icons.bindIosNotifications({ read: () => [], clearSome: keys => keys.includes('a') ? [gone] : [], clearAll: () => true });
+  assert.equal(icons.clearNotifications(['b']), false);
+  assert.equal(settings.size, 0);
+  assert.equal(icons.clearNotifications(['a']), true);
+  assert.ok(![...settings.values()].join('').match(/Miriam|secret/));
+  const later = setup([], settings).icons;
+  assert.equal(later.wasNotificationCleared({ ...gone, key: 'other' }), true);
+  assert.equal(later.wasNotificationCleared({ ...gone, text: 'another' }), false);
+  assert.equal(later.wasNotificationCleared({ ...gone, when: Date.now() + 60_000 }), false);
+  for (let i = 0; i < 300; i++) icons.clearNotifications(['a']);
+  assert.equal(JSON.parse(settings.get('notifications.cleared')).length, 256);
+  settings.set('notifications.cleared', '{"broken"');
+  assert.equal(later.wasNotificationCleared(gone), false);
+});
+
+test('the rest of the notifications are asked for only while a list is open', () => {
+  const { icons } = setup([]);
+  let resumed = 0;
+  icons.bindIosNotifications({ read: () => [], resume: () => { resumed++; } });
+  assert.equal(icons.notificationListOpen(), false);
+  const closeFirst = icons.openNotificationList(), closeSecond = icons.openNotificationList();
+  assert.equal(resumed, 2);
+  closeFirst(); closeFirst();
+  assert.equal(icons.notificationListOpen(), true, 'closing one twice leaves the other open');
+  closeSecond();
+  assert.equal(icons.notificationListOpen(), false);
 });

@@ -318,15 +318,19 @@ export function readActiveNotifications(maxNotifications = 50): AndroidNotificat
   }
 }
 
-export function invokeNotificationAction(notificationKey: string, actionIndex: number): boolean {
-  if (!global.isAndroid || !notificationKey) return false;
+/** `settled` hears once whether the action was sent; here that is before this returns, on iOS it can take seconds. */
+export function invokeNotificationAction(notificationKey: string, actionIndex: number, settled: (sent: boolean) => void): void {
+  if (!global.isAndroid || !notificationKey) {
+    settled(false);
+    return;
+  }
   invalidateIconCaches();
-  return Boolean(
+  settled(Boolean(
     com.faceclaw.app.FaceclawMediaNotificationListenerService.invokeNotificationAction(
       notificationKey,
       Math.round(actionIndex),
     ),
-  );
+  ));
 }
 
 export function dismissNotification(notificationKey: string): boolean {
@@ -335,6 +339,21 @@ export function dismissNotification(notificationKey: string): boolean {
   return Boolean(
     com.faceclaw.app.FaceclawMediaNotificationListenerService.dismissNotification(notificationKey),
   );
+}
+
+/** Clear these for good. Android removes them from the phone itself (see the iOS module for what that takes there). */
+export function clearNotifications(notificationKeys: readonly string[]): boolean {
+  return notificationKeys.map(dismissNotification).some(Boolean);
+}
+
+/** Clear everything that can be cleared. */
+export function clearAllNotifications(): boolean {
+  return clearNotifications(readActiveNotifications(ALL_NOTIFICATIONS).map((notification) => notification.key));
+}
+
+/** Android always has every notification at hand; only the iOS module reads them on demand. */
+export function openNotificationList(): () => void {
+  return () => {};
 }
 
 export function onAndroidNotificationPosted(listener: (notificationKey: string) => void): () => void {

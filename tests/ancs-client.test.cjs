@@ -2,9 +2,9 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { AncsClient } = require('../.test-build/app/g2/ancs-client.js')
 const le = n => [n&255,n>>>8&255,n>>>16&255,n>>>24]
-function setup(t, token=123, maxWrite=20) {
+function setup(t, token=123, maxWrite=20, host={}) {
   const sent=[], changed=[]
-  const client=new AncsClient(async b=>sent.push([...b]), (...args)=>changed.push(args))
+  const client=new AncsClient(async b=>sent.push([...b]), (...args)=>changed.push(args), ()=>{}, host)
   t.after(()=>client.stop()); client.start(token,maxWrite)
   let seq=0
   const frame=(kind,bytes,flags=3,sequence=seq++,nonce=token)=>new Uint8Array([65,78,1,kind,...le(nonce),sequence&255,sequence>>8,flags,...bytes])
@@ -12,7 +12,7 @@ function setup(t, token=123, maxWrite=20) {
     if (!bytes.length) return client.receive(frame(kind,[]))
     for(let i=0;i<bytes.length;i+=9) client.receive(frame(kind,bytes.slice(i,i+9),(i===0?1:0)|(i+9>=bytes.length?2:0)))
   }
-  const source=(uid,event=0,flags=0)=>feed(1,[event,flags,1,1,...le(uid)])
+  const source=(uid,event=0,flags=0,category=4)=>feed(1,[event,flags,category,1,...le(uid)])
   const attr=(id,text)=> {const b=[...Buffer.from(text)];return [id,b.length&255,b.length>>8,...b]}
   const details=(uid,title='Hello',body='Private message',appId='com.example')=>feed(2,[0,...le(uid),...attr(0,appId),...attr(1,title),...attr(3,body)])
   const metadata=(uid,{subtitle='',size='',date='',positive='',negative=''}={})=>feed(2,[0,...le(uid),...attr(2,subtitle),...attr(4,size),...attr(5,date),...attr(6,positive),...attr(7,negative)])
@@ -70,6 +70,63 @@ test('actions use supplied labels; local Dismiss never sends negative action',t=
  const n=x.client.read()[0];assert.deepEqual(n.actions.map(a=>a.title),['Accept','Decline'])
  assert.equal(x.client.action(n.key,0),true);assert.deepEqual(x.sent.at(-1).slice(8),[2,...le(7),0]);x.feed(3,[])
  const count=x.sent.length;assert.equal(x.client.dismiss(n.key),true);assert.equal(x.sent.length,count)
+})
+test('Clear all empties the glasses, leaves the iPhone its own, and declines nothing',t=>{
+ const x=setup(t,123,20,{appNames:()=>[['com.example','Mail']]})
+ const add=(uid,negative)=>{x.source(uid,0,16);x.details(uid);x.feed(3,[]);x.metadata(uid,{negative});x.feed(3,[])}
+ add(1,'Clear');add(2,'Clear');add(3,'Decline')
+ const shown=x.client.read();assert.equal(shown.length,3)
+ assert.deepEqual(shown.map(n=>n.dismissLabel),['Clear','Clear','Clear'])
+ assert.deepEqual(shown.map(n=>n.actions.map(a=>a.title)).flat(),['Decline'])
+ x.source(4) // Still being read when the wearer clears.
+ let count=x.sent.length
+ assert.equal(x.client.clearAll(),true)
+ assert.deepEqual(x.client.read(),[])
+ x.details(4);x.feed(3,[])
+ assert.deepEqual(x.client.read(),[])
+ assert.equal(x.sent.length,count)
+ x.source(2,2)
+ // One that comes later shows as usual; nor does clearing a call decline it.
+ x.deliver(5);assert.deepEqual(x.changed.at(-1),['ancs:123:5',true])
+ x.feed(3,[]);add(6,'Decline');count=x.sent.length
+ assert.equal(x.client.clearAll(),true);assert.equal(x.sent.length,count);assert.deepEqual(x.client.read(),[])
+ assert.equal(x.client.clearAll(),false)
+})
+test('Clear takes only what it is given, from the iPhone too where that has a Clear, and declines nothing',t=>{
+ const x=setup(t,123,20,{appNames:()=>[['com.example','Mail']]})
+ const add=(uid,negative)=>{x.source(uid,0,16);x.details(uid);x.feed(3,[]);x.metadata(uid,{negative});x.feed(3,[])}
+ add(1,'Clear');add(2,'Clear');add(3,'Decline');add(4,'Clear')
+ const count=x.sent.length
+ assert.deepEqual(x.client.clearSome(['ancs:123:1','ancs:123:3','ancs:123:4','ancs:123:9']).map(n=>n.key),['ancs:123:1','ancs:123:3','ancs:123:4'])
+ assert.deepEqual(x.client.read().map(n=>n.key),['ancs:123:2'])
+ x.feed(3,[]);x.feed(3,[])
+ assert.deepEqual(x.sent.slice(count).map(p=>p.slice(8)),[[2,...le(1),1],[2,...le(4),1]])
+ assert.deepEqual(x.client.clearSome(['ancs:123:1']),[]);assert.equal(x.client.state,'ready')
+})
+test('one cleared by itself stays away when the glasses reconnect, the others do not',t=>{
+ const x=setup(t,123,20,{appNames:()=>[['com.example','Mail']],wasCleared:n=>n.title==='Gone'&&n.when<=new Date(2026,11,25,12).getTime()})
+ const existing=(uid,title,date)=>{x.source(uid,0,4);x.details(uid,title);x.feed(3,[]);x.metadata(uid,{date});x.feed(3,[])}
+ existing(1,'Gone','20261225T115959');existing(2,'Here','20261225T115959');existing(3,'Gone','20261225T120001');existing(4,'Gone','')
+ assert.deepEqual(x.client.read().map(n=>n.key).sort(),['ancs:123:2','ancs:123:3'])
+})
+test('a ringing call pops up as soon as it says who it is, once; its answers follow',t=>{
+ const x=setup(t);x.source(7,0,24,1);x.feed(3,[]);x.details(7,'Miriam','Incoming Call','com.apple.mobilephone')
+ assert.deepEqual(x.changed.at(-1),['ancs:123:7',true]);assert.deepEqual(x.client.read()[0].actions,[])
+ x.feed(3,[]);x.metadata(7,{positive:'Answer',negative:'Decline'})
+ assert.deepEqual(x.client.read()[0].actions.map(a=>a.title),['Answer','Decline'])
+ assert.equal(x.changed.filter(([,popup])=>popup).length,1)
+})
+test('what was cleared stays away when the glasses reconnect; what came since is listed',t=>{
+ let clearedAt=new Date(2026,11,25,12,0,0).getTime()
+ const x=setup(t,123,20,{appNames:()=>[['com.example','Mail']],clearedAt:()=>clearedAt})
+ const existing=(uid,date)=>{x.source(uid,0,4);x.details(uid);x.feed(3,[]);assert.ok(!x.client.read().some(n=>n.key==='ancs:123:'+uid));x.metadata(uid,{date});x.feed(3,[])}
+ const changes=x.changed.length
+ existing(1,'20261225T115959');assert.deepEqual(x.client.read(),[]);assert.equal(x.changed.length,changes)
+ existing(2,'20261225T120001');assert.deepEqual(x.client.read().map(n=>n.key),['ancs:123:2'])
+ // An app touching a cleared notification does not bring it back; a new one always shows, whatever its date.
+ x.source(1,1);x.details(1);x.feed(3,[]);x.metadata(1,{date:'20261225T115959'});x.feed(3,[]);assert.equal(x.client.read().length,1)
+ x.source(3);x.details(3);x.feed(3,[]);x.metadata(3,{date:'20261225T110000'});assert.deepEqual(x.changed.at(-1),['ancs:123:3',true])
+ assert.equal(x.client.read().length,2);assert.equal(x.client.state,'ready')
 })
 test('does not start next CP transaction before previous write response',t=>{
  const x=setup(t);x.source(1);x.source(2);x.details(1);assert.equal(x.sent.length,2)
@@ -206,4 +263,71 @@ test('missing or invalid date and message size preserve arrival time and omit in
   const n=x.client.read()[0]
   assert.equal(n.when,n.postTime);assert.equal(n.messageSize,undefined)
  }
+})
+test('an action hears once whether the iPhone took it, also when the link drops or the notification goes first',t=>{
+ const ready=()=>{const x=setup(t);x.deliver(7,'com.example',{positive:'Accept'});x.feed(3,[]);x.appName('com.example','Example');x.feed(3,[]);x.sent.length=0;x.heard=[];x.source(7,1,24)
+  x.feed(3,[]);x.details(7);x.feed(3,[]);x.metadata(7,{positive:'Accept'});x.feed(3,[]);return x}
+ const act=x=>x.client.action(x.client.read()[0].key,0,sent=>x.heard.push(sent))
+ const ok=ready();assert.equal(act(ok),true);assert.deepEqual(ok.heard,[]);ok.feed(3,[]);assert.deepEqual(ok.heard,[true]);ok.client.stop();assert.deepEqual(ok.heard,[true])
+ const dropped=ready();act(dropped);dropped.client.stop();assert.deepEqual(dropped.heard,[false])
+ const removed=ready();removed.source(8);act(removed);removed.source(7,2);assert.deepEqual(removed.heard,[false],'it never left the queue')
+ const refused=ready();const key=refused.client.read()[0].key;assert.equal(refused.client.action(key,1,sent=>refused.heard.push(sent)),false);assert.deepEqual(refused.heard,[],'the caller already knows')
+})
+
+const asked=x=>x.sent.filter(p=>p[3]===2).map(p=>p[8]===1?String.fromCharCode(...p.slice(9,-2)):p[9])
+test('an app name learned in an earlier session is used from the start and not asked for again, unless it was only the fallback',t=>{
+ const names=[['com.example','Example App'],['com.other','other']]
+ const x=setup(t,123,185,{appNames:()=>names})
+ x.source(1,0,4);x.feed(3,[]);x.details(1)
+ assert.equal(x.client.read()[0].appName,'Example App')
+ x.feed(3,[]);x.metadata(1);x.feed(3,[])
+ assert.deepEqual(asked(x),[1,1])
+ x.source(2,0,4);x.feed(3,[]);x.details(2,'Hello','Body','com.other');x.feed(3,[]);x.metadata(2);x.feed(3,[])
+ assert.deepEqual(asked(x),[1,1,2,2,'com.other'])
+ x.appName('com.other','Other App');x.feed(3,[])
+ x.restart();x.source(1,0,4);x.feed(3,[]);x.details(1)
+ assert.equal(x.client.read()[0].appName,'Example App','a reconnect keeps it')
+})
+test('a notification that pops up is asked about before the ones already on the phone',t=>{
+ const x=setup(t)
+ x.source(1,0,4);x.source(2,0,4);x.source(3,0,4);x.source(9)
+ x.feed(3,[]);x.details(1);x.feed(3,[]);x.details(9);x.feed(3,[]);x.metadata(9);x.feed(3,[])
+ assert.deepEqual(asked(x).slice(0,3),[1,9,9])
+ assert.ok(x.changed.some(([key,popup])=>key==='ancs:123:9'&&popup))
+})
+test('while the link is busy only notifications that pop up are asked about; the rest follow once it is free',t=>{
+ t.mock.timers.enable({apis:['setTimeout']})
+ let busy=true
+ const x=setup(t,123,20,{busy:()=>busy})
+ x.source(1,0,4);x.source(2,0,4);assert.deepEqual(asked(x),[])
+ x.source(9);assert.deepEqual(asked(x),[9])
+ x.feed(3,[]);x.details(9);x.feed(3,[]);x.metadata(9);x.feed(3,[])
+ assert.deepEqual(asked(x),[9,9])
+ t.mock.timers.tick(1000);assert.deepEqual(asked(x),[9,9])
+ busy=false;t.mock.timers.tick(250);assert.deepEqual(asked(x),[9,9,1])
+ busy=true;x.source(3,0,4);x.feed(3,[]);x.details(1);x.client.stop()
+ busy=false;const before=x.sent.length;t.mock.timers.tick(5000);assert.equal(x.sent.length,before,'nothing is asked after a stop')
+})
+test('while no list is open only new notifications are asked about; opening one brings in the rest',t=>{
+ let listed=false
+ const x=setup(t,123,20,{listed:()=>listed})
+ x.source(1,0,4);x.source(2,0,4);assert.deepEqual(asked(x),[])
+ x.source(9);x.feed(3,[]);x.details(9);x.feed(3,[]);x.metadata(9);x.feed(3,[])
+ assert.ok(x.changed.some(([key,popup])=>key==='ancs:123:9'&&popup),'a new one still pops up, with its details')
+ assert.deepEqual(x.client.read().map(n=>n.title),['Hello'])
+ const before=x.sent.length
+ x.source(9,1);assert.equal(x.sent.length,before+1,'one already read is kept current')
+ x.feed(3,[]);x.details(9,'Updated');x.feed(3,[]);x.metadata(9);x.feed(3,[])
+ assert.equal(x.client.read()[0].title,'Updated')
+ x.client.resume();assert.equal(x.sent.length,before+2,'nothing more while no list is open')
+ listed=true;x.client.resume();assert.deepEqual(asked(x).at(-1),1)
+ x.feed(3,[]);x.details(1);x.feed(3,[]);x.metadata(1);x.feed(3,[])
+ assert.equal(asked(x).at(-1),2)
+})
+test('actions still go out however many notifications are waiting for a list to open',t=>{
+ const x=setup(t,123,20,{listed:()=>false})
+ x.source(500,0,24);x.feed(3,[]);x.details(500);x.feed(3,[]);x.metadata(500,{positive:'Reply',negative:'Clear'});x.feed(3,[])
+ for(let i=1;i<128;i++) x.source(i,0,4)
+ assert.equal(x.client.action('ancs:123:500',0),true)
+ assert.deepEqual(x.sent.at(-1).slice(8),[2,...le(500),0])
 })
