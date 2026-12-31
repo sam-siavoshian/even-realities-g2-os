@@ -4,6 +4,7 @@ import { scaledUi } from "../../graphics/ui-scale";
 import { readTextFile, type DirectoryEntry } from "../../native/file-access";
 import { chooseEngine } from "../../speech/engine";
 import { voiceProviderSetting } from "../../ui/dashboard-settings";
+import { type InputEvent } from "../../ui/gestures";
 import { type ContinuousCaptureOptions, type Layer, type LayerContext } from "../../ui/layers";
 import { MenuLayer, type MenuItem } from "../../ui/menu";
 import { LIST_ROW_TEXT_INSET } from "../../ui/metrics";
@@ -37,6 +38,8 @@ const SELECTED_VALUE = 255;
 const DETAIL_VALUE = 90;
 /** How soon the scripts start and stop being fetched as the display comes on and goes off. */
 const SYNC_CHECK_MS = 2_000;
+/** A list that isn't being used stops fetching after this long: a display may stay on for hours. */
+const SYNC_FOR_MS = 10 * 60_000;
 
 export type TeleprompterAppOptions = InProcessAppOptions & {
   /** Hold continuous mic capture while a script follows the voice. */
@@ -54,6 +57,8 @@ type Script = {
   words: number | null;
   sinceMs: number;
   read: () => string | null;
+  /** It is being read now. */
+  opened: () => void;
   /** It couldn't be read. */
   forget: () => void;
 };
@@ -70,10 +75,22 @@ export function createTeleprompterAppWindow(options: TeleprompterAppOptions): In
     created.requestRender();
   }, options.appendLog);
   let syncTimer: ReturnType<typeof setInterval> | null = null;
+  /** When the list was last come to or used. */
+  let usedMs = 0;
   /** The scripts of the rows, to keep the selection on its script as others arrive. */
   let rows: Script[] = [];
 
-  const home = new MenuLayer("Teleprompter", [], {
+  /** The script being read, also under the context menu. */
+  let openReader: TeleprompterReaderLayer | null = null;
+
+  /** The list, which every gesture made on it keeps up to date. */
+  class ScriptList extends MenuLayer {
+    override handleInput(event: InputEvent, ctx: LayerContext): Promise<void> {
+      listUsed();
+      return super.handleInput(event, ctx);
+    }
+  }
+  const home = new ScriptList("Teleprompter", [], {
     page: true,
     width: scaledUi(LIST_WIDTH),
     footer: () => (sync.offline ? "Offline" : ""),
@@ -90,17 +107,25 @@ export function createTeleprompterAppWindow(options: TeleprompterAppOptions): In
 
   function listScripts(): Script[] {
     const fromAgents = agentScripts.list().map(({ title, sum, words, modifiedMs }): Script => ({
-      title, key: `agent:${title}`, words, sinceMs: modifiedMs, read: () => agentScripts.read(sum), forget: () => {},
+      title, key: `agent:${title}`, words, sinceMs: modifiedMs, read: () => agentScripts.read(sum), opened: () => {}, forget: () => {},
     }));
     const fromPhone = getRecentFiles().map(({ path, name, openedMs }): Script => ({
-      title: name.replace(SCRIPT_FILE, ""), key: `file:${path}`, words: placeOf(`file:${path}`)?.words ?? null, sinceMs: openedMs,
+      title: fileTitle(path, name), key: `file:${path}`, words: placeOf(`file:${path}`)?.words ?? null, sinceMs: openedMs,
       read: () => {
         const text = readTextFile(path);
         return text === null ? null : plainText(text);
       },
+      opened: () => addRecentFile(path, name),
       forget: () => removeRecentFile(path),
     }));
     return [...fromAgents, ...fromPhone].sort((a, b) => b.sinceMs - a.sinceMs);
+  }
+
+  /** A file's name without its extension; all of it, and its folder's, where that would leave two the same. */
+  function fileTitle(path: string, name: string): string {
+    const title = name.replace(SCRIPT_FILE, "");
+    const same = getRecentFiles().filter((file) => file.name.replace(SCRIPT_FILE, "") === title);
+    return same.length < 2 ? title : path.split("/").slice(-2).join("/");
   }
 
   /** How far it was read, else how long it takes. */
@@ -147,6 +172,7 @@ export function createTeleprompterAppWindow(options: TeleprompterAppOptions): In
       shell.showAlert(`Can't read ${script.title}`, "Teleprompter");
       return;
     }
+    script.opened();
     const tokenized = tokenizeScript(text);
     const reader = new TeleprompterReaderLayer(tokenized, resumePosition(script.key, tokenized.words.length), {
       requestRender: () => created.requestRender(),
@@ -154,10 +180,13 @@ export function createTeleprompterAppWindow(options: TeleprompterAppOptions): In
       stopCapture: options.stopContinuousVoiceCapture,
       savePlace: (position, count) => savePlace(script.key, { position, words: count }),
       onClosed: () => {
+        openReader = null;
+        listUsed();
         created.setImmersive(false);
         refreshHome();
       },
     });
+    openReader = reader;
     ctx.stack.push(reader);
     created.setImmersive(true);
     syncIfShown();
@@ -184,14 +213,20 @@ export function createTeleprompterAppWindow(options: TeleprompterAppOptions): In
 
   /** Scripts are fetched only while their list is on the glasses. */
   function syncIfShown(): void {
-    if (syncTimer !== null && shell.isWindowVisible(TELEPROMPTER_WINDOW_ID) && !(topLayer() instanceof TeleprompterReaderLayer)) sync.start();
+    const shown = syncTimer !== null && shell.isWindowVisible(TELEPROMPTER_WINDOW_ID) && !(topLayer() instanceof TeleprompterReaderLayer);
+    if (shown && Date.now() - usedMs < SYNC_FOR_MS) sync.start();
     else sync.stop();
+  }
+
+  function listUsed(): void {
+    usedMs = Date.now();
+    syncIfShown();
   }
 
   function watchVisibility(foreground: boolean): void {
     if (syncTimer) clearInterval(syncTimer);
     syncTimer = foreground ? setInterval(syncIfShown, SYNC_CHECK_MS) : null;
-    syncIfShown();
+    listUsed();
   }
 
   const created = createInProcessWindow({
@@ -223,9 +258,12 @@ export function createTeleprompterAppWindow(options: TeleprompterAppOptions): In
       if (top instanceof FileBrowserLayer) top.onFocus(lastInput);
     },
     onForegroundChanged: (foreground) => {
-      const top = topLayer();
-      if (!foreground && top instanceof TeleprompterReaderLayer) top.pause();
+      if (!foreground) openReader?.pause();
       watchVisibility(foreground);
+    },
+    setScreenOn: (on) => {
+      if (on) listUsed();
+      else openReader?.pause();
     },
     keepsScreenOn: () => topLayer() instanceof TeleprompterReaderLayer,
     baseLayer: new YieldAtRootLayer(home),

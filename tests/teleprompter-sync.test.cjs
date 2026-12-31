@@ -32,7 +32,8 @@ for (const shellPath of SHELLS) {
     try {
       await until(() => agentRows(app).length === 3, 'the list');
       assert.deepEqual(agentRows(app), ['New $(touch pwned) `id` "q" & ;', 'سخنرانی', 'Old one']);
-      assert.deepEqual(fs.readdirSync(mac), ['.samos']);
+      // Some shells keep files of their own in a new home.
+      for (const dir of [mac, folderOf(mac)]) assert.ok(!fs.existsSync(path.join(dir, 'pwned')), 'a file name was run');
       fs.rmSync(path.join(folderOf(mac), 'Old one.txt'));
       fs.writeFileSync(path.join(folderOf(mac), 'Another.txt'), 'x');
       await until(() => agentRows(app)[0] === 'Another', 'the change');
@@ -168,6 +169,73 @@ test('a refused login is not tried over and over; a lost computer is', async (t)
   } finally { app.close(); }
 });
 
+test('a refused login is not tried again when the list comes back, until the login changed', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 });
+  const passwords = { value: 'old' };
+  const app = teleprompter({ computers: { mac: ({ listener }) => { setImmediate(() => listener.onFailure({ kind: 'auth', message: '' })); return { send() {}, close() {} }; } }, passwords });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  try {
+    await settle();
+    for (let i = 0; i < 5; i++) {
+      app.shell.focusWindow('launcher');
+      app.shell.focusWindow('teleprompter');
+      t.mock.timers.tick(2000);
+      await settle();
+    }
+    assert.equal(app.opened.length, 1);
+    assert.equal(app.home.layout.footer(), 'Offline');
+    passwords.value = 'new';
+    app.shell.focusWindow('launcher');
+    app.shell.focusWindow('teleprompter');
+    await settle();
+    assert.equal(app.opened.length, 2, 'a new password is worth a try');
+  } finally { app.close(); }
+});
+
+test('a list left open lets go of the computers after a while, and asks again when it is used', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 });
+  let open = 0;
+  const app = teleprompter({ computers: { mac: () => { open++; return { send() {}, close: () => open-- }; } } });
+  try {
+    t.mock.timers.tick(9 * 60_000);
+    assert.equal(open, 1);
+    await app.send('scroll-down');
+    t.mock.timers.tick(9 * 60_000);
+    assert.equal(open, 1, 'used in between');
+    t.mock.timers.tick(2 * 60_000);
+    assert.equal(open, 0);
+    await app.send('scroll-up');
+    assert.equal(open, 1);
+  } finally { app.close(); }
+});
+
+test('scripts stay when their folder is gone, and go when it is empty', async () => {
+  const mac = home();
+  put(mac, { 'Talk.txt': 'hello' });
+  const first = teleprompter({ computers: { mac } });
+  await until(() => agentRows(first)[0] === 'Talk', 'the list');
+  first.close();
+  fs.renameSync(folderOf(mac), `${folderOf(mac)}-away`);
+  const second = teleprompter({ root: first.root, computers: { mac } });
+  try {
+    await wait(300);
+    assert.deepEqual(agentRows(second), ['Talk']);
+    fs.mkdirSync(folderOf(mac));
+    await until(() => agentRows(second)[0] !== 'Talk', 'the empty folder');
+  } finally { second.close(); }
+});
+
+test('a script without spaces between its words is as long as it takes to say', async () => {
+  const mac = home();
+  put(mac, { 'Talk.txt': '今天我想'.repeat(500) });
+  const app = teleprompter({ computers: { mac } });
+  try {
+    await until(() => agentRows(app)[0] === 'Talk', 'the list');
+    const { AgentScripts } = app.load('apps/teleprompter/agent-scripts');
+    assert.equal(new AgentScripts().list()[0].words, 2000);
+  } finally { app.close(); }
+});
+
 test('nothing is fetched while a script is read, the display is off, or another app is in front', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   let open = 0;
@@ -210,7 +278,7 @@ function reader(known = []) {
   const feed = new FeedReader({ hasText: (sum) => known.includes(sum), send: (line) => sent.push(line), onScripts: (scripts, texts) => got.push({ scripts, texts }) });
   return { got, sent, lines: (...lines) => lines.forEach((line) => feed.line(line)) };
 }
-const HELLO = `SCRIPT 1-5 1700000000 1 ${encode('Hello.txt')}`;
+const HELLO = `SCRIPT 1-5 1700000000 ${encode('Hello.txt')}`;
 
 test('a list that breaks off changes nothing', () => {
   const { got, lines } = reader();
@@ -223,7 +291,7 @@ test('a list that breaks off changes nothing', () => {
 
 test('a text cut short or never asked for is not kept', () => {
   const { got, sent, lines } = reader(['2-5']);
-  lines('LIST', HELLO, `SCRIPT 2-5 1700000000 1 ${encode('Known.txt')}`, 'END',
+  lines('LIST', HELLO, `SCRIPT 2-5 1700000000 ${encode('Known.txt')}`, 'END',
     `TEXT 1-5 ${encode('hel')}`, `TEXT 2-5 ${encode('wrong')}`, `TEXT 9-5 ${encode('extra')}`, 'DONE');
   assert.deepEqual(sent, ['1-5']);
   assert.equal(got[0].texts.size, 0);
@@ -234,9 +302,9 @@ test('a text cut short or never asked for is not kept', () => {
 test('a computer that sends nonsense gets nowhere', () => {
   const { got, sent, lines } = reader();
   lines('TEXT 1-5 aGVsbG8=', 'DONE', 'END', 'LIST',
-    `SCRIPT ../../x-5 1700000000 1 ${encode('Path.txt')}`, `SCRIPT 1-9999999 1700000000 1 ${encode('Huge.txt')}`, `SCRIPT 1-5 x 1 ${encode('Time.txt')}`,
-    'SCRIPT 1-5 1700000000 1 ****', `SCRIPT 1-5 1700000000 1 ${encode('.txt')}`, `SCRIPT 3-5 1700000000 1 ${encode('\u202eevil\u0007\n.txt')}`,
-    `SCRIPT 4-5 1700000000 1 ${encode(Buffer.from([0xff, 0xfe, 0x2e]))}`, 'x'.repeat(2_000_000), ...Array(500).fill(HELLO), 'END', 'DONE');
+    `SCRIPT ../../x-5 1700000000 ${encode('Path.txt')}`, `SCRIPT 1-9999999 1700000000 ${encode('Huge.txt')}`, `SCRIPT 1-5 x ${encode('Time.txt')}`,
+    'SCRIPT 1-5 1700000000 ****', `SCRIPT 1-5 1700000000 ${encode('.txt')}`, `SCRIPT 3-5 1700000000 ${encode('\u202eevil\u0007\n.txt')}`,
+    `SCRIPT 4-5 1700000000 ${encode(Buffer.from([0xff, 0xfe, 0x2e]))}`, 'x'.repeat(2_000_000), ...Array(500).fill(HELLO), 'END', 'DONE');
   assert.ok(got[0].scripts.length <= 50);
   assert.equal(got[0].scripts[0].title, 'evil');
   assert.ok(sent.every((line) => /^[\d\- ]*$/.test(line)));
@@ -244,14 +312,15 @@ test('a computer that sends nonsense gets nowhere', () => {
 
 test('more text than the phone will take at once is left out, oldest first', () => {
   const { sent, lines } = reader();
-  lines('LIST', ...Array.from({ length: 50 }, (_, i) => `SCRIPT ${i + 1}-${MAX_SCRIPT_BYTES} 1700000000 1 ${encode(`${i}.txt`)}`), 'END');
+  lines('LIST', ...Array.from({ length: 50 }, (_, i) => `SCRIPT ${i + 1}-${MAX_SCRIPT_BYTES} 1700000000 ${encode(`${i}.txt`)}`), 'END');
   assert.deepEqual(sent[0].split(' '), Array.from({ length: 11 }, (_, i) => `${i + 1}-${MAX_SCRIPT_BYTES}`));
 });
 
 test('the command can be quoted by any login shell and ends with its channel', async () => {
-  const command = feedCommand();
+  const command = feedCommand(), mac = home();
+  put(mac, { 'Talk.txt': 'hello' });
   assert.match(command, /^exec \/bin\/sh -c '[^'\\\n]*'$/);
-  const { status } = spawnSync('/bin/sh', ['-c', command], { input: '', env: { PATH: process.env.PATH, HOME: home() }, timeout: 5000 });
+  const { status } = spawnSync('/bin/sh', ['-c', command], { input: '', env: { PATH: process.env.PATH, HOME: mac }, timeout: 5000 });
   assert.equal(status, 0);
 });
 

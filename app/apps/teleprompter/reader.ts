@@ -30,8 +30,10 @@ const SPEED_STEP = 10;
 const MINUTE_MS = 60_000;
 /** The place is saved this often as the script goes by, in case the app is killed. */
 const SAVE_EVERY_WORDS = 25;
-/** Not hearing anything for this long after listening was asked for, the script no longer waits for it. */
+/** Not hearing anything for this long after listening was asked for, scrolling is offered instead. */
 const VOICE_PATIENCE_MS = 15_000;
+/** Following the voice, the end may be a mistake, so it goes on listening for this long. */
+const END_LISTEN_MS = 60_000;
 
 export type ReaderHooks = {
   requestRender: () => void;
@@ -58,9 +60,10 @@ export class TeleprompterReaderLayer implements Layer {
   private running = false;
   private savedPosition: number;
   private voice: VoiceControlState | null = null;
-  /** Following the voice was given up on for want of a microphone or recognizer. */
+  /** There has been no microphone or recognizer for a while: a tap scrolls instead. */
   private voiceLost = false;
   private patience: ReturnType<typeof setTimeout> | null = null;
+  private endTimer: ReturnType<typeof setTimeout> | null = null;
   private lineTimer: ReturnType<typeof setTimeout> | null = null;
   /** When the word at the tracker's position came up, while the script scrolls by itself. */
   private wordSinceMs = 0;
@@ -124,6 +127,7 @@ export class TeleprompterReaderLayer implements Layer {
       }
       case "click":
         if (this.finished) this.restart();
+        else if (this.running && this.voiceLost) this.scrollInstead();
         else if (this.running) this.pause();
         else this.resume();
         return;
@@ -174,13 +178,15 @@ export class TeleprompterReaderLayer implements Layer {
     const time = left > 0 ? readingTimeLabel(left, this.wordsPerMinute()) : "";
     const timeWidth = font.measureText(time);
     image.drawText(font, x + width - timeWidth, y, time, FOOTER_VALUE);
-    image.drawText(font, x, y, truncateText(font, this.stateLabel(), width - timeWidth - scaledUi(SIDE_MARGIN)), FOOTER_VALUE);
+    const offer = this.running && this.voiceLost && !this.finished ? " Tap to scroll" : "";
+    const label = truncateText(font, this.stateLabel(), width - timeWidth - scaledUi(SIDE_MARGIN) - font.measureText(offer));
+    image.drawText(font, x, y, label + offer, FOOTER_VALUE);
   }
 
   private stateLabel(): string {
     if (this.script.words.length === 0) return "Nothing to read";
-    if (this.finished) return "End";
-    if (!this.running) return this.voiceLost ? "Can't hear you. Tap to scroll" : "Paused";
+    if (this.finished) return this.running ? "End, still listening" : "End";
+    if (!this.running) return "Paused";
     if (this.mode === "scroll") return `${scrollSpeed()} words/min`;
     return this.voice?.listening ? "Listening" : this.voice?.status || "Listening";
   }
@@ -233,7 +239,8 @@ export class TeleprompterReaderLayer implements Layer {
     this.running = false;
     if (this.lineTimer) clearTimeout(this.lineTimer);
     if (this.patience) clearTimeout(this.patience);
-    this.lineTimer = this.patience = null;
+    if (this.endTimer) clearTimeout(this.endTimer);
+    this.lineTimer = this.patience = this.endTimer = null;
     if (this.mode === "voice") this.hooks.stopCapture();
   }
 
@@ -252,14 +259,19 @@ export class TeleprompterReaderLayer implements Layer {
     this.hooks.requestRender();
   }
 
-  /** Go to the start of the line this many above or below the current one, past blank lines. */
+  /** Go to the start of the line above or below the current one, past lines without a word to say. */
   private moveLines(delta: 1 | -1): void {
-    const { lines } = this.layout;
-    let line = this.finished && delta < 0 ? this.currentLine() : this.currentLine() + delta;
-    while (line > 0 && line < lines.length && lines[line]!.words.length === 0) line += delta;
-    if (line >= lines.length) return;
-    this.tracker.anchor(lines[Math.max(0, line)]!.firstWord);
-    this.savePlace();
+    if (this.script.words.length === 0) return;
+    if (delta > 0) {
+      const next = this.nextLineWord();
+      if (next < this.script.words.length) this.tracker.anchor(next);
+    } else {
+      const { lines } = this.layout;
+      let line = this.finished ? this.currentLine() : this.currentLine() - 1;
+      while (line > 0 && lines[line]!.firstWord >= this.tracker.position) line--;
+      this.tracker.anchor(line > 0 ? lines[line]!.firstWord : 0);
+    }
+    this.moved();
   }
 
   private savePlace(): void {
@@ -268,10 +280,20 @@ export class TeleprompterReaderLayer implements Layer {
     this.hooks.savePlace(this.tracker.position, this.script.words.length);
   }
 
-  /** The position moved on by itself. */
+  /** The position changed. Its last few words are saved on pausing or leaving. */
   private moved(): void {
-    if (this.finished) this.halt();
-    if (this.finished || Math.abs(this.tracker.position - this.savedPosition) >= SAVE_EVERY_WORDS) this.savePlace();
+    if (this.endTimer) clearTimeout(this.endTimer);
+    this.endTimer = null;
+    if (this.finished && this.running && this.mode === "voice") {
+      this.endTimer = setTimeout(() => {
+        this.pause();
+        this.hooks.requestRender();
+      }, END_LISTEN_MS);
+    } else if (this.finished) {
+      this.pause();
+    } else if (Math.abs(this.tracker.position - this.savedPosition) >= SAVE_EVERY_WORDS) {
+      this.savePlace();
+    }
     this.hooks.requestRender();
   }
 
@@ -293,16 +315,21 @@ export class TeleprompterReaderLayer implements Layer {
     if (this.voice?.listening) {
       if (this.patience) clearTimeout(this.patience);
       this.patience = null;
+      this.voiceLost = false;
       return;
     }
     this.patience ??= setTimeout(() => {
-      this.patience = null;
-      this.halt();
-      // For this reading only: the choice stays for when there is a voice to follow again.
-      this.mode = "scroll";
       this.voiceLost = true;
       this.hooks.requestRender();
     }, VOICE_PATIENCE_MS);
+  }
+
+  /** For this reading only: the choice stays for when there is a voice to follow again. */
+  private scrollInstead(): void {
+    this.halt();
+    this.mode = "scroll";
+    this.resume();
+    this.hooks.requestRender();
   }
 
   // Scrolling by itself.

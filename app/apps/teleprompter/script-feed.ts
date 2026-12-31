@@ -10,9 +10,9 @@ import { utf8Decode } from "../evenhub/ehpk";
  * those. Nothing the phone or a file name says is ever run: names arrive as
  * base64, and the answer is only compared with checksums.
  *
- *   ALIVE                                          every POLL_S
+ *   ALIVE                                          every POLL_S; nothing else while there is no folder
  *   LIST
- *   SCRIPT <checksum> <modified, s> <words> <name, base64>
+ *   SCRIPT <checksum> <modified, s> <name, base64>
  *   END
  *   (the phone's answer: <checksum> <checksum> ...)
  *   TEXT <checksum> <text, base64>
@@ -34,7 +34,6 @@ export type ListedScript = {
   /** The text's checksum and size, as cksum gives them. */
   sum: string;
   modifiedMs: number;
-  words: number;
 };
 
 /**
@@ -54,15 +53,16 @@ export function feedCommand(): string {
   const oneLine = 'tr -d "[:space:]"';
   const list =
     'list() { echo "SCRIPT $s $(stat -c %Y "./$f" 2>/dev/null || stat -f %m "./$f" 2>/dev/null || echo 0) ' +
-    `$(($(wc -w < "./$f"))) $(printf %s "$f" | base64 | ${oneLine})"; }`;
+    `$(printf %s "$f" | base64 | ${oneLine})"; }`;
   const text = `text() { case " $w " in (*" $s "*) printf %s "TEXT $s "; base64 < "./$f" | ${oneLine}; echo;; esac; }`;
   const script = [
     each, list, text,
     "p=-",
     "while echo ALIVE; do " +
       // Inodes and sizes change with every write that replaces a file, so nothing is read until something changed.
-      `cd "${FOLDER}" 2>/dev/null && c=$(ls -ltni 2>/dev/null) || c=; ` +
-      'if [ "$c" != "$p" ]; then echo LIST; [ -z "$c" ] || each list; echo END; ' +
+      // A folder that isn't there may be on a disk that comes back, so it doesn't count as empty.
+      `c=; cd "${FOLDER}" 2>/dev/null && c=$(ls -ltni 2>/dev/null); ` +
+      'if [ -n "$c" ] && [ "$c" != "$p" ]; then echo LIST; each list; echo END; ' +
       "read -r w || exit 0; [ -z \"$w\" ] || each text; echo DONE; p=$c; fi; " +
       `cd /; sleep ${POLL_S}; done`,
   ].join("; ");
@@ -79,7 +79,7 @@ function titleOf(encodedName: string): string {
 
 const sizeOf = (sum: string) => Number(sum.slice(sum.indexOf("-") + 1));
 
-const SCRIPT_LINE = /^SCRIPT (\d{1,10}-\d{1,7}) (\d{1,12}) (\d{1,7}) ([A-Za-z0-9+/=]{1,1400})$/;
+const SCRIPT_LINE = /^SCRIPT (\d{1,10}-\d{1,7}) (\d{1,12}) ([A-Za-z0-9+/=]{1,1400})$/;
 const TEXT_LINE = /^TEXT (\d{1,10}-\d{1,7}) ([A-Za-z0-9+/=]*)$/;
 const LONGEST_LINE = Math.ceil((MAX_SCRIPT_BYTES * 4) / 3) + 100;
 
@@ -124,11 +124,11 @@ export class FeedReader {
     if (!match || scripts.length >= MAX_SCRIPTS || sizeOf(match[1]!) > MAX_SCRIPT_BYTES) return;
     let title = "";
     try {
-      title = titleOf(match[4]!);
+      title = titleOf(match[3]!);
     } catch {
       // A name that isn't text.
     }
-    if (title) scripts.push({ title, sum: match[1]!, modifiedMs: Number(match[2]) * 1000, words: Number(match[3]) });
+    if (title) scripts.push({ title, sum: match[1]!, modifiedMs: Number(match[2]) * 1000 });
   }
 
   private askForTexts(scripts: ListedScript[]): void {
